@@ -1,0 +1,49 @@
+{
+  "folders": [
+    { "path": "." }
+  ],
+  "settings": {
+    // Esconde a saída de compilação e arquivos internos da barra lateral
+    "files.exclude": {
+      "target": true,
+      "**/.git": true
+    },
+    "search.exclude": {
+      "target": true
+    },
+    "files.watcherExclude": {
+      "**/target/**": true
+    },
+
+    // Formata e roda o clippy ao salvar
+    "editor.formatOnSave": true,
+    "rust-analyzer.check.command": "clippy",
+
+    // Garante o MSYS2 (gcc/dlltool) no terminal integrado
+    "terminal.integrated.env.windows": {
+      "PATH": "C:\\msys64\\ucrt64\\bin;${env:PATH}"
+    }
+  },
+  "extensions": {
+    "recommendations": [
+      "rust-lang.rust-analyzer",
+      "tamasfe.even-better-toml",
+      "usernamehw.errorlens",
+      "vadimcn.vscode-lldb"
+    ]
+  },
+  "launch": {
+    "version": "0.2.0",
+    "configurations": [
+      {
+        "type": "lldb",
+        "request": "launch",
+        "name": "Debug stable-utility",
+        "cargo": { "args": ["build", "--bin=stable-utility"] },
+        "args": [],
+        "cwd": "${workspaceFolder}",
+        "terminal": "external"
+      }
+    ]
+  }
+}

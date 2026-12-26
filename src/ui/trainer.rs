@@ -101,6 +101,7 @@ impl TrainerView {
         let mut subscriptions = vec![
             cx.subscribe_in(&store, window, |this, _, event, window, cx| match event {
                 StoreEvent::Loaded => this.refresh(cx),
+                StoreEvent::CollectionsChanged => {}
                 StoreEvent::Train(map) => this.choose((**map).clone(), window, cx),
             }),
             cx.subscribe(&search, |this: &mut Self, _, event, cx| {

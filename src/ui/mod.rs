@@ -23,6 +23,8 @@ pub fn apply_theme(cx: &mut App) {
         c.muted = raised;
         c.muted_foreground = rgb(0x98a0ae).into();
         c.border = border;
+        c.popover = raised;
+        c.popover_foreground = c.foreground;
         c.input = rgb(0x363d4a).into();
         c.sidebar = rgb(0x0e1014).into();
         c.sidebar_border = border;

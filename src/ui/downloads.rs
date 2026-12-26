@@ -1,31 +1,161 @@
-//! Downloads: what is missing from the collections, and a queue of links.
+//! Downloads: finds what is missing from the collections and downloads it,
+//! along with any pasted links.
+
+use std::collections::HashSet;
+use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Sizable};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::{count, empty, header, icon, thousands};
+use crate::download::finder::Finder;
+use crate::download::queue::{self, Job, Queue, State};
+use crate::download::server::Server;
 use crate::links::{self, MapLink};
-use crate::store::Store;
+use crate::osu::collection_db::{free_name, Collection};
+use crate::osu::install;
+use crate::store::{Store, StoreEvent};
+
+/// Where the beatmaps of pasted links go besides the Songs folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Destination {
+    None,
+    New,
+    Existing(String),
+}
+
+/// How the missing beatmaps of a collection stand.
+#[derive(Default)]
+struct Availability {
+    /// The sets that can be downloaded, and how many beatmaps they add.
+    sets: HashSet<i32>,
+    online: usize,
+    /// The set is installed, with a different version of the beatmap. Like
+    /// BBD, it is not downloaded again.
+    other_version: usize,
+    /// Not on the server, such as custom difficulties.
+    offline: usize,
+}
 
 pub struct DownloadsView {
     store: Entity<Store>,
-    queue: Vec<MapLink>,
+    finder: Finder,
+    queue: Queue,
+    destination: Destination,
+    /// Pasted links whose beatmaps still have to go to the destination.
+    to_collect: Vec<MapLink>,
+    waiting_for_import: usize,
     message: Option<SharedString>,
+    watching: Option<Task<()>>,
     _subscription: Subscription,
 }
 
 impl DownloadsView {
     pub fn new(store: Entity<Store>, cx: &mut Context<Self>) -> Self {
         Self {
-            _subscription: cx.observe(&store, |_, _, cx| cx.notify()),
+            _subscription: cx.subscribe(&store, |this: &mut Self, _, event, cx| {
+                if let StoreEvent::Loaded = event {
+                    this.count_waiting(cx);
+                    if this.finder.has_recent_index() {
+                        this.find(cx);
+                    }
+                }
+                cx.notify();
+            }),
             store,
-            queue: Vec::new(),
+            finder: Finder::new(&install::data_dir()),
+            queue: Queue::default(),
+            destination: Destination::None,
+            to_collect: Vec::new(),
+            waiting_for_import: 0,
             message: None,
+            watching: None,
         }
+    }
+
+    /// The sets missing from the collections that can be downloaded.
+    fn missing_sets(&self, cx: &App) -> HashSet<i32> {
+        let found = self.finder.progress().sets;
+        let library = &self.store.read(cx).library;
+        library
+            .all_missing()
+            .into_iter()
+            .filter_map(|md5| found.get(md5).copied())
+            .filter(|set| !library.has(MapLink::Set(*set)))
+            .collect()
+    }
+
+    /// For the sidebar.
+    pub fn badge(&self, cx: &App) -> usize {
+        self.missing_sets(cx).len()
+    }
+
+    fn count_waiting(&mut self, cx: &mut Context<Self>) {
+        let songs = self.store.read(cx).library.songs_dir.clone();
+        self.waiting_for_import = queue::waiting_for_import(&songs).len();
+    }
+
+    /// Keeps the screen up to date while something runs in the background.
+    fn watch(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
+        if self.watching.is_some() {
+            return;
+        }
+        self.watching = Some(cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(150))
+                .await;
+            let more = this.update(cx, |this, cx| {
+                cx.notify();
+                let running = this.queue.is_running() || this.finder.progress().running;
+                if !running {
+                    this.watching = None;
+                    this.count_waiting(cx);
+                    this.collect(cx);
+                }
+                running
+            });
+            if !more.unwrap_or(false) {
+                break;
+            }
+        }));
+    }
+
+    fn find(&mut self, cx: &mut Context<Self>) {
+        let missing = self.store.read(cx).library.all_missing();
+        let missing = missing.into_iter().cloned().collect();
+        self.finder.start(missing);
+        self.watch(cx);
+    }
+
+    fn enqueue(&mut self, links: &[MapLink], cx: &mut Context<Self>) -> usize {
+        let added = self.queue.add(links);
+        if added > 0 && !self.queue.is_paused() {
+            self.start(cx);
+        }
+        cx.notify();
+        added
+    }
+
+    fn start(&mut self, cx: &mut Context<Self>) {
+        let library = self.store.read(cx).library.clone();
+        if library.osu_dir.is_some() {
+            self.queue.start(&library.songs_dir);
+            self.watch(cx);
+        }
+    }
+
+    fn download_sets(&mut self, sets: &HashSet<i32>, cx: &mut Context<Self>) {
+        let mut ids: Vec<i32> = sets.iter().copied().collect();
+        ids.sort_unstable();
+        let links: Vec<_> = ids.into_iter().map(MapLink::Set).collect();
+        self.message = None;
+        self.enqueue(&links, cx);
     }
 
     fn paste(&mut self, cx: &mut Context<Self>) {
@@ -34,35 +164,108 @@ impl DownloadsView {
             .and_then(|item| item.text())
             .unwrap_or_default();
         let found = links::parse(&text);
-        let before = self.queue.len();
-        for link in &found {
-            if !self.queue.contains(link) {
-                self.queue.push(*link);
+        let library = self.store.read(cx).library.clone();
+        let new: Vec<_> = found.iter().copied().filter(|l| !library.has(*l)).collect();
+        let installed = found.len() - new.len();
+        let added = self.enqueue(&new, cx);
+        for link in new {
+            if !self.to_collect.contains(&link) {
+                self.to_collect.push(link);
             }
         }
-        let added = self.queue.len() - before;
+        let mut parts = Vec::new();
+        if added > 0 {
+            parts.push(format!("{added} added"));
+        }
+        if installed > 0 {
+            parts.push(format!("{installed} already installed"));
+        }
         self.message = Some(
-            match (found.len(), added) {
-                (0, _) => "No beatmap links in what you copied.".to_owned(),
-                (_, 0) => "Those beatmaps are already in the queue.".to_owned(),
-                (_, n) => count(n, "beatmap added.", "beatmaps added."),
+            match (found.is_empty(), parts.is_empty()) {
+                (true, _) => "No beatmap links in what you copied".to_owned(),
+                (_, true) => "Already in the queue".to_owned(),
+                _ => parts.join(" · "),
             }
             .into(),
         );
         cx.notify();
     }
 
-    fn render_missing(&self, cx: &App) -> AnyElement {
-        let library = &self.store.read(cx).library;
-        let theme = cx.theme();
+    /// The pasted jobs that are ready to go to the destination.
+    fn collectable(&self) -> Vec<Job> {
+        if self.destination == Destination::None {
+            return Vec::new();
+        }
+        let ready = |job: &Job| self.to_collect.contains(&job.link) && !job.md5s.is_empty();
+        self.queue.jobs().into_iter().filter(ready).collect()
+    }
+
+    /// Adds what was downloaded from links to the chosen collection.
+    fn collect(&mut self, cx: &mut Context<Self>) {
+        let jobs = self.collectable();
+        if jobs.is_empty() {
+            return;
+        }
+        let md5s: Vec<String> = jobs.iter().flat_map(|j| j.md5s.clone()).collect();
+        let destination = self.destination.clone();
+        let name = self.store.update(cx, |store, cx| {
+            let collections = store.library.collections();
+            let name = match destination {
+                Destination::Existing(name) => name,
+                _ => free_name("Downloaded", collections),
+            };
+            let done = format!(
+                "Added {} to {name}",
+                count(md5s.len(), "beatmap", "beatmaps")
+            );
+            let change = |collections: &mut Vec<Collection>| {
+                if !collections.iter().any(|c| c.name == name) {
+                    collections.push(Collection {
+                        name: name.clone(),
+                        beatmap_md5s: Vec::new(),
+                    });
+                }
+                if let Some(target) = collections.iter_mut().find(|c| c.name == name) {
+                    for md5 in md5s {
+                        if !target.beatmap_md5s.contains(&md5) {
+                            target.beatmap_md5s.push(md5);
+                        }
+                    }
+                }
+            };
+            store.edit_collections(done, change, cx).then_some(name)
+        });
+        if let Some(name) = name {
+            self.to_collect
+                .retain(|link| !jobs.iter().any(|j| j.link == *link));
+            // The next ones join the collection that was just created.
+            self.destination = Destination::Existing(name);
+        }
+    }
+
+    fn render_missing(&self, cx: &mut Context<Self>) -> AnyElement {
+        let library = self.store.read(cx).library.clone();
+        let found = self.finder.progress();
         let mut rows: Vec<_> = library
-            .collections
+            .collections()
             .iter()
             .enumerate()
-            .map(|(ix, c)| (&c.name, c.beatmap_md5s.len(), library.missing(ix)))
-            .filter(|(_, _, missing)| *missing > 0)
+            .filter(|(ix, _)| library.missing(*ix) > 0)
+            .map(|(ix, c)| {
+                let mut state = Availability::default();
+                for md5 in library.missing_md5s(c) {
+                    match found.sets.get(md5) {
+                        None => state.offline += 1,
+                        Some(set) if library.has(MapLink::Set(*set)) => state.other_version += 1,
+                        Some(set) => {
+                            state.online += 1;
+                            state.sets.insert(*set);
+                        }
+                    }
+                }
+                (c, library.missing(ix), state)
+            })
             .collect();
-        rows.sort_by_key(|(_, _, missing)| std::cmp::Reverse(*missing));
         if rows.is_empty() {
             return empty(
                 "check",
@@ -72,142 +275,417 @@ impl DownloadsView {
             )
             .into_any_element();
         }
+        rows.sort_by_key(|(_, missing, s)| std::cmp::Reverse((s.online, *missing)));
+        let jobs = self.queue.jobs();
+        let theme = cx.theme();
         v_flex()
             .id("missing")
             .size_full()
-            .p_5()
+            .px_5()
+            .pb_5()
             .gap_5()
             .children(
                 rows.into_iter()
                     .enumerate()
-                    .map(|(ix, (name, total, missing))| {
-                        let have = total - missing;
+                    .map(|(ix, (collection, missing, state))| {
+                        let total = collection.beatmap_md5s.len();
+                        let mut details = vec![format!(
+                            "{} of {} installed",
+                            thousands(total - missing),
+                            thousands(total)
+                        )];
+                        if !found.done {
+                            details.push(format!("{} missing", thousands(missing)));
+                        } else {
+                            for (n, what) in [
+                                (state.other_version, "in another version"),
+                                (state.offline, "not online"),
+                            ] {
+                                if n > 0 {
+                                    details.push(format!("{} {what}", thousands(n)));
+                                }
+                            }
+                        }
+                        let queued = state
+                            .sets
+                            .iter()
+                            .all(|id| jobs.iter().any(|j| j.link == MapLink::Set(*id)));
                         v_flex()
                             .gap_2()
                             .child(
                                 h_flex()
+                                    .h(px(24.))
                                     .gap_3()
-                                    .child(div().flex_1().min_w_0().truncate().child(name.clone()))
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .text_color(theme.warning)
-                                            .child(format!("{} missing", thousands(missing))),
-                                    ),
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .child(collection.name.clone()),
+                                    )
+                                    .when(state.online > 0, |el| {
+                                        el.child(
+                                            Button::new(("download", ix))
+                                                .outline()
+                                                .small()
+                                                .label(if queued {
+                                                    "In queue".to_owned()
+                                                } else {
+                                                    format!("Download {}", state.online)
+                                                })
+                                                .disabled(queued)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.download_sets(&state.sets, cx)
+                                                })),
+                                        )
+                                    }),
                             )
                             .child(
                                 Progress::new(ix)
                                     .h(px(4.))
-                                    .value(have as f32 / total as f32 * 100.0)
-                                    .accessibility_label(format!("{name}: installed")),
+                                    .value((total - missing) as f32 / total as f32 * 100.0)
+                                    .accessibility_label(format!("{}: installed", collection.name)),
                             )
-                            .child(div().text_xs().text_color(theme.muted_foreground).child(
-                                format!("{} of {} on this PC", thousands(have), thousands(total)),
-                            ))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(details.join(" · ")),
+                            )
                     }),
             )
             .overflow_y_scrollbar()
             .into_any_element()
     }
 
-    fn render_queue(&self, cx: &mut Context<Self>) -> AnyElement {
-        if self.queue.is_empty() {
+    /// Checks the server for what is missing and downloads it.
+    fn render_finder(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let progress = self.finder.progress();
+        let jobs = self.queue.jobs();
+        let mut sets = self.missing_sets(cx);
+        sets.retain(|id| !jobs.iter().any(|j| j.link == MapLink::Set(*id)));
+        let theme = cx.theme();
+        let action = if progress.done && !sets.is_empty() {
+            Button::new("download-all")
+                .primary()
+                .icon(icon("download"))
+                .label(format!("Download {}", count(sets.len(), "set", "sets")))
+                .on_click(cx.listener(move |this, _, _, cx| this.download_sets(&sets, cx)))
+        } else {
+            Button::new("find")
+                .map(|b| {
+                    if progress.done {
+                        b.outline()
+                    } else {
+                        b.primary()
+                    }
+                })
+                .icon(icon("search"))
+                .label("Check collections")
+                .loading(progress.running)
+                .on_click(cx.listener(|this, _, _, cx| this.find(cx)))
+        };
+        v_flex()
+            .flex_shrink_0()
+            .px_5()
+            .pt_4()
+            .pb_5()
+            .gap_2()
+            .child(
+                h_flex()
+                    .child(
+                        div()
+                            .flex_1()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("Missing from collections"),
+                    )
+                    .child(action.small()),
+            )
+            .children(
+                progress
+                    .error
+                    .map(|error| div().text_xs().text_color(theme.warning).child(error)),
+            )
+    }
+
+    fn render_job(&self, ix: usize, job: &Job, cx: &mut Context<Self>) -> AnyElement {
+        let link = job.link;
+        let (id, kind) = match link {
+            MapLink::Set(id) => (id, "Beatmap set"),
+            MapLink::Map(id) => (id, "Difficulty"),
+        };
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let (icon_name, color, detail) = match &job.state {
+            State::Waiting => ("clock", muted, "Waiting".to_owned()),
+            State::Downloading(server, bytes, total) => (
+                "download",
+                theme.foreground,
+                match total {
+                    Some(total) => {
+                        format!(
+                            "{} of {} · {}",
+                            megabytes(*bytes),
+                            megabytes(*total),
+                            server.name()
+                        )
+                    }
+                    None => format!("{} · {}", megabytes(*bytes), server.name()),
+                },
+            ),
+            State::Done(server) => (
+                "check",
+                theme.primary,
+                format!(
+                    "{} · {}",
+                    count(job.md5s.len(), "beatmap", "beatmaps"),
+                    server.map_or("already downloaded", Server::name)
+                ),
+            ),
+            State::NotFound => ("circle-off", muted, "No server has it".to_owned()),
+            State::Failed(error) => ("triangle-alert", theme.danger, error.clone()),
+        };
+        let percent = match job.state {
+            State::Downloading(_, bytes, Some(total)) if total > 0 => {
+                Some(bytes as f32 / total as f32 * 100.0)
+            }
+            _ => None,
+        };
+        h_flex()
+            .id(ix)
+            .h(px(52.))
+            .flex_shrink_0()
+            .px_3()
+            .gap_3()
+            .rounded(theme.radius)
+            .hover(|s| s.bg(theme.list_hover))
+            .child(icon(icon_name).size_4().flex_shrink_0().text_color(color))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .child(div().flex_1().child(format!("{kind} {id}")))
+                            .child(div().text_xs().text_color(muted).child(detail)),
+                    )
+                    .children(percent.map(|p| Progress::new(("progress", ix)).h(px(3.)).value(p))),
+            )
+            .child(
+                Button::new(("open", ix))
+                    .ghost()
+                    .small()
+                    .icon(icon("external-link"))
+                    .accessibility_label("Open beatmap page")
+                    .tooltip("Open beatmap page")
+                    .on_click(move |_, _, cx| cx.open_url(&link.url())),
+            )
+            .child(
+                Button::new(("remove", ix))
+                    .ghost()
+                    .small()
+                    .icon(icon("x"))
+                    .accessibility_label("Remove from queue")
+                    .tooltip("Remove from queue")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.queue.remove(link);
+                        this.to_collect.retain(|l| *l != link);
+                        cx.notify();
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn render_queue_header(&self, jobs: &[Job], cx: &mut Context<Self>) -> impl IntoElement {
+        let finished = jobs.iter().filter(|j| j.is_finished()).count();
+        let failed = jobs.iter().any(|j| matches!(j.state, State::Failed(_)));
+        let waiting = jobs.iter().any(|j| j.state == State::Waiting);
+        let running = self.queue.is_running() && !self.queue.is_paused();
+        let theme = cx.theme();
+        let detail = match (&self.message, jobs.is_empty()) {
+            (Some(message), _) => message.clone(),
+            (None, false) => format!("{finished} of {} finished", jobs.len()).into(),
+            (None, true) => "".into(),
+        };
+        h_flex()
+            .flex_shrink_0()
+            .h(px(56.))
+            .px_5()
+            .gap_2()
+            .child(div().font_weight(FontWeight::MEDIUM).child("Queue"))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(detail),
+            )
+            .when(finished > 0, |el| {
+                el.child(
+                    Button::new("clear")
+                        .ghost()
+                        .small()
+                        .label("Clear finished")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.queue.clear_finished();
+                            this.message = None;
+                            cx.notify();
+                        })),
+                )
+            })
+            .when(running && waiting, |el| {
+                el.child(
+                    Button::new("pause")
+                        .outline()
+                        .small()
+                        .icon(icon("pause"))
+                        .label("Pause")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.queue.pause();
+                            cx.notify();
+                        })),
+                )
+            })
+            .when(!running && (waiting || failed), |el| {
+                el.child(
+                    Button::new("start")
+                        .outline()
+                        .small()
+                        .icon(icon("play"))
+                        .label(if waiting { "Continue" } else { "Try again" })
+                        .on_click(cx.listener(|this, _, _, cx| this.start(cx))),
+                )
+            })
+    }
+
+    fn render_destination(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = cx.entity();
+        let label = match &self.destination {
+            Destination::None => "No collection".to_owned(),
+            Destination::New => "A new collection".to_owned(),
+            Destination::Existing(name) => name.clone(),
+        };
+        let ready = !self.queue.is_running() && !self.collectable().is_empty();
+        let theme = cx.theme();
+        h_flex()
+            .flex_shrink_0()
+            .px_5()
+            .py_3()
+            .gap_3()
+            .border_t_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .text_color(theme.muted_foreground)
+                    .child("Add pasted links to"),
+            )
+            .child(
+                Button::new("destination")
+                    .outline()
+                    .small()
+                    .label(label)
+                    .dropdown_caret(true)
+                    .dropdown_menu(move |menu, _, cx| {
+                        let library = view.read(cx).store.read(cx).library.clone();
+                        let choice = |label: String, destination: Destination| {
+                            let view = view.clone();
+                            PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                                view.update(cx, |this, cx| {
+                                    this.destination = destination.clone();
+                                    cx.notify();
+                                })
+                            })
+                        };
+                        let menu = menu
+                            .scrollable(true)
+                            .max_h(px(360.))
+                            .item(choice("No collection".into(), Destination::None))
+                            .item(choice("A new collection".into(), Destination::New))
+                            .separator();
+                        library.collections().iter().fold(menu, |menu, c| {
+                            menu.item(choice(
+                                c.name.clone(),
+                                Destination::Existing(c.name.clone()),
+                            ))
+                        })
+                    }),
+            )
+            .child(div().flex_1())
+            .when(ready, |el| {
+                el.child(
+                    Button::new("collect")
+                        .primary()
+                        .small()
+                        .label("Add now")
+                        .on_click(cx.listener(|this, _, _, cx| this.collect(cx))),
+                )
+            })
+    }
+
+    fn render_queue(&self, jobs: &[Job], cx: &mut Context<Self>) -> AnyElement {
+        if jobs.is_empty() {
             return empty(
                 "link",
                 "Your queue is empty",
-                "Copy osu! links from anywhere, such as a chat or a spreadsheet, then click \
-                 Paste links. The app marks the beatmaps you already have.",
+                "Download what is missing from your collections, or copy osu! links from anywhere, \
+                 such as a chat or a spreadsheet, and click Paste links.",
                 cx,
             )
             .into_any_element();
         }
-        let library = self.store.read(cx).library.clone();
-        let theme = cx.theme();
         v_flex()
             .id("queue")
             .size_full()
-            .p_3()
-            .children(self.queue.iter().enumerate().map(|(ix, link)| {
-                let link = *link;
-                let have = library.has(link);
-                let (id, kind) = match link {
-                    MapLink::Set(id) => (id, "Beatmap set"),
-                    MapLink::Map(id) => (id, "Difficulty"),
-                };
-                h_flex()
-                    .id(ix)
-                    .h(px(44.))
-                    .px_3()
-                    .gap_3()
-                    .rounded(theme.radius)
-                    .hover(|s| s.bg(theme.list_hover))
-                    .child(if have {
-                        icon("check").size_4().text_color(theme.primary)
-                    } else {
-                        icon("download").size_4().text_color(theme.warning)
-                    })
-                    .child(div().flex_1().child(format!("{kind} {id}")))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(if have { "Installed" } else { "Not installed" }),
-                    )
-                    .child(
-                        Button::new(("open", ix))
-                            .ghost()
-                            .small()
-                            .icon(icon("external-link"))
-                            .accessibility_label("Open beatmap page")
-                            .tooltip("Open beatmap page")
-                            .on_click(move |_, _, cx| cx.open_url(&link.url())),
-                    )
-                    .child(
-                        Button::new(("remove", ix))
-                            .ghost()
-                            .small()
-                            .icon(icon("x"))
-                            .accessibility_label("Remove from queue")
-                            .tooltip("Remove from queue")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.queue.retain(|l| *l != link);
-                                this.message = None;
-                                cx.notify();
-                            })),
-                    )
-            }))
+            .px_2()
+            .children(
+                jobs.iter()
+                    .enumerate()
+                    .map(|(ix, job)| self.render_job(ix, job, cx)),
+            )
             .overflow_y_scrollbar()
             .into_any_element()
     }
 }
 
+fn megabytes(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / 1_000_000.0)
+}
+
 impl Render for DownloadsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let missing = self.store.read(cx).library.missing_total();
-        let summary = if missing == 0 {
-            "Your collections are complete".to_owned()
-        } else {
-            format!(
+        let missing = self.store.read(cx).library.all_missing().len();
+        let sets = self.missing_sets(cx).len();
+        let summary = match (self.waiting_for_import, missing) {
+            (0, 0) => "Your collections are complete".to_owned(),
+            (0, _) if sets > 0 => format!("{} to download", count(sets, "set", "sets")),
+            (0, _) if self.finder.progress().done => {
+                "Everything the server has is installed".to_owned()
+            }
+            (0, n) => format!(
                 "{} from your collections",
-                count(missing, "beatmap missing", "beatmaps missing")
-            )
+                count(n, "beatmap missing", "beatmaps missing")
+            ),
+            (n, _) => format!(
+                "{} ready. Open osu! to import, then press F5 here.",
+                count(n, "set", "sets")
+            ),
         };
         let paste = Button::new("paste")
             .primary()
             .icon(icon("clipboard-paste"))
             .label("Paste links")
             .on_click(cx.listener(|this, _, _, cx| this.paste(cx)));
-        let queue = self.render_queue(cx);
+        let jobs = self.queue.jobs();
+        let finder = (missing > 0).then(|| self.render_finder(cx).into_any_element());
+        let missing_list = self.render_missing(cx);
+        let queue_header = self.render_queue_header(&jobs, cx).into_any_element();
+        let queue = self.render_queue(&jobs, cx);
+        let destination = self.render_destination(cx).into_any_element();
         let theme = cx.theme();
-        let column_title = |title: &str| {
-            h_flex()
-                .flex_shrink_0()
-                .h(px(42.))
-                .px_5()
-                .gap_3()
-                .font_weight(FontWeight::MEDIUM)
-                .child(title.to_owned())
-        };
 
         v_flex()
             .size_full()
@@ -219,33 +697,73 @@ impl Render for DownloadsView {
                     .items_start()
                     .child(
                         v_flex()
-                            .w(px(360.))
+                            .w(px(380.))
                             .flex_shrink_0()
                             .h_full()
                             .border_r_1()
                             .border_color(theme.border)
-                            .child(column_title("Missing from collections"))
-                            .child(div().flex_1().min_h_0().child(self.render_missing(cx))),
+                            .children(finder)
+                            .child(div().flex_1().min_h_0().child(missing_list)),
                     )
                     .child(
                         v_flex()
                             .flex_1()
                             .min_w_0()
                             .h_full()
-                            .child(column_title("Queue").when_some(
-                                self.message.clone(),
-                                |el, message| {
-                                    el.child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::NORMAL)
-                                            .text_color(theme.muted_foreground)
-                                            .child(message),
-                                    )
-                                },
-                            ))
-                            .child(div().flex_1().min_h_0().child(queue)),
+                            .child(queue_header)
+                            .child(div().flex_1().min_h_0().child(queue))
+                            .child(destination),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: it would replace #[test] with GPUI's own.
+    use gpui_kit::{AppContext, ClipboardItem, TestAppContext};
+
+    use super::Server;
+    use super::{Destination, DownloadsView, MapLink};
+    use crate::store::tests::FakeOsu;
+
+    #[gpui_kit::test]
+    fn pasted_links_go_to_the_chosen_collection(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("paste");
+        let store = cx.new(|_| osu.store());
+        let view = cx.new(|cx| DownloadsView::new(store, cx));
+        cx.write_to_clipboard(ClipboardItem::new_string(
+            "try https://osu.ppy.sh/beatmapsets/39804#osu/129891 and https://osu.ppy.sh/b/75"
+                .into(),
+        ));
+        view.update(cx, |view, cx| {
+            // Paused, so that the test does not use the network.
+            view.queue.pause();
+            view.paste(cx);
+            let links: Vec<_> = view.queue.jobs().iter().map(|j| j.link).collect();
+            assert_eq!(links, [MapLink::Set(39804), MapLink::Map(75)]);
+            assert_eq!(view.message.as_deref(), Some("2 added"));
+            view.paste(cx);
+            assert_eq!(view.message.as_deref(), Some("Already in the queue"));
+
+            // Nothing is written until a collection is chosen.
+            view.queue
+                .finish_for_test(MapLink::Set(39804), Server::Bbd, &["bb", "cc"]);
+            view.collect(cx);
+            assert_eq!(osu.saved().len(), 1);
+
+            view.destination = Destination::New;
+            view.collect(cx);
+            assert_eq!(osu.saved()[1].0, "Downloaded");
+            assert_eq!(osu.saved()[1].1, ["bb", "cc"]);
+
+            // Later ones join the same collection, without repeats.
+            view.queue
+                .finish_for_test(MapLink::Map(75), Server::Catboy, &["cc", "dd"]);
+            view.collect(cx);
+            assert_eq!(osu.saved().len(), 2);
+            assert_eq!(osu.saved()[1].1, ["bb", "cc", "dd"]);
+            assert!(view.to_collect.is_empty());
+        });
     }
 }

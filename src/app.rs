@@ -115,8 +115,8 @@ impl Toolbox {
     fn render_nav_item(&self, section: Section, cx: &mut Context<Self>) -> impl IntoElement {
         let library = &self.store.read(cx).library;
         let badge = match section {
-            Section::Collections => library.collections.len(),
-            Section::Downloads => library.missing_total(),
+            Section::Collections => library.collections().len(),
+            Section::Downloads => self.downloads.read(cx).badge(cx),
             Section::Trainer => 0,
             Section::Skins => library.skins.len(),
         };
@@ -160,6 +160,49 @@ impl Toolbox {
                 )
             })
             .on_click(cx.listener(move |this, _, _, cx| this.show(section, cx)))
+    }
+
+    /// The result of the last change to the collections.
+    fn render_notice(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let notice = self.store.read(cx).notice.clone()?;
+        let theme = cx.theme();
+        let (icon_name, color) = if notice.is_error {
+            ("triangle-alert", theme.danger)
+        } else {
+            ("check", theme.primary)
+        };
+        let bar = h_flex()
+            .flex_shrink_0()
+            .px_5()
+            .py_2()
+            .gap_3()
+            .border_t_1()
+            .border_color(theme.border)
+            .bg(theme.secondary)
+            .child(icon(icon_name).size_4().flex_shrink_0().text_color(color))
+            .child(div().flex_1().min_w_0().child(notice.text))
+            .when(notice.can_undo, |el| {
+                el.child(
+                    Button::new("undo")
+                        .outline()
+                        .small()
+                        .label("Undo")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.store.update(cx, |store, cx| store.undo(cx));
+                        })),
+                )
+            })
+            .child(
+                Button::new("dismiss")
+                    .ghost()
+                    .small()
+                    .icon(icon("x"))
+                    .accessibility_label("Dismiss")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.store.update(cx, |store, cx| store.dismiss_notice(cx));
+                    })),
+            );
+        Some(bar.into_any_element())
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -241,6 +284,7 @@ impl Render for Toolbox {
             Section::Skins => self.skins.clone().into(),
         };
         let errors = self.store.read(cx).library.errors.clone();
+        let notice = self.render_notice(cx);
         let sidebar = self.render_sidebar(cx).into_any_element();
         let theme = cx.theme();
 
@@ -275,7 +319,8 @@ impl Render for Toolbox {
                             .child(icon("triangle-alert").size_4().text_color(theme.danger))
                             .child(div().flex_1().min_w_0().child(error))
                     }))
-                    .child(div().flex_1().min_h_0().child(content)),
+                    .child(div().flex_1().min_h_0().child(content))
+                    .children(notice),
             )
     }
 }

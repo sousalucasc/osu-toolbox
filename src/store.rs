@@ -6,38 +6,46 @@ use std::sync::Arc;
 
 use gpui_kit::*;
 
-use crate::osu::collection_db::{self, Collection};
+use crate::links::MapLink;
+use crate::osu::collection_db::{self, Collection, Database, SaveError};
 use crate::osu::install;
 use crate::osu::osu_db::{self, Beatmap};
 use crate::osu::skin::{self, Skin};
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Library {
     pub osu_dir: Option<PathBuf>,
-    songs_dir: PathBuf,
-    pub maps: Vec<Beatmap>,
-    pub collections: Vec<Collection>,
+    pub songs_dir: PathBuf,
+    /// Where the app keeps its own files.
+    pub data_dir: PathBuf,
+    pub maps: Arc<Vec<Beatmap>>,
     pub skins: Vec<Arc<Skin>>,
     pub errors: Vec<String>,
-    by_md5: HashMap<String, usize>,
+    by_md5: Arc<HashMap<String, usize>>,
+    set_ids: Arc<HashSet<i32>>,
+    map_ids: Arc<HashSet<i32>>,
+    db: Database,
+    /// The file as it was read. `None` if it could not be understood, and
+    /// then it must not be written either.
+    db_bytes: Option<Vec<u8>>,
     missing: Vec<usize>,
-    missing_total: usize,
-    set_ids: HashSet<i32>,
-    map_ids: HashSet<i32>,
 }
 
 impl Library {
     fn load() -> Self {
-        let Some(dir) = install::find() else {
-            return Self {
+        match install::find() {
+            Some(dir) => Self::load_from(dir, install::data_dir()),
+            None => Self {
                 errors: vec![
                     "osu! stable was not found. Set the OSU_PATH environment variable to its folder."
                         .into(),
                 ],
                 ..Self::default()
-            };
-        };
+            },
+        }
+    }
 
+    pub fn load_from(dir: PathBuf, data_dir: PathBuf) -> Self {
         let mut errors = Vec::new();
         let mut keep = |file: &str, error: std::io::Error| {
             errors.push(format!("Could not read {file}: {error}"));
@@ -45,52 +53,55 @@ impl Library {
         let maps = osu_db::read(&dir.join("osu!.db"))
             .map_err(|e| keep("osu!.db", e))
             .unwrap_or_default();
-        let collections = collection_db::read(&dir.join("collection.db"))
+        let (db, db_bytes) = collection_db::read_bytes(&dir.join("collection.db"))
+            .and_then(|bytes| Ok((Database::parse(&bytes)?, Some(bytes))))
             .map_err(|e| keep("collection.db", e))
             .unwrap_or_default();
         let skins = skin::list(&dir)
             .map_err(|e| keep("the Skins folder", e))
             .unwrap_or_default();
 
-        let by_md5: HashMap<String, usize> = maps
-            .iter()
-            .enumerate()
-            .map(|(ix, m)| (m.md5.clone(), ix))
-            .collect();
-        let is_missing = |md5: &&String| !by_md5.contains_key(*md5);
-        let missing = collections
-            .iter()
-            .map(|c| c.beatmap_md5s.iter().filter(is_missing).count())
-            .collect();
-        let missing_total = collections
-            .iter()
-            .flat_map(|c| &c.beatmap_md5s)
-            .filter(is_missing)
-            .collect::<HashSet<_>>()
-            .len();
-
-        Self {
+        let by_md5 = maps.iter().enumerate();
+        let mut library = Self {
             songs_dir: install::songs_dir(&dir),
-            by_md5,
-            missing,
-            missing_total,
-            set_ids: maps.iter().map(|m| m.set_id).collect(),
-            map_ids: maps.iter().map(|m| m.map_id).collect(),
+            data_dir,
+            by_md5: Arc::new(by_md5.map(|(ix, m)| (m.md5.clone(), ix)).collect()),
+            set_ids: Arc::new(maps.iter().map(|m| m.set_id).collect()),
+            map_ids: Arc::new(maps.iter().map(|m| m.map_id).collect()),
             osu_dir: Some(dir),
-            maps,
-            collections,
+            maps: Arc::new(maps),
             skins: skins.into_iter().map(Arc::new).collect(),
             errors,
-        }
+            db_bytes,
+            db: Database::default(),
+            missing: Vec::new(),
+        };
+        library.set_db(db);
+        library
     }
 
-    /// The installed beatmaps of a collection.
-    pub fn installed(&self, collection: &Collection) -> Vec<usize> {
-        collection
-            .beatmap_md5s
+    fn set_db(&mut self, db: Database) {
+        self.missing = db
+            .collections
             .iter()
-            .filter_map(|md5| self.by_md5.get(md5).copied())
-            .collect()
+            .map(|c| self.missing_md5s(c).count())
+            .collect();
+        self.db = db;
+    }
+
+    pub fn collections(&self) -> &[Collection] {
+        &self.db.collections
+    }
+
+    pub fn map(&self, md5: &str) -> Option<usize> {
+        self.by_md5.get(md5).copied()
+    }
+
+    /// The beatmaps of a collection that are not on this PC.
+    pub fn missing_md5s<'a>(&'a self, c: &'a Collection) -> impl Iterator<Item = &'a String> {
+        c.beatmap_md5s
+            .iter()
+            .filter(|md5| !self.by_md5.contains_key(*md5))
     }
 
     /// How many beatmaps of collection `ix` are not on this PC.
@@ -99,14 +110,17 @@ impl Library {
     }
 
     /// Beatmaps that are in a collection but not on this PC, without repeats.
-    pub fn missing_total(&self) -> usize {
-        self.missing_total
+    pub fn all_missing(&self) -> HashSet<&String> {
+        self.collections()
+            .iter()
+            .flat_map(|c| self.missing_md5s(c))
+            .collect()
     }
 
-    pub fn has(&self, link: crate::links::MapLink) -> bool {
+    pub fn has(&self, link: MapLink) -> bool {
         match link {
-            crate::links::MapLink::Set(id) => self.set_ids.contains(&id),
-            crate::links::MapLink::Map(id) => self.map_ids.contains(&id),
+            MapLink::Set(id) => self.set_ids.contains(&id),
+            MapLink::Map(id) => self.map_ids.contains(&id),
         }
     }
 
@@ -117,13 +131,25 @@ impl Library {
 
 pub enum StoreEvent {
     Loaded,
+    CollectionsChanged,
     /// Open this beatmap in the Trainer.
     Train(Box<Beatmap>),
+}
+
+/// The result of the last action, shown at the bottom of the window.
+#[derive(Debug, Clone)]
+pub struct Notice {
+    pub text: String,
+    pub is_error: bool,
+    pub can_undo: bool,
 }
 
 pub struct Store {
     pub library: Arc<Library>,
     pub loading: bool,
+    pub notice: Option<Notice>,
+    /// Earlier versions of `collection.db` from this session.
+    undo: Vec<Vec<u8>>,
 }
 
 impl EventEmitter<StoreEvent> for Store {}
@@ -133,6 +159,8 @@ impl Store {
         let mut store = Self {
             library: Arc::default(),
             loading: false,
+            notice: None,
+            undo: Vec::new(),
         };
         store.reload(cx);
         store
@@ -147,6 +175,10 @@ impl Store {
         cx.spawn(async move |this, cx| {
             let library = cx.background_spawn(async { Library::load() }).await;
             this.update(cx, |this, cx| {
+                if library.db_bytes != this.library.db_bytes {
+                    // Going back would throw away what changed outside.
+                    this.undo.clear();
+                }
                 this.library = Arc::new(library);
                 this.loading = false;
                 cx.emit(StoreEvent::Loaded);
@@ -155,5 +187,193 @@ impl Store {
             .ok();
         })
         .detach();
+    }
+
+    pub fn dismiss_notice(&mut self, cx: &mut Context<Self>) {
+        self.notice = None;
+        cx.notify();
+    }
+
+    /// Changes the collections and saves them right away. `done` is the
+    /// message if it works. Returns whether it did.
+    pub fn edit_collections(
+        &mut self,
+        done: impl Into<String>,
+        change: impl FnOnce(&mut Vec<Collection>),
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut db = self.library.db.clone();
+        change(&mut db.collections);
+        let previous = self.library.db_bytes.clone();
+        let result = self.save(db.encode(), cx);
+        if let (Ok(true), Some(previous)) = (&result, previous) {
+            self.undo.push(previous);
+        }
+        self.finish(result, done.into(), true, cx)
+    }
+
+    pub fn undo(&mut self, cx: &mut Context<Self>) {
+        let Some(previous) = self.undo.last().cloned() else {
+            return;
+        };
+        let result = self.save(previous, cx);
+        if result.is_ok() {
+            self.undo.pop();
+        }
+        self.finish(result, "Change undone".into(), false, cx);
+    }
+
+    fn finish(
+        &mut self,
+        result: Result<bool, String>,
+        done: String,
+        can_undo: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let ok = result.is_ok();
+        self.notice = Some(match result {
+            Ok(changed) => Notice {
+                text: if changed {
+                    done
+                } else {
+                    "Nothing to change".into()
+                },
+                is_error: false,
+                can_undo: changed && can_undo,
+            },
+            Err(text) => Notice {
+                text,
+                is_error: true,
+                can_undo: false,
+            },
+        });
+        cx.notify();
+        ok
+    }
+
+    /// Writes `collection.db`. `Ok(false)` means it already was like that.
+    fn save(&mut self, new: Vec<u8>, cx: &mut Context<Self>) -> Result<bool, String> {
+        let (Some(dir), Some(current)) = (&self.library.osu_dir, &self.library.db_bytes) else {
+            return Err("collection.db could not be read, so it can't be changed.".into());
+        };
+        if new == *current {
+            return Ok(false);
+        }
+        let db = Database::parse(&new).map_err(|e| e.to_string())?;
+        if install::is_running(dir) {
+            return Err(
+                "Close osu! first. While it is open, it overwrites changes to collections.".into(),
+            );
+        }
+        match collection_db::save(
+            &dir.join("collection.db"),
+            current,
+            &new,
+            &self.library.data_dir.join("collection-backups"),
+        ) {
+            Ok(()) => {
+                let library = Arc::make_mut(&mut self.library);
+                library.set_db(db);
+                library.db_bytes = Some(new);
+                cx.emit(StoreEvent::CollectionsChanged);
+                Ok(true)
+            }
+            Err(SaveError::ChangedOnDisk) => {
+                self.reload(cx);
+                Err(
+                    "Your collections had changed outside this app. They were reloaded; try again."
+                        .into(),
+                )
+            }
+            Err(SaveError::Io(e)) => Err(format!("Could not save the collections: {e}")),
+        }
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    // Not `super::*`: it would replace #[test] with GPUI's own.
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use gpui_kit::{AppContext, TestAppContext};
+
+    use super::{Collection, Database, Library, Store};
+
+    /// A folder with only a `collection.db`, removed at the end of the test.
+    pub struct FakeOsu(pub PathBuf);
+
+    impl FakeOsu {
+        pub fn new(name: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("osu-toolbox-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(dir.join("Songs")).unwrap();
+            std::fs::create_dir_all(dir.join("Skins")).unwrap();
+            let mut db = Database::default();
+            db.collections.push(Collection {
+                name: "Farm".into(),
+                beatmap_md5s: vec!["aa".into()],
+            });
+            std::fs::write(dir.join("collection.db"), db.encode()).unwrap();
+            Self(dir)
+        }
+
+        pub fn store(&self) -> Store {
+            Store {
+                library: Arc::new(Library::load_from(self.0.clone(), self.0.join("data"))),
+                loading: false,
+                notice: None,
+                undo: Vec::new(),
+            }
+        }
+
+        /// The collections as they are on disk: name and beatmaps.
+        pub fn saved(&self) -> Vec<(String, Vec<String>)> {
+            let bytes = std::fs::read(self.0.join("collection.db")).unwrap();
+            let db = Database::parse(&bytes).unwrap();
+            db.collections
+                .into_iter()
+                .map(|c| (c.name, c.beatmap_md5s))
+                .collect()
+        }
+    }
+
+    impl Drop for FakeOsu {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn edits_are_saved_and_undone(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("edit");
+        let original = osu.saved();
+        let store = cx.new(|_| osu.store());
+        store.update(cx, |store, cx| {
+            assert!(store.edit_collections("done", |c| c[0].name = "Jumps".into(), cx));
+            assert_eq!(osu.saved()[0].0, "Jumps");
+            assert_eq!(store.library.collections()[0].name, "Jumps");
+            assert!(store.notice.as_ref().unwrap().can_undo);
+
+            store.undo(cx);
+            assert_eq!(osu.saved(), original);
+            assert_eq!(store.library.collections()[0].name, "Farm");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_damaged_file_is_never_written(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("damaged");
+        std::fs::write(osu.0.join("collection.db"), b"garbage").unwrap();
+        let store = cx.new(|_| osu.store());
+        store.update(cx, |store, cx| {
+            assert!(!store.library.errors.is_empty());
+            assert!(!store.edit_collections("done", |c| c.clear(), cx));
+            assert!(store.notice.as_ref().unwrap().is_error);
+        });
+        assert_eq!(
+            std::fs::read(osu.0.join("collection.db")).unwrap(),
+            b"garbage"
+        );
     }
 }

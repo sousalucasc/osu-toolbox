@@ -41,6 +41,36 @@ fn dir_from_command(command: &str) -> Option<PathBuf> {
     Path::new(exe).parent().map(Path::to_path_buf)
 }
 
+/// Whether this osu! is open. It keeps the collections in memory and writes
+/// them on exit, which would undo any change made meanwhile.
+pub fn is_running(osu_dir: &Path) -> bool {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    let Ok(mut system) = System::new() else {
+        return false;
+    };
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing().with_exe(UpdateKind::Always),
+    );
+    let exe = osu_dir.join("osu!.exe");
+    let same = |path: &Path| {
+        path.to_string_lossy()
+            .eq_ignore_ascii_case(&exe.to_string_lossy())
+    };
+    system
+        .processes()
+        .values()
+        .any(|p| p.exe().is_some_and(same))
+}
+
+/// Where the app keeps its own files, such as backups.
+pub fn data_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map_or_else(std::env::temp_dir, PathBuf::from)
+        .join("osu-toolbox")
+}
+
 /// The beatmap folder. Players can change it, and the choice is stored in
 /// `osu!.<user>.cfg`.
 pub fn songs_dir(osu_dir: &Path) -> PathBuf {
@@ -73,5 +103,25 @@ mod tests {
     #[test]
     fn ignores_unquoted_command() {
         assert_eq!(dir_from_command(r"C:\osu\osu!.exe %1"), None);
+    }
+
+    #[test]
+    fn notices_when_this_osu_is_open() {
+        let dir = std::env::temp_dir().join(format!("osu-toolbox-run-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Any program that stays open for a while does the job.
+        std::fs::copy(r"C:\Windows\System32\PING.EXE", dir.join("osu!.exe")).unwrap();
+        assert!(!is_running(&dir));
+        let mut child = std::process::Command::new(dir.join("osu!.exe"))
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let open = is_running(&dir);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(open);
+        assert!(!is_running(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

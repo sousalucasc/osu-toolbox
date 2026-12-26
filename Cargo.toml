@@ -5,4 +5,5 @@ edition = "2021"
 
 [dependencies]
 gpui-kit = "1"
+rosu-pp = "4.0.1"
 winreg = "0.56.0"

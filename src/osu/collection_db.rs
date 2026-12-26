@@ -1,11 +1,12 @@
-//! Leitor do `collection.db` do osu! stable. Só lê, nunca escreve.
+//! Reader for osu! stable's `collection.db`. It never writes.
 //!
-//! Formato: i32 versão, i32 quantidade de coleções e, para cada uma, o nome,
-//! i32 quantidade de mapas e o MD5 de cada mapa. Textos são 0x00 (vazio) ou
-//! 0x0b + tamanho em ULEB128 + UTF-8. Inteiros são little-endian.
+//! Format: i32 version, i32 collection count and, for each one, its name,
+//! i32 beatmap count and the MD5 of each beatmap.
 
 use std::io::{self, ErrorKind};
 use std::path::Path;
+
+use super::reader::Reader;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Collection {
@@ -13,7 +14,7 @@ pub struct Collection {
     pub beatmap_md5s: Vec<String>,
 }
 
-/// Lê as coleções. Se o arquivo não existe, o jogador ainda não criou nenhuma.
+/// Reads the collections. No file means the player has not created any yet.
 pub fn read(path: &Path) -> io::Result<Vec<Collection>> {
     match std::fs::read(path) {
         Ok(bytes) => parse(&bytes),
@@ -23,11 +24,11 @@ pub fn read(path: &Path) -> io::Result<Vec<Collection>> {
 }
 
 fn parse(bytes: &[u8]) -> io::Result<Vec<Collection>> {
-    let mut reader = Reader { rest: bytes };
+    let mut reader = Reader::new(bytes);
     let _version = reader.i32()?;
     let count = reader.count()?;
 
-    // Sem reservar memória pelo `count`: num arquivo corrompido ele pode ser enorme.
+    // Don't reserve memory from `count`: it can be huge in a corrupted file.
     let mut collections = Vec::new();
     for _ in 0..count {
         let name = reader.string()?;
@@ -38,63 +39,6 @@ fn parse(bytes: &[u8]) -> io::Result<Vec<Collection>> {
         collections.push(Collection { name, beatmap_md5s });
     }
     Ok(collections)
-}
-
-struct Reader<'a> {
-    rest: &'a [u8],
-}
-
-impl<'a> Reader<'a> {
-    fn take(&mut self, len: usize) -> io::Result<&'a [u8]> {
-        let (head, tail) = self
-            .rest
-            .split_at_checked(len)
-            .ok_or_else(|| invalid("arquivo terminou antes do esperado"))?;
-        self.rest = tail;
-        Ok(head)
-    }
-
-    fn u8(&mut self) -> io::Result<u8> {
-        Ok(self.take(1)?[0])
-    }
-
-    fn i32(&mut self) -> io::Result<i32> {
-        let b = self.take(4)?;
-        Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    }
-
-    fn count(&mut self) -> io::Result<usize> {
-        usize::try_from(self.i32()?).map_err(|_| invalid("quantidade negativa"))
-    }
-
-    fn string(&mut self) -> io::Result<String> {
-        match self.u8()? {
-            0x00 => Ok(String::new()),
-            0x0b => {
-                let len = self.uleb128()?;
-                String::from_utf8(self.take(len)?.to_vec())
-                    .map_err(|_| invalid("texto não é UTF-8"))
-            }
-            _ => Err(invalid("marcador de texto desconhecido")),
-        }
-    }
-
-    fn uleb128(&mut self) -> io::Result<usize> {
-        let mut value = 0usize;
-        // 4 bytes já dão 256 MB, muito além de qualquer texto real.
-        for shift in [0, 7, 14, 21] {
-            let byte = self.u8()?;
-            value |= usize::from(byte & 0x7f) << shift;
-            if byte & 0x80 == 0 {
-                return Ok(value);
-            }
-        }
-        Err(invalid("tamanho de texto inválido"))
-    }
-}
-
-fn invalid(message: &str) -> io::Error {
-    io::Error::new(ErrorKind::InvalidData, message)
 }
 
 #[cfg(test)]
@@ -128,7 +72,7 @@ mod tests {
 
     #[test]
     fn parses_collections() {
-        // Mais de 127 bytes, para o tamanho ocupar dois bytes, e fora do ASCII.
+        // Over 127 bytes, so the length takes two bytes, and not ASCII.
         let name = "◕ᴗ◕✿ ".repeat(20);
         let collections = parse(&sample(&name)).unwrap();
         assert_eq!(collections.len(), 2);
@@ -142,12 +86,12 @@ mod tests {
     fn rejects_file_truncated_at_any_point() {
         let data = sample("Farm");
         for len in 0..data.len() {
-            assert!(parse(&data[..len]).is_err(), "aceitou {len} bytes");
+            assert!(parse(&data[..len]).is_err(), "accepted {len} bytes");
         }
     }
 
     #[test]
     fn missing_file_means_no_collections() {
-        assert!(read(Path::new("nao-existe.db")).unwrap().is_empty());
+        assert!(read(Path::new("does-not-exist.db")).unwrap().is_empty());
     }
 }

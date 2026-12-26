@@ -3,7 +3,7 @@
     { "path": "." }
   ],
   "settings": {
-    // Esconde a saída de compilação e arquivos internos da barra lateral
+    // Hides build output and internal files from the sidebar
     "files.exclude": {
       "target": true,
       "**/.git": true
@@ -15,7 +15,7 @@
       "**/target/**": true
     },
 
-    // Formata e roda o clippy ao salvar
+    // Formats and runs clippy on save
     "editor.formatOnSave": true,
     "rust-analyzer.check.command": "clippy",
 

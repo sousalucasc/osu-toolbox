@@ -1,0 +1,449 @@
+//! Lists skins and creates a new one by mixing parts of several.
+
+use std::collections::HashSet;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use super::beatmap_file::safe_file_name;
+use super::reader::invalid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Part {
+    Cursor,
+    Circles,
+    Sliders,
+    Judgements,
+    Hud,
+    Sounds,
+}
+
+impl Part {
+    #[cfg(test)]
+    const ALL: [Part; 6] = [
+        Part::Cursor,
+        Part::Circles,
+        Part::Sliders,
+        Part::Judgements,
+        Part::Hud,
+        Part::Sounds,
+    ];
+
+    /// The skin.ini keys that go with the part; without them it looks different.
+    fn ini_keys(self) -> &'static [&'static str] {
+        match self {
+            Part::Cursor => &[
+                "CursorCentre",
+                "CursorExpand",
+                "CursorRotate",
+                "CursorTrailRotate",
+            ],
+            Part::Circles => &[
+                "HitCirclePrefix",
+                "HitCircleOverlap",
+                "HitCircleOverlayAboveNumber",
+                // osu! also accepts this misspelling, common in old skins.
+                "HitCircleOverlayAboveNumer",
+            ],
+            Part::Sliders => &[
+                "AllowSliderBallTint",
+                "SliderBallFlip",
+                "SliderBallFrames",
+                "SliderStyle",
+                "SliderBall",
+                "SliderBorder",
+                "SliderTrackOverride",
+            ],
+            Part::Judgements => &[],
+            Part::Hud => &[
+                "ScorePrefix",
+                "ScoreOverlap",
+                "ComboPrefix",
+                "ComboOverlap",
+                "InputOverlayText",
+            ],
+            Part::Sounds => &["LayeredHitSounds", "SpinnerFrequencyModulate"],
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Skin {
+    pub name: String,
+    pub dir: PathBuf,
+    ini: String,
+    /// Relative paths, with `/`, as they are on disk.
+    files: Vec<String>,
+}
+
+impl Skin {
+    fn load(dir: PathBuf) -> io::Result<Self> {
+        let name = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut files = Vec::new();
+        list_files(&dir, "", &mut files)?;
+        files.sort();
+        let ini = files
+            .iter()
+            .find(|f| f.eq_ignore_ascii_case("skin.ini"))
+            .and_then(|f| std::fs::read(dir.join(f)).ok())
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .unwrap_or_default();
+        Ok(Self {
+            name,
+            dir,
+            ini,
+            files,
+        })
+    }
+
+    /// The image of an element, in high resolution if there is one.
+    pub fn image(&self, element: &str) -> Option<PathBuf> {
+        [format!("{element}@2x.png"), format!("{element}.png")]
+            .iter()
+            .find_map(|wanted| self.files.iter().find(|f| f.eq_ignore_ascii_case(wanted)))
+            .map(|f| self.dir.join(f))
+    }
+
+    /// The image of a hit circle number, in the font the skin uses.
+    pub fn circle_number(&self, digit: u8) -> Option<PathBuf> {
+        self.image(&format!(
+            "{}-{digit}",
+            self.prefix("HitCirclePrefix", "default")
+        ))
+    }
+
+    pub fn score_number(&self, digit: u8) -> Option<PathBuf> {
+        self.image(&format!("{}-{digit}", self.prefix("ScorePrefix", "score")))
+    }
+
+    fn prefix(&self, key: &str, default: &str) -> String {
+        ini_get(&self.ini, key).map_or_else(|| default.to_owned(), |v| v.replace('\\', "/"))
+    }
+
+    pub fn count(&self, part: Part) -> usize {
+        self.files
+            .iter()
+            .filter(|f| self.part_of(f) == Some(part))
+            .count()
+    }
+
+    /// The part a file belongs to; `None` always comes from the base skin.
+    fn part_of(&self, file: &str) -> Option<Part> {
+        let lower = file.to_lowercase();
+        let (stem, extension) = lower.rsplit_once('.')?;
+        if matches!(extension, "wav" | "ogg" | "mp3") {
+            return Some(Part::Sounds);
+        }
+        let stem = stem.strip_suffix("@2x").unwrap_or(stem);
+        let starts = |list: &[&str]| list.iter().any(|p| stem.starts_with(p));
+        let font = |key: &str, default: &str| {
+            stem.strip_prefix(&self.prefix(key, default).to_lowercase())
+                .is_some_and(|rest| rest.starts_with('-'))
+        };
+
+        if font("HitCirclePrefix", "default")
+            || starts(&["hitcircle", "approachcircle", "followpoint"])
+        {
+            Some(Part::Circles)
+        } else if font("ScorePrefix", "score")
+            || font("ComboPrefix", "score")
+            || starts(&[
+                "scorebar-",
+                "inputoverlay-",
+                "section-",
+                "ready",
+                "count1",
+                "count2",
+                "count3",
+            ])
+            || stem == "go"
+        {
+            Some(Part::Hud)
+        } else if starts(&["cursor"]) {
+            Some(Part::Cursor)
+        } else if starts(&["slider", "reversearrow"]) {
+            Some(Part::Sliders)
+        } else if starts(&["hit0", "hit50", "hit100", "hit300", "particle", "lighting"]) {
+            Some(Part::Judgements)
+        } else {
+            None
+        }
+    }
+}
+
+/// Longest side of a .png in osu! units, where @2x counts as half. Only reads
+/// the file header.
+pub fn image_size(path: &Path) -> Option<f32> {
+    use std::io::Read;
+    let mut header = [0; 24];
+    std::fs::File::open(path)
+        .ok()?
+        .read_exact(&mut header)
+        .ok()?;
+    if &header[12..16] != b"IHDR" {
+        return None;
+    }
+    let side = |at: usize| {
+        u32::from_be_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]])
+    };
+    let scale = if path.file_stem()?.to_string_lossy().ends_with("@2x") {
+        0.5
+    } else {
+        1.0
+    };
+    Some(side(16).max(side(20)) as f32 * scale)
+}
+
+/// Every installed skin, in alphabetical order.
+pub fn list(osu_dir: &Path) -> io::Result<Vec<Skin>> {
+    let mut skins = Vec::new();
+    for entry in std::fs::read_dir(osu_dir.join("Skins"))? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            // One unreadable folder must not hide the others.
+            if let Ok(skin) = Skin::load(entry.path()) {
+                if !skin.files.is_empty() {
+                    skins.push(skin);
+                }
+            }
+        }
+    }
+    skins.sort_by_key(|s| s.name.to_lowercase());
+    Ok(skins)
+}
+
+fn list_files(dir: &Path, prefix: &str, out: &mut Vec<String>) -> io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = format!("{prefix}{}", entry.file_name().to_string_lossy());
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            list_files(&entry.path(), &format!("{name}/"), out)?;
+        } else if kind.is_file() && is_skin_file(&name) {
+            out.push(name);
+        }
+    }
+    Ok(())
+}
+
+/// Ignores what is not part of the skin, such as leftover .psd and .rar files.
+fn is_skin_file(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(_, extension)| {
+        ["png", "jpg", "jpeg", "wav", "ogg", "mp3", "ini"]
+            .iter()
+            .any(|e| extension.eq_ignore_ascii_case(e))
+    })
+}
+
+/// Creates the folder `name` with the `base` skin and the swapped parts. The
+/// source skins are not changed, and an existing skin is never overwritten.
+pub fn mix(
+    osu_dir: &Path,
+    name: &str,
+    base: &Skin,
+    swaps: &[(Part, &Skin)],
+) -> io::Result<PathBuf> {
+    let folder = safe_file_name(name);
+    if folder.is_empty() {
+        return Err(invalid("choose a name for the skin"));
+    }
+    let target = osu_dir.join("Skins").join(&folder);
+    std::fs::create_dir(&target)?;
+
+    let result = copy_parts(&target, &folder, base, swaps);
+    if result.is_err() {
+        // Only the folder created just above, so no half-made skin is left.
+        let _ = std::fs::remove_dir_all(&target);
+    }
+    result.map(|()| target)
+}
+
+fn copy_parts(target: &Path, name: &str, base: &Skin, swaps: &[(Part, &Skin)]) -> io::Result<()> {
+    let swapped: HashSet<Part> = swaps.iter().map(|(part, _)| *part).collect();
+    // Swapped parts go first: if two names clash, they win.
+    for (part, skin) in swaps {
+        for file in skin.files.iter().filter(|f| skin.part_of(f) == Some(*part)) {
+            copy_new(skin, file, target)?;
+        }
+    }
+    for file in &base.files {
+        let replaced = base
+            .part_of(file)
+            .is_some_and(|part| swapped.contains(&part));
+        if !replaced && !file.eq_ignore_ascii_case("skin.ini") {
+            copy_new(base, file, target)?;
+        }
+    }
+
+    let mut ini = if base.ini.trim().is_empty() {
+        "[General]\r\nVersion: 1.0\r\n".to_owned()
+    } else {
+        base.ini.clone()
+    };
+    ini = ini_set(&ini, "Name", Some(name));
+    for (part, skin) in swaps {
+        for key in part.ini_keys() {
+            ini = ini_set(&ini, key, ini_get(&skin.ini, key));
+        }
+    }
+    std::fs::write(target.join("skin.ini"), ini)
+}
+
+fn copy_new(skin: &Skin, file: &str, target: &Path) -> io::Result<()> {
+    let to = target.join(file);
+    if to.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::copy(skin.dir.join(file), to).map(drop)
+}
+
+fn ini_entry(line: &str) -> Option<(&str, &str)> {
+    let line = line.trim();
+    if line.starts_with("//") {
+        return None;
+    }
+    let (key, value) = line.split_once(':')?;
+    let value = value.split("//").next().unwrap_or("").trim();
+    Some((key.trim(), value))
+}
+
+/// First match for the key outside the [Mania] sections, which repeat.
+fn ini_get<'a>(ini: &'a str, key: &str) -> Option<&'a str> {
+    let mut mania = false;
+    for line in ini.lines() {
+        if line.trim().starts_with('[') {
+            mania = line.trim().eq_ignore_ascii_case("[mania]");
+        } else if !mania {
+            if let Some((k, value)) = ini_entry(line) {
+                if k.eq_ignore_ascii_case(key) && !value.is_empty() {
+                    return Some(value);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Replaces the key, or removes it if `value` is `None` so the default applies.
+fn ini_set(ini: &str, key: &str, value: Option<&str>) -> String {
+    let section = match key {
+        "SliderBall" | "SliderBorder" | "SliderTrackOverride" => "[Colours]",
+        k if k.ends_with("Prefix") || (k.ends_with("Overlap")) => "[Fonts]",
+        "InputOverlayText" => "[Colours]",
+        _ => "[General]",
+    };
+    let mut lines: Vec<String> = Vec::new();
+    let mut mania = false;
+    for line in ini.lines() {
+        if line.trim().starts_with('[') {
+            mania = line.trim().eq_ignore_ascii_case("[mania]");
+        }
+        let same = ini_entry(line).is_some_and(|(k, _)| k.eq_ignore_ascii_case(key));
+        if mania || !same {
+            lines.push(line.to_owned());
+        }
+    }
+    if let Some(value) = value {
+        let entry = format!("{key}: {value}");
+        match lines
+            .iter()
+            .position(|l| l.trim().eq_ignore_ascii_case(section))
+        {
+            Some(ix) => lines.insert(ix + 1, entry),
+            None => {
+                // Adding it at the end is fine: each section has its own header.
+                lines.push(section.to_owned());
+                lines.push(entry);
+            }
+        }
+    }
+    lines.join("\r\n") + "\r\n"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make(root: &Path, name: &str, ini: &str, files: &[&str]) -> Skin {
+        let dir = root.join("Skins").join(name);
+        for file in files {
+            let path = dir.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, name).unwrap();
+        }
+        std::fs::write(dir.join("skin.ini"), ini).unwrap();
+        Skin::load(dir).unwrap()
+    }
+
+    #[test]
+    fn mixes_parts_without_touching_sources() {
+        let root = std::env::temp_dir().join(format!("osu-toolbox-skin-{}", std::process::id()));
+        let base = make(
+            &root,
+            "base",
+            "[General]\nName: base\nCursorRotate: 1\n[Fonts]\nHitCirclePrefix: default\n[Mania]\nKeys: 4\n",
+            &["cursor.png", "default-1.png", "hitcircle.png", "hit300.png", "menu-back.png", "x.psd"],
+        );
+        let other = make(
+            &root,
+            "other",
+            "[Fonts]\nHitCirclePrefix: Fonts\\num // font\n",
+            &[
+                "cursor@2x.png",
+                "Fonts/num-1.png",
+                "hitcircle.png",
+                "normal-hitnormal.wav",
+            ],
+        );
+        assert_eq!(other.count(Part::Circles), 2);
+
+        let swaps = [(Part::Circles, &other), (Part::Cursor, &other)];
+        let out = mix(&root, "new: skin", &base, &swaps).unwrap();
+        let from = |file: &str| std::fs::read_to_string(out.join(file)).ok();
+        assert_eq!(out.file_name().unwrap(), "new skin");
+        assert_eq!(from("hitcircle.png").as_deref(), Some("other"));
+        assert_eq!(from("Fonts/num-1.png").as_deref(), Some("other"));
+        assert_eq!(from("cursor@2x.png").as_deref(), Some("other"));
+        assert_eq!(from("cursor.png"), None, "the old cursor must not remain");
+        assert_eq!(from("default-1.png"), None);
+        assert_eq!(from("hit300.png").as_deref(), Some("base"));
+        assert_eq!(from("menu-back.png").as_deref(), Some("base"));
+        assert_eq!(
+            from("normal-hitnormal.wav"),
+            None,
+            "sounds were not swapped"
+        );
+        assert_eq!(from("x.psd"), None);
+
+        let ini = from("skin.ini").unwrap();
+        assert_eq!(ini_get(&ini, "Name"), Some("new skin"));
+        assert_eq!(ini_get(&ini, "HitCirclePrefix"), Some("Fonts\\num"));
+        assert_eq!(ini_get(&ini, "CursorRotate"), None);
+        assert!(ini.contains("Keys: 4"));
+
+        // Same name again: an error, and the existing skin is still there.
+        let again = mix(&root, "new skin", &base, &[]).unwrap_err();
+        assert_eq!(again.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(from("hitcircle.png").as_deref(), Some("other"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs osu! installed"]
+    fn lists_the_real_skins() {
+        let dir = crate::osu::install::find().expect("osu! installed");
+        for skin in list(&dir).unwrap() {
+            let counts = Part::ALL.map(|p| skin.count(p));
+            println!(
+                "{:45} {counts:?} n:{}",
+                skin.name,
+                skin.circle_number(1).is_some()
+            );
+        }
+    }
+}

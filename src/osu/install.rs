@@ -1,19 +1,19 @@
-//! Descobre onde o osu! stable está instalado.
+//! Finds where osu! stable is installed.
 
 use std::path::{Path, PathBuf};
 
 use winreg::enums::HKEY_CLASSES_ROOT;
 use winreg::RegKey;
 
-/// Chaves que o osu! stable registra ao se associar aos arquivos .osz/.osk.
-/// O lazer usa outros nomes, então não há risco de confundir os dois.
+/// Keys that osu! stable registers when it associates with .osz/.osk files.
+/// lazer uses other names, so the two can't be confused.
 const REGISTRY_KEYS: [&str; 2] = [
     r"osustable.File.osz\shell\open\command",
     r"osustable.File.osk\shell\open\command",
 ];
 
-/// Procura, em ordem: variável `OSU_PATH`, registro do Windows e a pasta
-/// padrão `%LOCALAPPDATA%\osu!`. Só aceita pastas que tenham o `osu!.exe`.
+/// Looks, in order, at the `OSU_PATH` variable, the Windows registry and the
+/// default `%LOCALAPPDATA%\osu!`. Only accepts folders that have `osu!.exe`.
 pub fn find() -> Option<PathBuf> {
     let from_env = std::env::var_os("OSU_PATH").map(PathBuf::from);
     let from_registry = REGISTRY_KEYS.iter().filter_map(|key| registry_dir(key));
@@ -35,12 +35,29 @@ fn registry_dir(key: &str) -> Option<PathBuf> {
     dir_from_command(&command)
 }
 
-/// Extrai a pasta de um comando no formato `"G:\osu\osu!.exe" "%1"`.
+/// Extracts the folder from a command such as `"G:\osu\osu!.exe" "%1"`.
 fn dir_from_command(command: &str) -> Option<PathBuf> {
     let exe = command.strip_prefix('"')?.split('"').next()?;
     Path::new(exe).parent().map(Path::to_path_buf)
 }
 
+/// The beatmap folder. Players can change it, and the choice is stored in
+/// `osu!.<user>.cfg`.
+pub fn songs_dir(osu_dir: &Path) -> PathBuf {
+    let configured = std::env::var("USERNAME")
+        .ok()
+        .and_then(|user| std::fs::read_to_string(osu_dir.join(format!("osu!.{user}.cfg"))).ok())
+        .and_then(|cfg| config_value(&cfg, "BeatmapDirectory"));
+    osu_dir.join(configured.as_deref().unwrap_or("Songs"))
+}
+
+fn config_value(cfg: &str, key: &str) -> Option<String> {
+    cfg.lines()
+        .filter_map(|line| line.split_once('='))
+        .find(|(k, _)| k.trim() == key)
+        .map(|(_, v)| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -3,6 +3,9 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use md5::{Digest, Md5};
+
+use super::osu_db::Beatmap;
 use super::reader::invalid;
 
 /// Added to the tags of created beatmaps, to find them all in osu!'s search.
@@ -189,6 +192,45 @@ pub fn background(source: &str) -> Option<&str> {
         .and_then(|line| line.split('"').nth(1))
 }
 
+/// What `osu!.db` would say about a beatmap that is not in it yet. The stars
+/// are left out, because they take longer.
+pub fn describe(bytes: &[u8], folder: &str, file: &str) -> io::Result<Beatmap> {
+    let map = rosu_pp::Beatmap::from_bytes(bytes)?;
+    let source = String::from_utf8_lossy(bytes);
+    let field = |name: &str| {
+        source
+            .lines()
+            .skip_while(|line| line.trim_end() != "[Metadata]")
+            .skip(1)
+            .take_while(|line| !line.starts_with('['))
+            .filter_map(|line| line.split_once(':'))
+            .find(|(key, _)| key.trim() == name)
+            .map(|(_, value)| value.trim().to_owned())
+            .unwrap_or_default()
+    };
+    let length_ms = map.hit_objects.last().map_or(0.0, |o| o.start_time);
+    let hash = Md5::digest(bytes);
+    Ok(Beatmap {
+        artist: field("Artist"),
+        title: field("Title"),
+        creator: field("Creator"),
+        difficulty: field("Version"),
+        md5: hash.iter().map(|b| format!("{b:02x}")).collect(),
+        file: file.to_owned(),
+        folder: folder.to_owned(),
+        ar: map.ar,
+        cs: map.cs,
+        hp: map.hp,
+        od: map.od,
+        mode: map.mode as u8,
+        bpm: map.bpm() as f32,
+        length_secs: (length_ms / 1000.0) as u32,
+        map_id: field("BeatmapID").parse().unwrap_or(0),
+        set_id: field("BeatmapSetID").parse().unwrap_or(-1),
+        ..Default::default()
+    })
+}
+
 /// Star rating without mods, calculated from scratch.
 pub fn stars(source: &str) -> Option<f32> {
     let map = rosu_pp::Beatmap::from_bytes(source.as_bytes()).ok()?;
@@ -209,6 +251,21 @@ mod tests {
         cs: 4.0,
         hp: 5.0,
     };
+
+    #[test]
+    fn describes_a_file_like_the_database() {
+        let map = describe(MAP.as_bytes(), "45 Song", "song.osu").unwrap();
+        assert_eq!(map.title, "Song: Remix");
+        assert_eq!(map.difficulty, "Insane");
+        assert_eq!((map.map_id, map.set_id), (123, 45));
+        // Without an ApproachRate, osu! uses the OD.
+        assert_eq!((map.ar, map.od, map.cs, map.hp), (8.0, 8.0, 4.0, 5.0));
+        assert_eq!(
+            (map.folder.as_str(), map.file.as_str()),
+            ("45 Song", "song.osu")
+        );
+        assert_eq!((map.md5.len(), map.length_secs), (32, 1));
+    }
 
     #[test]
     fn retune_changes_only_difficulty_and_identity() {

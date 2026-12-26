@@ -357,13 +357,16 @@ impl MapList {
         self.set_marked(HashSet::new(), cx);
     }
 
-    /// Selects a beatmap chosen elsewhere, if it is in the list.
+    /// Selects only a beatmap chosen elsewhere, or nothing if it is not in
+    /// the list.
     pub fn reveal(&mut self, md5: &str, cx: &mut Context<Self>) {
         let map = self.library(cx).map(md5);
         let row = map.and_then(|map| self.rows.iter().position(|ix| *ix == map));
         if let Some(row) = row {
             self.click(row, Modifiers::default(), cx);
             self.scroll.scroll_to_item(row, ScrollStrategy::Center);
+        } else {
+            self.clear_selection(cx);
         }
     }
 

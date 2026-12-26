@@ -156,6 +156,9 @@ impl Toolbox {
         }
         self.section = section;
         self.skins.update(cx, |skins, cx| skins.leave(cx));
+        self.trainer.update(cx, |trainer, _| {
+            trainer.set_visible(section == Section::Trainer)
+        });
         ui::apply_theme(section.hue(), cx);
         self.highlight.go(section as u8 as f32, motion::SMOOTH);
         self.enter = Tween::between(0.0, 1.0, motion::SMOOTH);

@@ -1,10 +1,12 @@
 //! Trainer: adjusts a beatmap's AR, OD, CS and HP and creates a new difficulty.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -14,6 +16,7 @@ use super::details::Cover;
 use super::map_list::{MapList, MapListEvent};
 use super::{duration, empty, icon, number, panel, star_pill};
 use crate::osu::beatmap_file::{self, ar_with_dt, od_with_dt, Difficulty};
+use crate::osu::live::{Live, Picked, Watcher};
 use crate::osu::osu_db::Beatmap;
 use crate::store::{Store, StoreEvent};
 
@@ -56,6 +59,11 @@ impl Setting {
     }
 }
 
+/// How often to check whether there is something to follow.
+const IDLE: Duration = Duration::from_millis(300);
+/// osu! may still be writing a new beatmap, so it is read a few times.
+const READS: usize = 5;
+
 /// What is read from the chosen beatmap's file.
 struct MapFile {
     path: PathBuf,
@@ -86,6 +94,18 @@ pub struct TrainerView {
     status: Option<Status>,
     /// Replacing the task cancels the previous calculation.
     stars_task: Option<Task<()>>,
+    /// Whether this is the open screen. osu! is only read while it is.
+    visible: bool,
+    /// Whether to open what is picked in osu!'s song select.
+    following: bool,
+    live: Live,
+    /// The last beatmap picked in osu!. Only a different one is opened, so
+    /// choosing another one here is not undone.
+    picked: Option<Picked>,
+    /// A beatmap was sent here, so what osu! has now must not replace it.
+    keep_chosen: bool,
+    open_task: Option<Task<()>>,
+    _follow: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -104,6 +124,7 @@ impl TrainerView {
         let mut subscriptions = vec![
             cx.subscribe_in(&store, window, |this, _, event, window, cx| {
                 if let StoreEvent::Train(map) = event {
+                    this.keep_chosen = true;
                     this.choose((**map).clone(), window, cx);
                     this.list.update(cx, |list, cx| list.reveal(&map.md5, cx));
                 }
@@ -115,6 +136,9 @@ impl TrainerView {
                     let map = &library.maps[*ix];
                     let is_open = |c: &Chosen| c.map.md5 == map.md5;
                     if !this.chosen.as_ref().is_some_and(is_open) {
+                        // What osu! has is older than this choice, even if it
+                        // was not seen yet.
+                        this.keep_chosen |= this.picked.is_none();
                         this.choose(map.clone(), window, cx);
                     }
                 }
@@ -148,11 +172,156 @@ impl TrainerView {
             sliders,
             status: None,
             stars_task: None,
+            visible: false,
+            following: true,
+            live: Live::Searching,
+            picked: None,
+            keep_chosen: false,
+            open_task: None,
+            _follow: Self::follow(window, cx),
             _subscriptions: subscriptions,
         }
     }
 
+    /// Keeps an eye on osu! for as long as the screen exists.
+    fn follow(window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn_in(window, async move |this, cx| {
+            let mut watcher = Watcher::default();
+            loop {
+                let Ok(osu_dir) = this.update(cx, |this, cx| {
+                    let library = &this.store.read(cx).library;
+                    library.osu_dir.clone().filter(|_| this.is_following())
+                }) else {
+                    return;
+                };
+                let mut delay = IDLE;
+                if let Some(osu_dir) = osu_dir {
+                    let live;
+                    (watcher, live) = cx
+                        .background_spawn(async move {
+                            let live = watcher.poll(&osu_dir);
+                            (watcher, live)
+                        })
+                        .await;
+                    delay = watcher.delay();
+                    let seen = |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                        this.seen(live, window, cx)
+                    };
+                    if this.update_in(cx, seen).is_err() {
+                        return;
+                    }
+                }
+                cx.background_executor().timer(delay).await;
+            }
+        })
+    }
+
+    fn is_following(&self) -> bool {
+        self.visible && self.following
+    }
+
+    pub fn set_visible(&mut self, visible: bool) {
+        self.visible = visible;
+        self.live = Live::Searching;
+        if self.open_task.take().is_some() {
+            // It may not have finished opening, so it starts over next time.
+            self.picked = None;
+        }
+    }
+
+    fn set_following(&mut self, following: bool, cx: &mut Context<Self>) {
+        self.following = following;
+        self.live = Live::Searching;
+        // Turning it on opens what osu! has now, even if it was seen before.
+        self.picked = None;
+        self.keep_chosen = false;
+        self.open_task = None;
+        cx.notify();
+    }
+
+    fn seen(&mut self, live: Live, window: &mut Window, cx: &mut Context<Self>) {
+        // It may have been turned off while osu! was being read.
+        if !self.is_following() {
+            return;
+        }
+        if self.live != live {
+            self.live = live.clone();
+            cx.notify();
+        }
+        if let Live::SongSelect(Some(picked)) = live {
+            let keep = std::mem::take(&mut self.keep_chosen);
+            if self.picked.as_ref() != Some(&picked) {
+                self.picked = Some(picked.clone());
+                if !keep {
+                    self.open(picked, window, cx);
+                }
+            }
+        }
+    }
+
+    /// Opens what was picked in osu!, which may not be in `osu!.db` yet.
+    fn open(&mut self, picked: Picked, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_task = None;
+        let library = self.store.read(cx).library.clone();
+        let path = library.songs_dir.join(&picked.folder).join(&picked.file);
+        let known = library.map(&picked.md5).map(|ix| &library.maps[ix]);
+        if let Some(map) = known.filter(|map| library.map_path(map) == path) {
+            self.show(map.clone(), window, cx);
+            return;
+        }
+        let md5 = picked.md5.clone();
+        self.open_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let mut map = Err(std::io::ErrorKind::NotFound.into());
+            for _ in 0..READS {
+                let (path, picked) = (path.clone(), picked.clone());
+                let read = async move {
+                    let bytes = std::fs::read(path)?;
+                    beatmap_file::describe(&bytes, &picked.folder, &picked.file)
+                };
+                map = cx.background_spawn(read).await;
+                if map.as_ref().is_ok_and(|map| map.md5 == md5) {
+                    break;
+                }
+                cx.background_executor().timer(IDLE).await;
+            }
+            this.update_in(cx, |this, window, cx| {
+                this.open_task = None;
+                match map {
+                    // If it is still not the same, it was edited outside osu!.
+                    Ok(map) => this.show(map, window, cx),
+                    Err(e) => this.fail_to_open(&e, cx),
+                }
+            })
+            .ok();
+        }));
+    }
+
+    /// Closes the previous beatmap too, so that it is not changed by mistake.
+    fn fail_to_open(&mut self, error: &std::io::Error, cx: &mut Context<Self>) {
+        self.stars_task = None;
+        self.chosen = None;
+        self.status = Some(Status::Failed(format!(
+            "The beatmap picked in osu! could not be read: {error}"
+        )));
+        self.list.update(cx, |list, cx| list.clear_selection(cx));
+        cx.notify();
+    }
+
+    fn show(&mut self, map: Beatmap, window: &mut Window, cx: &mut Context<Self>) {
+        let md5 = map.md5.clone();
+        // Choosing it again would lose the changes made to it. The folder
+        // matters because the same beatmap can be in two of them.
+        let is_open = |c: &Chosen| {
+            (&c.map.md5, &c.map.folder, &c.map.file) == (&map.md5, &map.folder, &map.file)
+        };
+        if !self.chosen.as_ref().is_some_and(is_open) {
+            self.choose(map, window, cx);
+        }
+        self.list.update(cx, |list, cx| list.reveal(&md5, cx));
+    }
+
     fn choose(&mut self, map: Beatmap, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_task = None;
         let original = Difficulty {
             ar: map.ar,
             od: map.od,
@@ -229,7 +398,7 @@ impl TrainerView {
         self.stars_task = Some(cx.spawn(async move |this, cx| {
             // Waits for the slider to rest for a moment before recalculating.
             cx.background_executor()
-                .timer(std::time::Duration::from_millis(80))
+                .timer(Duration::from_millis(80))
                 .await;
             let stars = cx
                 .background_spawn(async move {
@@ -266,6 +435,44 @@ impl TrainerView {
             },
         );
         cx.notify();
+    }
+
+    fn render_follow(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let found = self.store.read(cx).library.osu_dir.is_some();
+        let note = match &self.live {
+            _ if !self.following => "Turn on to open what you pick in osu!'s song select",
+            _ if !found => "The osu! folder was not found",
+            Live::Closed => "osu! is not open",
+            Live::Blocked => "osu! can't be read. Choose a beatmap in the list instead",
+            Live::Searching => "Looking for osu!…",
+            Live::Elsewhere => "Connected. Waiting for song select",
+            Live::SongSelect(None) => "Connected. Waiting for a beatmap",
+            Live::SongSelect(Some(_)) => "Connected. Opens what you pick in song select",
+        };
+        let theme = cx.theme();
+        panel(cx).flex_shrink_0().child(
+            h_flex()
+                .h(px(44.))
+                .px_5()
+                .gap_4()
+                .child(
+                    Switch::new("follow")
+                        .label("Follow osu!")
+                        .checked(self.following)
+                        .on_click(
+                            cx.listener(|this, on: &bool, _, cx| this.set_following(*on, cx)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(note),
+                ),
+        )
     }
 
     fn render_banner(&mut self, window: &Window, cx: &mut App) -> impl IntoElement {
@@ -495,12 +702,18 @@ impl TrainerView {
         let banner = self.render_banner(window, cx).into_any_element();
         let card = panel(cx).size_full();
         let Some(chosen) = &self.chosen else {
+            if let Some(Status::Failed(error)) = &self.status {
+                let title = "Could not open this beatmap";
+                return card
+                    .child(empty("triangle-alert", title, error, cx))
+                    .into_any_element();
+            }
             return card
                 .child(empty(
                     "gauge",
                     "Choose a beatmap",
-                    "Click one in the list to change its AR, OD, CS and HP. The app creates a new \
-                     difficulty next to the original.",
+                    "Pick one in osu!'s song select or click one in the list to change its AR, \
+                     OD, CS and HP. The app creates a new difficulty next to the original.",
                     cx,
                 ))
                 .into_any_element();
@@ -533,6 +746,7 @@ impl TrainerView {
 impl Render for TrainerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let editor = self.render_editor(window, cx);
+        let follow = self.render_follow(cx).into_any_element();
         h_flex()
             .size_full()
             .items_start()
@@ -544,6 +758,242 @@ impl Render for TrainerView {
                     .h_full()
                     .child(self.list.clone()),
             )
-            .child(div().flex_1().min_w_0().h_full().child(editor))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .gap_2()
+                    .child(follow)
+                    .child(div().flex_1().min_h_0().child(editor)),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use gpui_kit::{AppContext, Entity, TestAppContext, VisualTestContext};
+
+    use super::{
+        Art, Beatmap, Live, Picked, Setting, Status, Store, StoreEvent, TrainerView, IDLE, READS,
+    };
+    use crate::store::tests::FakeOsu;
+    use crate::store::Library;
+
+    fn picked(name: &str) -> Live {
+        Live::SongSelect(Some(Picked {
+            md5: name.into(),
+            folder: "folder".into(),
+            file: format!("{name}.osu"),
+        }))
+    }
+
+    /// The Trainer open, with the beatmaps "a" and "b" in the database.
+    fn trainer<'a>(
+        osu: &FakeOsu,
+        cx: &'a mut TestAppContext,
+    ) -> (
+        Entity<Store>,
+        Entity<TrainerView>,
+        &'a mut VisualTestContext,
+    ) {
+        let maps = ["a", "b"].map(|name| Beatmap {
+            md5: name.into(),
+            title: name.into(),
+            folder: "folder".into(),
+            file: format!("{name}.osu"),
+            ar: 9.0,
+            ..Default::default()
+        });
+        let mut store = osu.store();
+        let mut library = Library::with_maps(maps.into());
+        library.songs_dir = osu.0.join("Songs");
+        store.library = Arc::new(library);
+        cx.update(gpui_kit::init);
+        let store = cx.new(|_| store);
+        let art = cx.new(|_| Art::default());
+        let cx = cx.add_empty_window();
+        let view = cx.update(|window, cx| {
+            let home = cx.focus_handle();
+            cx.new(|cx| TrainerView::new(store.clone(), art, home, window, cx))
+        });
+        view.update(cx, |view, cx| {
+            view.set_visible(true);
+            view.list.update(cx, |list, cx| list.refresh(cx));
+        });
+        (store, view, cx)
+    }
+
+    fn see(view: &Entity<TrainerView>, live: Live, cx: &mut VisualTestContext) {
+        view.update_in(cx, |view, window, cx| view.seen(live, window, cx));
+        cx.run_until_parked();
+    }
+
+    /// Long enough for every try at reading a file.
+    fn wait(cx: &mut VisualTestContext) {
+        for _ in 0..=READS {
+            cx.executor().advance_clock(IDLE);
+            cx.run_until_parked();
+        }
+    }
+
+    fn title(view: &Entity<TrainerView>, cx: &mut VisualTestContext) -> Option<String> {
+        view.update(cx, |view, _| {
+            view.chosen.as_ref().map(|c| c.map.title.clone())
+        })
+    }
+
+    #[gpui_kit::test]
+    fn opens_what_is_picked_in_osu(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("follow");
+        let (_, view, cx) = trainer(&osu, cx);
+        see(&view, picked("a"), cx);
+        assert_eq!(title(&view, cx).as_deref(), Some("a"));
+        view.update(cx, |view, cx| {
+            assert_eq!(view.list.read(cx).selected().len(), 1);
+            Setting::Ar.set(&mut view.target, 10.0);
+        });
+
+        // Playing it and coming back keeps the changes.
+        see(&view, Live::Elsewhere, cx);
+        see(&view, picked("a"), cx);
+        view.update(cx, |view, _| assert_eq!(view.target.ar, 10.0));
+
+        see(&view, picked("b"), cx);
+        assert_eq!(title(&view, cx).as_deref(), Some("b"));
+        view.update(cx, |view, _| assert_eq!(view.target.ar, 9.0));
+    }
+
+    #[gpui_kit::test]
+    fn what_was_chosen_here_stays_until_osu_changes(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("follow-keep");
+        let (store, view, cx) = trainer(&osu, cx);
+        let train = |name: &str, cx: &mut VisualTestContext| {
+            store.update(cx, |store, cx| {
+                let map = store.library.maps[store.library.map(name).unwrap()].clone();
+                cx.emit(StoreEvent::Train(Box::new(map)));
+            });
+            cx.run_until_parked();
+        };
+        // Sent from the collections before osu! was ever seen.
+        train("b", cx);
+        see(&view, picked("a"), cx);
+        see(&view, picked("a"), cx);
+        assert_eq!(title(&view, cx).as_deref(), Some("b"));
+
+        // osu! had not moved, so its next change counts.
+        train("b", cx);
+        see(&view, picked("a"), cx);
+        see(&view, picked("b"), cx);
+        see(&view, picked("a"), cx);
+        assert_eq!(title(&view, cx).as_deref(), Some("a"));
+    }
+
+    #[gpui_kit::test]
+    fn a_click_before_osu_is_found_is_kept(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("follow-click");
+        let (_, view, cx) = trainer(&osu, cx);
+        let click = |cx: &mut VisualTestContext| {
+            view.update(cx, |view, cx| {
+                view.list.update(cx, |list, cx| list.reveal("b", cx))
+            });
+            cx.run_until_parked();
+        };
+        click(cx);
+        see(&view, Live::Closed, cx);
+        see(&view, picked("a"), cx);
+        assert_eq!(title(&view, cx).as_deref(), Some("b"));
+
+        // From here on only a change in osu! counts, and it always does.
+        see(&view, picked("c"), cx);
+        see(&view, picked("a"), cx);
+        assert_eq!(title(&view, cx).as_deref(), Some("a"));
+        click(cx);
+        see(&view, picked("a"), cx);
+        assert_eq!(title(&view, cx).as_deref(), Some("b"));
+        see(&view, picked("c"), cx);
+        see(&view, picked("a"), cx);
+        assert_eq!(title(&view, cx).as_deref(), Some("a"));
+    }
+
+    #[gpui_kit::test]
+    fn a_beatmap_that_cannot_be_read_closes_the_previous_one(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("follow-fail");
+        let (_, view, cx) = trainer(&osu, cx);
+        see(&view, picked("a"), cx);
+        see(&view, picked("missing"), cx);
+        wait(cx);
+        assert_eq!(title(&view, cx), None);
+        view.update(cx, |view, _| {
+            assert!(matches!(view.status, Some(Status::Failed(_))))
+        });
+
+        // Going back before the time is up cancels the reading.
+        see(&view, picked("a"), cx);
+        see(&view, picked("missing"), cx);
+        see(&view, picked("a"), cx);
+        wait(cx);
+        assert_eq!(title(&view, cx).as_deref(), Some("a"));
+    }
+
+    #[gpui_kit::test]
+    fn looks_for_osu_only_while_visible(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("follow-loop");
+        let (store, view, cx) = trainer(&osu, cx);
+        store.update(cx, |store, _| {
+            let mut library = (*store.library).clone();
+            library.osu_dir = Some(osu.0.clone());
+            store.library = Arc::new(library);
+        });
+        view.update(cx, |view, _| view.set_visible(false));
+        wait(cx);
+        view.update(cx, |view, _| assert_eq!(view.live, Live::Searching));
+        view.update(cx, |view, _| view.set_visible(true));
+        wait(cx);
+        view.update(cx, |view, _| assert_eq!(view.live, Live::Closed));
+    }
+
+    #[gpui_kit::test]
+    fn follows_only_when_open_and_turned_on(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("follow-off");
+        let (_, view, cx) = trainer(&osu, cx);
+        view.update(cx, |view, _| view.set_visible(false));
+        see(&view, picked("a"), cx);
+        assert_eq!(title(&view, cx), None);
+
+        view.update(cx, |view, cx| {
+            view.set_visible(true);
+            view.set_following(false, cx);
+        });
+        see(&view, picked("a"), cx);
+        assert_eq!(title(&view, cx), None);
+
+        view.update(cx, |view, cx| view.set_following(true, cx));
+        see(&view, picked("a"), cx);
+        assert_eq!(title(&view, cx).as_deref(), Some("a"));
+    }
+
+    #[gpui_kit::test]
+    fn opens_a_beatmap_that_is_not_in_the_database(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("follow-new");
+        let (_, view, cx) = trainer(&osu, cx);
+        see(&view, picked("a"), cx);
+        let folder = osu.0.join("Songs").join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        let source = "osu file format v14\n\n[Metadata]\nTitle:Fresh\nVersion:Hard\n\n\
+                      [Difficulty]\nCircleSize:4\nOverallDifficulty:8\nApproachRate:9.3\n\n\
+                      [HitObjects]\n256,192,1000,1,0\n";
+        // It shows up while the app is already trying to read it.
+        see(&view, picked("new"), cx);
+        assert_eq!(title(&view, cx).as_deref(), Some("a"));
+        std::fs::write(folder.join("new.osu"), source).unwrap();
+        wait(cx);
+        assert_eq!(title(&view, cx).as_deref(), Some("Fresh"));
+        view.update(cx, |view, cx| {
+            assert_eq!(view.target.ar, 9.3);
+            assert_eq!(view.list.read(cx).selected(), [0usize; 0]);
+        });
     }
 }

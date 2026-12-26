@@ -5439,6 +5439,7 @@ dependencies = [
  "serde_json",
  "sysinfo 0.40.5",
  "ureq",
+ "windows-sys 0.61.2",
  "winreg",
  "zip",
 ]

@@ -44,10 +44,13 @@ fn dir_from_command(command: &str) -> Option<PathBuf> {
 /// Whether this osu! is open. It keeps the collections in memory and writes
 /// them on exit, which would undo any change made meanwhile.
 pub fn is_running(osu_dir: &Path) -> bool {
+    process(osu_dir).is_some()
+}
+
+/// The id of this osu!'s process, if it is open.
+pub fn process(osu_dir: &Path) -> Option<u32> {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
-    let Ok(mut system) = System::new() else {
-        return false;
-    };
+    let mut system = System::new().ok()?;
     system.refresh_processes_specifics(
         ProcessesToUpdate::All,
         true,
@@ -61,7 +64,8 @@ pub fn is_running(osu_dir: &Path) -> bool {
     system
         .processes()
         .values()
-        .any(|p| p.exe().is_some_and(same))
+        .find(|p| p.exe().is_some_and(same))
+        .map(|p| p.pid().as_u32())
 }
 
 /// Where the app keeps its own files, such as backups.

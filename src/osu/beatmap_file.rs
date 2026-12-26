@@ -5,11 +5,18 @@ use std::path::{Path, PathBuf};
 
 use md5::{Digest, Md5};
 
+use super::audio::change_speed;
 use super::osu_db::Beatmap;
 use super::reader::invalid;
+use super::remix::{Change, Lines, Mirror};
 
 /// Added to the tags of created beatmaps, to find them all in osu!'s search.
 pub const TAG: &str = "osu-toolbox";
+
+/// How much faster DT is.
+pub const DT: f32 = 1.5;
+/// The highest AR and OD without mods.
+const NOMOD_LIMIT: f32 = 10.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Difficulty {
@@ -40,6 +47,38 @@ impl Difficulty {
         .rounded()
     }
 
+    /// What makes the beatmap feel the same when it is `rate` times faster.
+    pub fn at_rate(self, rate: f32, mode: u8) -> Self {
+        let new = self.scaled(rate, mode);
+        // Without a change, the exact values stay.
+        if new == self {
+            self
+        } else {
+            new.limited(mode).rounded()
+        }
+    }
+
+    fn scaled(self, rate: f32, mode: u8) -> Self {
+        let mut new = self;
+        if has_ar(mode) {
+            new.ar = ar_at_rate(self.ar, rate);
+        }
+        if od_has_rate(mode) {
+            new.od = od_at_rate(self.od, rate, mode);
+        }
+        new
+    }
+
+    /// AR and OD go up to 11, which is what DT can reach.
+    pub fn limited(self, mode: u8) -> Self {
+        let limit = |with_dt| if with_dt { 11.0 } else { NOMOD_LIMIT };
+        Self {
+            ar: self.ar.clamp(0.0, limit(has_ar(mode))),
+            od: self.od.clamp(0.0, limit(od_has_rate(mode))),
+            ..self
+        }
+    }
+
     /// One decimal place, the same step as the sliders on screen.
     pub fn rounded(self) -> Self {
         let round = |v: f32| (v * 10.0).round() / 10.0;
@@ -67,13 +106,24 @@ impl Difficulty {
     }
 }
 
-/// How the AR feels with DT, where everything is 1.5x faster.
-pub fn ar_with_dt(ar: f32) -> f32 {
+/// Only osu! and catch have an approach rate.
+fn has_ar(mode: u8) -> bool {
+    matches!(mode, 0 | 2)
+}
+
+/// In catch the OD does nothing, and in mania the time to hit a note is the
+/// same at any speed.
+fn od_has_rate(mode: u8) -> bool {
+    matches!(mode, 0 | 1)
+}
+
+/// How the AR feels when everything is `rate` times faster. DT is 1.5.
+pub fn ar_at_rate(ar: f32, rate: f32) -> f32 {
     let ms = if ar > 5.0 {
         1200.0 - 150.0 * (ar - 5.0)
     } else {
         1200.0 + 120.0 * (5.0 - ar)
-    } / 1.5;
+    } / rate;
     if ms < 1200.0 {
         5.0 + (1200.0 - ms) / 150.0
     } else {
@@ -81,14 +131,126 @@ pub fn ar_with_dt(ar: f32) -> f32 {
     }
 }
 
-/// The equivalent OD with DT, from the 300 hit window (80 - 6 x OD ms).
-pub fn od_with_dt(od: f32) -> f32 {
-    (80.0 - (80.0 - 6.0 * od) / 1.5) / 6.0
+/// The equivalent OD, from the time allowed for a 300 in each mode.
+pub fn od_at_rate(od: f32, rate: f32, mode: u8) -> f32 {
+    let (widest, step) = match mode {
+        1 => (50.0, 3.0),
+        _ => (80.0, 6.0),
+    };
+    (widest - (widest - step * od) / rate) / step
 }
 
-/// Rewrites the beatmap text with the new difficulty and name. Everything
+/// Everything that can be different in the new difficulty.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Changes {
+    pub difficulty: Difficulty,
+    pub rate: f32,
+    /// Whether the pitch of the song follows the rate.
+    pub pitch: bool,
+    pub mirror: Mirror,
+    /// Mode of the beatmap.
+    pub mode: u8,
+}
+
+impl Changes {
+    /// No changes at all.
+    pub fn none(original: Difficulty, mode: u8) -> Self {
+        Self {
+            difficulty: original,
+            rate: 1.0,
+            pitch: false,
+            mirror: Mirror::Off,
+            mode,
+        }
+    }
+
+    pub fn has_rate(&self) -> bool {
+        (self.rate - 1.0).abs() > 0.001
+    }
+
+    /// Whether it has to be played with DT, the only way to go past 10. The
+    /// beatmap is made slower, so that DT brings it to the chosen values.
+    pub fn needs_dt(&self) -> bool {
+        self.difficulty.ar.max(self.difficulty.od) > NOMOD_LIMIT + 0.001
+    }
+
+    /// The speed of the created file, before DT.
+    pub fn file_rate(&self) -> f64 {
+        // From hundredths, because 1.2 is not exact in an `f32`.
+        let rate = f64::from((self.rate * 100.0).round()) / 100.0;
+        if self.needs_dt() {
+            rate / f64::from(DT)
+        } else {
+            rate
+        }
+    }
+
+    pub fn moves_time(&self) -> bool {
+        (self.file_rate() - 1.0).abs() > 0.001
+    }
+
+    /// DT keeps the pitch, so only the chosen speed counts.
+    fn pitch_ratio(&self) -> f64 {
+        if self.pitch {
+            f64::from(self.rate)
+        } else {
+            1.0
+        }
+    }
+
+    fn needs_song(&self) -> bool {
+        self.moves_time() || (self.pitch && self.has_rate())
+    }
+
+    /// The difficulty of the created file, before DT.
+    fn file_difficulty(&self) -> Difficulty {
+        if !self.needs_dt() {
+            return self.difficulty;
+        }
+        let new = self
+            .difficulty
+            .scaled(1.0 / DT, self.mode)
+            .limited(self.mode);
+        // More precise than the sliders, or DT would miss the chosen values.
+        let round = |v: f32| (v * 100.0).round() / 100.0;
+        Difficulty {
+            ar: round(new.ar),
+            od: round(new.od),
+            ..new
+        }
+    }
+
+    /// Only what changed from `original`, e.g. `1.2x AR9.5 mirror V`.
+    pub fn describe(&self, original: &Difficulty) -> String {
+        let mut changes = Vec::new();
+        if self.has_rate() {
+            changes.push(format!("{}x", self.rate));
+        }
+        changes.push(self.difficulty.describe_changes(original));
+        changes.push(self.mirror.suffix().to_owned());
+        changes.retain(|change| !change.is_empty());
+        changes.join(" ")
+    }
+
+    /// Name of the song at the new speed. The same speed always gives the
+    /// same name, so the difficulties share it.
+    fn song(&self, original: &str) -> String {
+        let name = original.rsplit(['/', '\\']).next().unwrap_or(original);
+        let pitch = if self.pitch && self.has_rate() {
+            " pitch"
+        } else {
+            ""
+        };
+        let dt = if self.needs_dt() { " for DT" } else { "" };
+        format!("{name} ({}x{pitch}{dt}).ogg", self.rate)
+    }
+}
+
+/// Rewrites the beatmap text with the changes and the new name. Everything
 /// else, line endings included, stays the same.
-pub fn retune(source: &str, difficulty: &Difficulty, version: &str) -> String {
+pub fn retune(source: &str, changes: &Changes, version: &str) -> String {
+    let difficulty = changes.file_difficulty();
+    let lines = Lines::new(source, changes);
     let newline = if source.contains("\r\n") {
         "\r\n"
     } else {
@@ -136,7 +298,15 @@ pub fn retune(source: &str, difficulty: &Difficulty, version: &str) -> String {
                 };
                 out.push_str(&format!("Tags:{tags}{newline}"));
             }
-            _ => out.push_str(raw),
+            ("[General]", "AudioFilename") if changes.needs_song() => {
+                let song = changes.song(audio(source).unwrap_or(""));
+                out.push_str(&format!("AudioFilename: {song}{newline}"));
+            }
+            _ => match lines.change(section, line) {
+                Change::Keep => out.push_str(raw),
+                Change::Drop => {}
+                Change::To(line) => out.push_str(&format!("{line}{newline}")),
+            },
         }
     }
     if !tagged {
@@ -145,8 +315,9 @@ pub fn retune(source: &str, difficulty: &Difficulty, version: &str) -> String {
     out
 }
 
-/// Creates the difficulty next to the original. Never overwrites a file.
-pub fn create(original: &Path, difficulty: &Difficulty, version: &str) -> io::Result<PathBuf> {
+/// Creates the difficulty next to the original, and the song too when the
+/// speed is different. Never overwrites a file.
+pub fn create(original: &Path, changes: &Changes, version: &str) -> io::Result<PathBuf> {
     let source = std::fs::read_to_string(original)?;
     if !source.contains("[Difficulty]") || !source.contains("[Metadata]") {
         return Err(invalid("the beatmap file is incomplete"));
@@ -158,8 +329,46 @@ pub fn create(original: &Path, difficulty: &Difficulty, version: &str) -> io::Re
     // File names look like "Artist - Title (Mapper) [Difficulty].osu".
     let base = stem.rfind(" [").map_or(&*stem, |ix| &stem[..ix]);
     let path = original.with_file_name(format!("{base} [{}].osu", safe_file_name(version)));
-    write_new(&path, retune(&source, difficulty, version).as_bytes())?;
-    Ok(path)
+    // Found out now, because the song takes a while.
+    if path.exists() {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    let new_song = if changes.needs_song() {
+        create_song(original, &source, changes)?
+    } else {
+        None
+    };
+    let written = write_new(&path, retune(&source, changes, version).as_bytes());
+    if let (Err(_), Some(song)) = (&written, new_song) {
+        // Nothing uses it.
+        let _ = std::fs::remove_file(song);
+    }
+    written.map(|()| path)
+}
+
+/// Creates the song at the new speed, unless another difficulty already has.
+fn create_song(original: &Path, source: &str, changes: &Changes) -> io::Result<Option<PathBuf>> {
+    let name = audio(source).ok_or_else(|| invalid("the beatmap has no song"))?;
+    let path = original.with_file_name(changes.song(name));
+    if path.exists() {
+        return Ok(None);
+    }
+    // Only gets its name when it is whole.
+    let unfinished = path.with_extension("part");
+    let made = std::fs::File::create(&unfinished)
+        .and_then(|file| {
+            let song = original.with_file_name(name);
+            let mut file = io::BufWriter::new(file);
+            change_speed(&song, &mut file, changes.file_rate(), changes.pitch_ratio())?;
+            io::Write::flush(&mut file)
+        })
+        .and_then(|()| std::fs::rename(&unfinished, &path));
+    if let Err(error) = made {
+        let _ = std::fs::remove_file(&unfinished);
+        let message = format!("the song could not be changed: {error}");
+        return Err(io::Error::new(error.kind(), message));
+    }
+    Ok(Some(path))
 }
 
 fn write_new(path: &Path, content: &[u8]) -> io::Result<()> {
@@ -179,6 +388,17 @@ pub fn safe_file_name(name: &str) -> String {
         .trim()
         .trim_end_matches('.')
         .to_owned()
+}
+
+/// Name of the song.
+fn audio(source: &str) -> Option<&str> {
+    source
+        .lines()
+        .take_while(|line| !line.starts_with("[HitObjects]"))
+        .find_map(|line| line.strip_prefix("AudioFilename"))
+        .and_then(|rest| rest.trim_start().strip_prefix(':'))
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
 }
 
 /// Name of the background image, if the beatmap has one.
@@ -231,12 +451,14 @@ pub fn describe(bytes: &[u8], folder: &str, file: &str) -> io::Result<Beatmap> {
     })
 }
 
-/// Star rating without mods, calculated from scratch.
-pub fn stars(source: &str) -> Option<f32> {
+/// Star rating without mods or with DT, calculated from scratch.
+pub fn stars(source: &str, dt: bool) -> Option<f32> {
     let map = rosu_pp::Beatmap::from_bytes(source.as_bytes()).ok()?;
     // Joke beatmaps can hang the calculation.
     map.check_suspicion().ok()?;
-    Some(rosu_pp::Difficulty::new().calculate(&map).stars() as f32)
+    let mods = if dt { 64 } else { 0 };
+    let difficulty = rosu_pp::Difficulty::new().mods(mods);
+    Some(difficulty.calculate(&map).stars() as f32)
 }
 
 #[cfg(test)]
@@ -251,6 +473,10 @@ mod tests {
         cs: 4.0,
         hp: 5.0,
     };
+
+    fn changed() -> Changes {
+        Changes::none(NEW, 0)
+    }
 
     #[test]
     fn describes_a_file_like_the_database() {
@@ -269,7 +495,7 @@ mod tests {
 
     #[test]
     fn retune_changes_only_difficulty_and_identity() {
-        let out = retune(MAP, &NEW, "Insane (AR9.5 OD9)");
+        let out = retune(MAP, &changed(), "Insane (AR9.5 OD9)");
         for line in [
             "Version:Insane (AR9.5 OD9)\r\n",
             "BeatmapID:0\r\n",
@@ -294,9 +520,9 @@ mod tests {
         let original = dir.join("A - B (C) [Insane].osu");
         std::fs::write(&original, MAP).unwrap();
 
-        let path = create(&original, &NEW, "Insane: AR9.5?").unwrap();
+        let path = create(&original, &changed(), "Insane: AR9.5?").unwrap();
         assert_eq!(path.file_name().unwrap(), "A - B (C) [Insane AR9.5].osu");
-        let again = create(&original, &NEW, "Insane: AR9.5?").unwrap_err();
+        let again = create(&original, &changed(), "Insane: AR9.5?").unwrap_err();
         assert_eq!(again.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read_to_string(&original).unwrap(), MAP);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -311,9 +537,112 @@ mod tests {
 
     #[test]
     fn dt_equivalents_match_known_values() {
-        assert!((ar_with_dt(9.0) - 10.33).abs() < 0.01);
-        assert!((ar_with_dt(10.0) - 11.0).abs() < 0.01);
-        assert!((od_with_dt(8.0) - 9.78).abs() < 0.01);
+        assert!((ar_at_rate(9.0, 1.5) - 10.33).abs() < 0.01);
+        assert!((ar_at_rate(10.0, 1.5) - 11.0).abs() < 0.01);
+        assert!((od_at_rate(8.0, 1.5, 0) - 9.78).abs() < 0.01);
+    }
+
+    #[test]
+    fn difficulty_follows_the_rate() {
+        let at = |rate, mode| NEW.at_rate(rate, mode);
+        // 525 ms becomes 437.5 ms, and 26 ms becomes 21.7 ms.
+        assert_eq!((at(1.2, 0).ar, at(1.2, 0).od), (10.1, 9.7));
+        assert_eq!((at(0.8, 0).ar, at(0.8, 0).od), (8.6, 7.9));
+        assert_eq!((at(1.2, 0).cs, at(1.2, 0).hp), (NEW.cs, NEW.hp));
+        // Taiko and mania have no approach rate, and catch has no use for OD.
+        assert_eq!((at(1.2, 1).ar, at(1.2, 3).ar), (NEW.ar, NEW.ar));
+        assert_eq!((at(1.2, 2).od, at(1.2, 3).od), (NEW.od, NEW.od));
+        assert_eq!(at(2.0, 0).ar, 11.0);
+        let odd = Difficulty { ar: 9.27, ..NEW };
+        assert_eq!(odd.at_rate(1.0, 0), odd);
+    }
+
+    #[test]
+    fn past_10_it_is_made_for_dt() {
+        let high = Difficulty {
+            ar: 10.3,
+            od: 10.5,
+            ..NEW
+        };
+        let changes = Changes {
+            difficulty: high,
+            rate: 1.2,
+            ..changed()
+        };
+        assert_eq!(changes.describe(&NEW), "1.2x AR10.3 OD10.5");
+        assert!((changes.file_rate() - 0.8).abs() < 1e-6);
+        // DT turns the file into what was chosen.
+        let file = changes.file_difficulty();
+        assert!((ar_at_rate(file.ar, DT) - 10.3).abs() < 0.02, "{file:?}");
+        assert!((od_at_rate(file.od, DT, 0) - 10.5).abs() < 0.02, "{file:?}");
+        let new = retune(MAP, &changes, "x");
+        assert!(new.contains("\r\n256,192,1250,1,0\r\n"), "{new}");
+
+        // At 1.5x, DT alone gives the speed and the song stays the same.
+        let same = Changes {
+            rate: 1.5,
+            ..changes
+        };
+        assert!(!same.moves_time() && !same.needs_song());
+        assert!(Changes {
+            pitch: true,
+            ..same
+        }
+        .needs_song());
+
+        let limit = changed();
+        assert!(!limit.needs_dt());
+        assert_eq!(
+            high.limited(3),
+            Difficulty {
+                ar: 10.0,
+                od: 10.0,
+                ..NEW
+            }
+        );
+    }
+
+    #[test]
+    fn a_new_speed_brings_its_own_song() {
+        let dir = std::env::temp_dir().join(format!("osu-toolbox-rate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let original = dir.join("A - B (C) [Insane].osu");
+        let map = MAP.replacen(
+            "[Metadata]",
+            "[General]\r\nAudioFilename: a.ogg\r\n\r\n[Metadata]",
+            1,
+        );
+        std::fs::write(&original, &map).unwrap();
+        let changes = Changes {
+            rate: 1.25,
+            mirror: Mirror::Both,
+            ..changed()
+        };
+        let original_difficulty = Difficulty { ar: 9.0, ..NEW };
+        let version = changes.describe(&original_difficulty);
+        assert_eq!(version, "1.25x AR9.5 mirror HV");
+        let files = || std::fs::read_dir(&dir).unwrap().count();
+
+        // Without the song nothing is left behind.
+        let error = create(&original, &changes, &version).unwrap_err();
+        assert!(error.to_string().contains("song"), "{error}");
+        assert_eq!(files(), 1);
+
+        std::fs::write(dir.join("a.ogg"), crate::osu::audio::tests::clicks()).unwrap();
+        let path = create(&original, &changes, &version).unwrap();
+        let new = std::fs::read_to_string(path).unwrap();
+        assert!(new.contains("AudioFilename: a.ogg (1.25x).ogg\r\n"));
+        assert!(new.contains("\r\n256,192,800,1,0\r\n"), "{new}");
+        let starts = crate::osu::audio::tests::starts(&dir.join("a.ogg (1.25x).ogg"));
+        assert!((starts[0] - 800.0).abs() < 5.0, "{starts:?}");
+        assert_eq!(files(), 4);
+
+        // Another difficulty at the same speed uses the same song.
+        create(&original, &changes, "Other").unwrap();
+        assert_eq!(files(), 5);
+        let again = create(&original, &changes, "Other").unwrap_err();
+        assert_eq!(again.kind(), io::ErrorKind::AlreadyExists);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

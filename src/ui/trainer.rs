@@ -1,13 +1,14 @@
-//! Trainer: adjusts a beatmap's AR, OD, CS and HP and creates a new difficulty.
+//! Trainer: adjusts a beatmap's difficulty, speed and orientation and creates
+//! a new difficulty.
 
 use std::path::PathBuf;
 use std::time::Duration;
 
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Selectable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
@@ -15,9 +16,10 @@ use super::art::{Art, Size};
 use super::details::Cover;
 use super::map_list::{MapList, MapListEvent};
 use super::{duration, empty, icon, number, panel, star_pill};
-use crate::osu::beatmap_file::{self, ar_with_dt, od_with_dt, Difficulty};
+use crate::osu::beatmap_file::{self, ar_at_rate, od_at_rate, Changes, Difficulty, DT};
 use crate::osu::live::{Live, Picked, Watcher};
 use crate::osu::osu_db::Beatmap;
+use crate::osu::remix::Mirror;
 use crate::store::{Store, StoreEvent};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +39,14 @@ impl Setting {
             Setting::Od => ("OD", "Accuracy required"),
             Setting::Cs => ("CS", "Circle size"),
             Setting::Hp => ("HP", "Health drain"),
+        }
+    }
+
+    /// DT takes the AR and OD past 10.
+    fn max(self) -> f32 {
+        match self {
+            Setting::Ar | Setting::Od => 11.0,
+            Setting::Cs | Setting::Hp => 10.0,
         }
     }
 
@@ -89,9 +99,12 @@ pub struct TrainerView {
     pub list: Entity<MapList>,
     cover: Cover,
     chosen: Option<Chosen>,
-    target: Difficulty,
+    changes: Changes,
     sliders: [Entity<SliderState>; 4],
+    rate_slider: Entity<SliderState>,
     status: Option<Status>,
+    /// A difficulty being created, which takes a while with a new song.
+    create_task: Option<Task<()>>,
     /// Replacing the task cancels the previous calculation.
     stars_task: Option<Task<()>>,
     /// Whether this is the open screen. osu! is only read while it is.
@@ -119,7 +132,8 @@ impl TrainerView {
     ) -> Self {
         let list = cx.new(|cx| MapList::new(store.clone(), art.clone(), home, true, window, cx));
         let sliders =
-            Setting::ALL.map(|_| cx.new(|_| SliderState::new().min(0.0).max(10.0).step(0.1)));
+            Setting::ALL.map(|s| cx.new(|_| SliderState::new().min(0.0).max(s.max()).step(0.1)));
+        let rate_slider = cx.new(|_| SliderState::new().min(0.5).max(2.0).step(0.05));
 
         let mut subscriptions = vec![
             cx.subscribe_in(&store, window, |this, _, event, window, cx| {
@@ -144,17 +158,21 @@ impl TrainerView {
                 }
             }),
             cx.observe(&art, |_, _, cx| cx.notify()),
+            cx.subscribe_in(&rate_slider, window, |this, _, event, window, cx| {
+                let (SliderEvent::Change(value) | SliderEvent::Release(value)) = event;
+                this.set_rate((value.end() * 100.0).round() / 100.0, window, cx);
+            }),
         ];
         for (setting, slider) in Setting::ALL.into_iter().zip(&sliders) {
-            subscriptions.push(cx.subscribe(slider, move |this: &mut Self, _, event, cx| {
-                let (SliderEvent::Change(value) | SliderEvent::Release(value)) = event;
-                let value = (value.end() * 10.0).round() / 10.0;
-                if (setting.of(&this.target) - value).abs() > 0.001 {
-                    setting.set(&mut this.target, value);
-                    this.status = None;
-                    this.update_stars(cx);
-                }
-            }));
+            subscriptions.push(cx.subscribe_in(
+                slider,
+                window,
+                move |this, _, event, window, cx| {
+                    let (SliderEvent::Change(value) | SliderEvent::Release(value)) = event;
+                    let value = (value.end() * 10.0).round() / 10.0;
+                    this.set_setting(setting, value, window, cx);
+                },
+            ));
         }
 
         Self {
@@ -163,14 +181,19 @@ impl TrainerView {
             list,
             cover: Cover::new(Size::Cover),
             chosen: None,
-            target: Difficulty {
-                ar: 0.0,
-                od: 0.0,
-                cs: 0.0,
-                hp: 0.0,
-            },
+            changes: Changes::none(
+                Difficulty {
+                    ar: 0.0,
+                    od: 0.0,
+                    cs: 0.0,
+                    hp: 0.0,
+                },
+                0,
+            ),
             sliders,
+            rate_slider,
             status: None,
+            create_task: None,
             stars_task: None,
             visible: false,
             following: true,
@@ -327,7 +350,10 @@ impl TrainerView {
             od: map.od,
             cs: map.cs,
             hp: map.hp,
-        };
+        }
+        // Some files have more than osu! allows.
+        .limited(3);
+        let unchanged = Changes::none(original, map.mode);
         let path = self.store.read(cx).library.map_path(&map);
         self.cover.set(Some(path.clone()));
         self.store
@@ -340,13 +366,13 @@ impl TrainerView {
             original_stars: None,
             new_stars: None,
         });
-        self.set_target(original, window, cx);
+        self.set_changes(unchanged, window, cx);
 
         self.stars_task = Some(cx.spawn(async move |this, cx| {
             let loaded = cx
                 .background_spawn(async move {
                     let source = std::fs::read_to_string(&path)?;
-                    let stars = beatmap_file::stars(&source);
+                    let stars = beatmap_file::stars(&source, false);
                     std::io::Result::Ok((MapFile { path, source }, stars))
                 })
                 .await;
@@ -357,7 +383,7 @@ impl TrainerView {
                         chosen.original_stars = stars;
                         chosen.new_stars = stars;
                         // The sliders may have moved while the file was being read.
-                        if this.target != original {
+                        if this.changes != unchanged {
                             this.update_stars(cx);
                         }
                     }
@@ -373,15 +399,57 @@ impl TrainerView {
         }));
     }
 
-    fn set_target(&mut self, target: Difficulty, window: &mut Window, cx: &mut Context<Self>) {
-        self.target = target;
+    fn set_setting(
+        &mut self,
+        setting: Setting,
+        value: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changes = self.changes;
+        setting.set(&mut changes.difficulty, value);
+        let limited = changes.difficulty.limited(changes.mode);
+        if limited != changes.difficulty {
+            // Not every mode goes past 10, so the slider goes back.
+            changes.difficulty = limited;
+            self.set_changes(changes, window, cx);
+        } else if (setting.of(&self.changes.difficulty) - value).abs() > 0.001 {
+            self.changes = changes;
+            self.status = None;
+            self.update_stars(cx);
+        }
+    }
+
+    fn set_changes(&mut self, changes: Changes, window: &mut Window, cx: &mut Context<Self>) {
+        self.changes = changes;
         for (setting, slider) in Setting::ALL.into_iter().zip(&self.sliders) {
             slider.update(cx, |slider, cx| {
-                slider.set_value(setting.of(&target), window, cx)
+                slider.set_value(setting.of(&changes.difficulty), window, cx)
             });
         }
+        self.rate_slider
+            .update(cx, |slider, cx| slider.set_value(changes.rate, window, cx));
         self.status = None;
         self.update_stars(cx);
+    }
+
+    /// The AR and OD go along, so that it feels like the same beatmap. The
+    /// ones that were changed by hand stay.
+    fn set_rate(&mut self, rate: f32, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(chosen) = &self.chosen else { return };
+        let mut changes = self.changes;
+        if (changes.rate - rate).abs() < 0.001 {
+            return;
+        }
+        let before = chosen.original.at_rate(changes.rate, chosen.map.mode);
+        let after = chosen.original.at_rate(rate, chosen.map.mode);
+        for setting in [Setting::Ar, Setting::Od] {
+            if (setting.of(&changes.difficulty) - setting.of(&before)).abs() < 0.001 {
+                setting.set(&mut changes.difficulty, setting.of(&after));
+            }
+        }
+        changes.rate = rate;
+        self.set_changes(changes, window, cx);
     }
 
     fn update_stars(&mut self, cx: &mut Context<Self>) {
@@ -394,7 +462,7 @@ impl TrainerView {
         else {
             return;
         };
-        let target = self.target;
+        let changes = self.changes;
         self.stars_task = Some(cx.spawn(async move |this, cx| {
             // Waits for the slider to rest for a moment before recalculating.
             cx.background_executor()
@@ -402,7 +470,8 @@ impl TrainerView {
                 .await;
             let stars = cx
                 .background_spawn(async move {
-                    beatmap_file::stars(&beatmap_file::retune(&source, &target, ""))
+                    let source = beatmap_file::retune(&source, &changes, "");
+                    beatmap_file::stars(&source, changes.needs_dt())
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -416,7 +485,7 @@ impl TrainerView {
     }
 
     fn version(&self, chosen: &Chosen) -> Option<String> {
-        let changes = self.target.describe_changes(&chosen.original);
+        let changes = self.changes.describe(&chosen.original);
         (!changes.is_empty()).then(|| format!("{} ({changes})", chosen.map.difficulty))
     }
 
@@ -425,15 +494,37 @@ impl TrainerView {
         let (Some(file), Some(version)) = (&chosen.file, self.version(chosen)) else {
             return;
         };
-        self.status = Some(
-            match beatmap_file::create(&file.path, &self.target, &version) {
-                Ok(_) => Status::Created(version),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    Status::Failed("You already created this difficulty.".into())
-                }
-                Err(e) => Status::Failed(format!("Could not create the difficulty: {e}")),
-            },
-        );
+        if self.create_task.is_some() {
+            return;
+        }
+        let (path, title, changes) = (file.path.clone(), chosen.map.title.clone(), self.changes);
+        self.status = None;
+        self.create_task = Some(cx.spawn(async move |this, cx| {
+            let original = path.clone();
+            let name = version.clone();
+            let created = cx
+                .background_spawn(async move { beatmap_file::create(&original, &changes, &name) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.create_task = None;
+                let file = this.chosen.as_ref().and_then(|c| c.file.as_ref());
+                // Another beatmap may be open by now.
+                let name = if file.is_some_and(|file| file.path == path) {
+                    format!("[{version}]")
+                } else {
+                    format!("{title} [{version}]")
+                };
+                this.status = Some(match created {
+                    Ok(_) => Status::Created(name),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        Status::Failed(format!("You already created {name}."))
+                    }
+                    Err(e) => Status::Failed(format!("Could not create {name}: {e}")),
+                });
+                cx.notify();
+            })
+            .ok();
+        }));
         cx.notify();
     }
 
@@ -487,7 +578,7 @@ impl TrainerView {
         };
         div()
             .relative()
-            .h(px(190.))
+            .h(px(160.))
             .flex_shrink_0()
             .overflow_hidden()
             .rounded_t(px(10.))
@@ -526,51 +617,67 @@ impl TrainerView {
     fn render_setting(&self, ix: usize, chosen: &Chosen, cx: &App) -> impl IntoElement {
         let setting = Setting::ALL[ix];
         let (short, long) = setting.label();
-        let (value, original) = (setting.of(&self.target), setting.of(&chosen.original));
+        let (value, original) = (
+            setting.of(&self.changes.difficulty),
+            setting.of(&chosen.original),
+        );
+        let slider = Slider::new(&self.sliders[ix]).accessibility_label(long);
         let changed = (value - original).abs() > 0.001;
-        let theme = cx.theme();
+        let old = changed.then(|| number(original));
+        row(short, long, slider, cx).child(new_value(old, number(value), cx))
+    }
+
+    fn render_rate(&self, cx: &App) -> impl IntoElement {
+        let (short, long) = ("Speed", "Song and beatmap");
+        let slider = Slider::new(&self.rate_slider).accessibility_label(short);
+        let old = self.changes.has_rate().then(|| "1x".to_owned());
+        row(short, long, slider, cx).child(new_value(old, format!("{}x", self.changes.rate), cx))
+    }
+
+    fn render_options(&self, chosen: &Chosen, cx: &mut Context<Self>) -> impl IntoElement {
+        let mirror = self.changes.mirror;
+        let changed = |this: &mut Self, cx: &mut Context<Self>| {
+            this.status = None;
+            cx.notify();
+        };
         h_flex()
-            .h(px(44.))
-            .gap_4()
+            .flex_wrap()
+            .gap_x_8()
+            .gap_y_3()
+            // In the other modes it would change nothing or break the beatmap.
+            .when(chosen.map.mode == 0, |el| {
+                let choices = Mirror::ALL.map(|choice| {
+                    Button::new(choice.label())
+                        .label(choice.label())
+                        .selected(choice == mirror)
+                });
+                el.child(
+                    h_flex()
+                        .gap_4()
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child("Mirror"))
+                        .child(
+                            ButtonGroup::new("mirror")
+                                .small()
+                                .outline()
+                                .children(choices)
+                                .on_click(cx.listener(move |this, picked: &Vec<usize>, _, cx| {
+                                    if let Some(ix) = picked.first() {
+                                        this.changes.mirror = Mirror::ALL[*ix];
+                                        changed(this, cx);
+                                    }
+                                })),
+                        ),
+                )
+            })
             .child(
-                v_flex()
-                    .w(px(168.))
-                    .flex_shrink_0()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(short))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(long),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .child(Slider::new(&self.sliders[ix]).accessibility_label(long)),
-            )
-            .child(
-                h_flex()
-                    .w(px(92.))
-                    .flex_shrink_0()
-                    .justify_end()
-                    .gap_2()
-                    .when(changed, |el| {
-                        el.child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .line_through()
-                                .child(number(original)),
-                        )
-                    })
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .when(changed, |el| el.text_color(theme.primary))
-                            .child(number(value)),
-                    ),
+                Switch::new("pitch")
+                    .label("Pitch follows the speed")
+                    .checked(self.changes.pitch)
+                    .disabled(!self.changes.has_rate())
+                    .on_click(cx.listener(move |this, on: &bool, _, cx| {
+                        this.changes.pitch = *on;
+                        changed(this, cx);
+                    })),
             )
     }
 
@@ -601,54 +708,85 @@ impl TrainerView {
             (_, Some(new)) => star_pill(new).into_any_element(),
             _ => div().child("—").into_any_element(),
         };
+        let (map, rate) = (&chosen.map, self.changes.rate);
+        let bpm = map.bpm * rate;
+        let length = (map.length_secs as f32 / rate).round();
+        let changed = |old: String, new: String| {
+            if old == new {
+                return new.into_any_element();
+            }
+            h_flex()
+                .gap_2()
+                .child(div().text_color(theme.muted_foreground).child(old))
+                .child(
+                    icon("arrow-right")
+                        .size_3()
+                        .text_color(theme.muted_foreground),
+                )
+                .child(new)
+                .into_any_element()
+        };
         h_flex()
             .items_start()
-            .gap_8()
+            .flex_wrap()
+            .gap_x_8()
+            .gap_y_3()
             .child(item("Stars", stars))
             .child(item(
                 "BPM",
-                format!("{:.0}", chosen.map.bpm).into_any_element(),
+                changed(format!("{:.0}", map.bpm), format!("{bpm:.0}")),
             ))
             .child(item(
                 "Length",
-                duration(chosen.map.length_secs).into_any_element(),
+                changed(duration(map.length_secs), duration(length as u32)),
             ))
-            .when(chosen.map.mode == 0, |el| {
+            .when(map.mode == 0 && !self.changes.needs_dt(), |el| {
                 el.child(item(
                     "Played with DT",
                     format!(
                         "AR {} · OD {} · {:.0} BPM",
-                        number(ar_with_dt(self.target.ar)),
-                        number(od_with_dt(self.target.od)),
-                        chosen.map.bpm * 1.5
+                        number(ar_at_rate(self.changes.difficulty.ar, DT)),
+                        number(od_at_rate(self.changes.difficulty.od, DT, 0)),
+                        bpm * DT
                     )
                     .into_any_element(),
                 ))
             })
     }
 
-    fn render_presets(&self, original: Difficulty, cx: &mut Context<Self>) -> impl IntoElement {
-        let step = |delta: f32| Difficulty {
-            ar: ((original.ar + delta) * 10.0).round().clamp(0.0, 100.0) / 10.0,
-            ..original
+    fn render_presets(&self, chosen: &Chosen, cx: &mut Context<Self>) -> impl IntoElement {
+        let original = chosen.original;
+        let (rate, mode) = (self.changes.rate, chosen.map.mode);
+        let with = |difficulty| Changes {
+            difficulty,
+            ..self.changes
+        };
+        let step = |delta: f32| {
+            let base = original.at_rate(rate, mode);
+            let stepped = Difficulty {
+                ar: ((base.ar + delta) * 10.0).round() / 10.0,
+                ..base
+            };
+            with(stepped.limited(mode))
         };
         let presets = [
-            ("Original", original),
+            ("Original", Changes::none(original, mode)),
             ("AR +0.5", step(0.5)),
             ("AR -0.5", step(-0.5)),
-            ("Like HR", original.hard_rock()),
-            ("Like EZ", original.easy()),
+            ("Like HR", with(original.hard_rock().at_rate(rate, mode))),
+            ("Like EZ", with(original.easy().at_rate(rate, mode))),
         ];
         h_flex().gap_2().children(presets.map(|(label, preset)| {
             Button::new(label).small().outline().label(label).on_click(
-                cx.listener(move |this, _, window, cx| this.set_target(preset, window, cx)),
+                cx.listener(move |this, _, window, cx| this.set_changes(preset, window, cx)),
             )
         }))
     }
 
     fn render_footer(&self, chosen: &Chosen, cx: &mut Context<Self>) -> impl IntoElement {
         let version = self.version(chosen);
-        let ready = version.is_some() && chosen.file.is_some();
+        let creating = self.create_task.is_some();
+        let ready = version.is_some() && chosen.file.is_some() && !creating;
         let theme = cx.theme();
         let message =
             match (&self.status, version) {
@@ -660,9 +798,12 @@ impl TrainerView {
                             .flex_shrink_0()
                             .text_color(theme.primary),
                     )
-                    .child(div().flex_1().min_w_0().child(format!(
-                        "Created [{name}]. In osu!, press F5 in song select."
-                    ))),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(format!("Created {name}. In osu!, press F5 in song select.")),
+                    ),
                 (Some(Status::Failed(error)), _) => h_flex()
                     .gap_2()
                     .child(
@@ -672,6 +813,9 @@ impl TrainerView {
                             .text_color(theme.danger),
                     )
                     .child(div().flex_1().min_w_0().child(error.clone())),
+                _ if creating => h_flex()
+                    .text_color(theme.muted_foreground)
+                    .child("Creating the difficulty. A new song takes a few seconds…"),
                 (None, Some(name)) => h_flex().text_color(theme.muted_foreground).child(
                     div().flex_1().min_w_0().child(format!(
                         "Will create [{name}]. The original beatmap stays the same."
@@ -692,7 +836,11 @@ impl TrainerView {
             .child(
                 Button::new("create")
                     .primary()
-                    .label("Create difficulty")
+                    .label(if creating {
+                        "Creating…"
+                    } else {
+                        "Create difficulty"
+                    })
                     .disabled(!ready)
                     .on_click(cx.listener(|this, _, _, cx| this.create(cx))),
             )
@@ -712,13 +860,14 @@ impl TrainerView {
                 .child(empty(
                     "gauge",
                     "Choose a beatmap",
-                    "Pick one in osu!'s song select or click one in the list to change its AR, \
-                     OD, CS and HP. The app creates a new difficulty next to the original.",
+                    "Pick one in osu!'s song select or click one in the list to change its \
+                     speed, AR, OD, CS and HP, or to mirror it. The app creates a new difficulty next to the original.",
                     cx,
                 ))
                 .into_any_element();
         };
-        let presets = self.render_presets(chosen.original, cx).into_any_element();
+        let presets = self.render_presets(chosen, cx).into_any_element();
+        let options = self.render_options(chosen, cx).into_any_element();
         let footer = self.render_footer(chosen, cx).into_any_element();
         card.child(banner)
             .child(
@@ -732,15 +881,62 @@ impl TrainerView {
                         .child(presets)
                         .child(
                             v_flex()
-                                .gap_3()
+                                .gap_1()
+                                .child(self.render_rate(cx))
                                 .children((0..4).map(|ix| self.render_setting(ix, chosen, cx))),
                         )
+                        .child(options)
                         .overflow_y_scrollbar(),
                 ),
             )
             .child(footer)
             .into_any_element()
     }
+}
+
+/// A slider with its name. The value goes at the end.
+fn row(short: &'static str, long: &'static str, slider: Slider, cx: &App) -> Div {
+    h_flex()
+        .h(px(44.))
+        .gap_4()
+        .child(
+            v_flex()
+                .w(px(168.))
+                .flex_shrink_0()
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(short))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(long),
+                ),
+        )
+        .child(div().flex_1().child(slider))
+}
+
+/// `old` is only there when the value changed.
+fn new_value(old: Option<String>, value: String, cx: &App) -> Div {
+    let theme = cx.theme();
+    let changed = old.is_some();
+    h_flex()
+        .w(px(92.))
+        .flex_shrink_0()
+        .justify_end()
+        .gap_2()
+        .children(old.map(|old| {
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .line_through()
+                .child(old)
+        }))
+        .child(
+            div()
+                .text_lg()
+                .font_weight(FontWeight::SEMIBOLD)
+                .when(changed, |el| el.text_color(theme.primary))
+                .child(value),
+        )
 }
 
 impl Render for TrainerView {
@@ -777,7 +973,8 @@ mod tests {
     use gpui_kit::{AppContext, Entity, TestAppContext, VisualTestContext};
 
     use super::{
-        Art, Beatmap, Live, Picked, Setting, Status, Store, StoreEvent, TrainerView, IDLE, READS,
+        Art, Beatmap, Changes, Live, Mirror, Picked, Setting, Status, Store, StoreEvent,
+        TrainerView, IDLE, READS,
     };
     use crate::store::tests::FakeOsu;
     use crate::store::Library;
@@ -853,17 +1050,17 @@ mod tests {
         assert_eq!(title(&view, cx).as_deref(), Some("a"));
         view.update(cx, |view, cx| {
             assert_eq!(view.list.read(cx).selected().len(), 1);
-            Setting::Ar.set(&mut view.target, 10.0);
+            Setting::Ar.set(&mut view.changes.difficulty, 10.0);
         });
 
         // Playing it and coming back keeps the changes.
         see(&view, Live::Elsewhere, cx);
         see(&view, picked("a"), cx);
-        view.update(cx, |view, _| assert_eq!(view.target.ar, 10.0));
+        view.update(cx, |view, _| assert_eq!(view.changes.difficulty.ar, 10.0));
 
         see(&view, picked("b"), cx);
         assert_eq!(title(&view, cx).as_deref(), Some("b"));
-        view.update(cx, |view, _| assert_eq!(view.target.ar, 9.0));
+        view.update(cx, |view, _| assert_eq!(view.changes.difficulty.ar, 9.0));
     }
 
     #[gpui_kit::test]
@@ -992,8 +1189,74 @@ mod tests {
         wait(cx);
         assert_eq!(title(&view, cx).as_deref(), Some("Fresh"));
         view.update(cx, |view, cx| {
-            assert_eq!(view.target.ar, 9.3);
+            assert_eq!(view.changes.difficulty.ar, 9.3);
             assert_eq!(view.list.read(cx).selected(), [0usize; 0]);
         });
+    }
+    #[gpui_kit::test]
+    fn ar_and_od_follow_the_speed_until_changed(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("trainer-rate");
+        let (_, view, cx) = trainer(&osu, cx);
+        see(&view, picked("a"), cx);
+        let set_rate = |rate: f32, cx: &mut VisualTestContext| {
+            view.update_in(cx, |view, window, cx| view.set_rate(rate, window, cx));
+            cx.run_until_parked();
+            view.update(cx, |view, _| view.changes.difficulty)
+        };
+        // 600 ms becomes 500 ms.
+        assert_eq!(set_rate(1.2, cx).ar, 9.7);
+        view.update(cx, |view, _| {
+            Setting::Ar.set(&mut view.changes.difficulty, 9.0);
+        });
+        let faster = set_rate(1.4, cx);
+        assert_eq!(faster.ar, 9.0);
+        assert!(faster.od > 0.0);
+        assert_eq!(set_rate(1.0, cx).od, 0.0);
+    }
+
+    #[gpui_kit::test]
+    fn goes_past_10_only_where_dt_does(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("trainer-dt");
+        let (_, view, cx) = trainer(&osu, cx);
+        see(&view, picked("a"), cx);
+        for (mode, setting, expected) in [
+            (0, Setting::Ar, 10.6),
+            (1, Setting::Od, 10.6),
+            (3, Setting::Od, 10.0),
+        ] {
+            view.update_in(cx, |view, window, cx| {
+                let original = view.chosen.as_ref().unwrap().original;
+                view.set_changes(Changes::none(original, mode), window, cx);
+                view.set_setting(setting, 10.6, window, cx);
+                assert_eq!(setting.of(&view.changes.difficulty), expected);
+                assert_eq!(view.changes.needs_dt(), mode != 3);
+            });
+        }
+    }
+
+    #[gpui_kit::test]
+    fn creates_a_mirrored_difficulty(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("trainer-create");
+        let folder = osu.0.join("Songs").join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        let source = "osu file format v14\n\n[Metadata]\nTitle:a\nVersion:Hard\n\n\
+                      [Difficulty]\nOverallDifficulty:8\n\n[HitObjects]\n100,50,1000,1,0\n";
+        std::fs::write(folder.join("a.osu"), source).unwrap();
+        let (_, view, cx) = trainer(&osu, cx);
+        see(&view, picked("a"), cx);
+        for expected in [true, false] {
+            view.update(cx, |view, cx| {
+                view.changes.mirror = Mirror::Vertical;
+                view.create(cx);
+            });
+            cx.run_until_parked();
+            view.update(cx, |view, _| {
+                assert!(view.create_task.is_none());
+                let created = matches!(view.status, Some(Status::Created(_)));
+                assert_eq!(created, expected);
+            });
+        }
+        let new = std::fs::read_to_string(folder.join("a [(mirror V)].osu")).unwrap();
+        assert!(new.contains("100,334,1000,1,0"));
     }
 }

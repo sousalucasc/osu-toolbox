@@ -11,8 +11,12 @@ use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::{count, empty, header, icon};
+use super::skin_preview::SkinPreview;
+use super::{count, empty, icon, panel, panel_header};
+use crate::osu::install;
 use crate::osu::skin::{self, Part, Skin};
+use crate::preview::assets::{Options, Sources};
+use crate::preview::sounds::effect_volume;
 use crate::store::{Store, StoreEvent};
 
 /// What is being chosen: the base (`None`) or a part.
@@ -43,6 +47,10 @@ fn slot_label(slot: Slot) -> (&'static str, &'static str) {
 pub struct SkinsView {
     store: Entity<Store>,
     name: Entity<InputState>,
+    preview: Entity<SkinPreview>,
+    options: Option<Options>,
+    /// How loud osu! plays effects.
+    volume: f32,
     base: Option<Arc<Skin>>,
     swaps: Vec<(Part, Arc<Skin>)>,
     slot: Slot,
@@ -71,6 +79,9 @@ impl SkinsView {
         Self {
             store,
             name,
+            preview: cx.new(SkinPreview::new),
+            volume: 1.0,
+            options: None,
             base: None,
             swaps: Vec::new(),
             slot: None,
@@ -92,7 +103,53 @@ impl SkinsView {
             .iter()
             .filter_map(|(part, old)| Some((*part, find(old)?)))
             .collect();
+        if let Some(dir) = self.store.read(cx).library.osu_dir.clone() {
+            self.options = Some(Options::read(&dir));
+            self.volume = effect_volume(&dir);
+        }
+        if self.base.is_none() {
+            self.base = self.current_skin(cx);
+        }
+        self.scroll_to_choice(cx);
         cx.notify();
+    }
+
+    /// Brings the skin chosen for the open part into view.
+    fn scroll_to_choice(&self, cx: &App) {
+        let Some(chosen) = self.source(self.slot) else {
+            return;
+        };
+        let skins = &self.store.read(cx).library.skins;
+        if let Some(ix) = skins.iter().position(|s| s.dir == chosen.dir) {
+            self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+        }
+    }
+
+    /// The skin the player uses in osu!.
+    fn current_skin(&self, cx: &App) -> Option<Arc<Skin>> {
+        let library = &self.store.read(cx).library;
+        let name = install::option(library.osu_dir.as_ref()?, "Skin")?;
+        library.skins.iter().find(|s| s.name == name).cloned()
+    }
+
+    fn is_current(&self, cx: &App) -> bool {
+        let dir = |skin: Option<&Arc<Skin>>| skin.map(|s| s.dir.clone());
+        dir(self.base.as_ref()) == dir(self.current_skin(cx).as_ref())
+    }
+
+    /// Keeps the preview playing what is chosen.
+    fn update_preview(&self, cx: &mut Context<Self>) {
+        if let (Some(base), Some(options)) = (&self.base, self.options) {
+            let sources = Sources::new(base, |part| self.swap(part).cloned());
+            self.preview.update(cx, |preview, cx| {
+                preview.show(sources, options, self.volume, cx)
+            });
+        }
+    }
+
+    /// Another section is about to open.
+    pub fn leave(&self, cx: &mut Context<Self>) {
+        self.preview.update(cx, |preview, cx| preview.leave(cx));
     }
 
     fn swap(&self, part: Part) -> Option<&Arc<Skin>> {
@@ -108,6 +165,9 @@ impl SkinsView {
     }
 
     fn pick(&mut self, skin: Arc<Skin>, cx: &mut Context<Self>) {
+        if self.slot == Some(Part::Sounds) {
+            self.preview.update(cx, |preview, _| preview.try_sound());
+        }
         self.status = None;
         match self.slot {
             None => self.base = Some(skin),
@@ -221,6 +281,7 @@ impl SkinsView {
             }))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.slot = slot;
+                this.scroll_to_choice(cx);
                 cx.notify();
             }))
     }
@@ -269,72 +330,31 @@ impl SkinsView {
             .into_any_element()
     }
 
-    /// Draws a bit of gameplay with the chosen parts.
+    /// The skin in action, and the numbers of the score.
     fn render_preview(&self, cx: &App) -> impl IntoElement {
         let theme = cx.theme();
-        let circles = self.source(Some(Part::Circles));
-        let from =
-            |part: Part, element: &str| self.source(Some(part)).and_then(|s| s.image(element));
-        let centered = |scale: f32, path: Option<PathBuf>| {
-            path.map(|path| {
-                // Real size: in "instafade" skins the number is the whole circle.
-                let size = (skin::image_size(&path).unwrap_or(128.0) * scale).min(200.0);
-                h_flex()
-                    .absolute()
-                    .inset_0()
-                    .justify_center()
-                    .child(picture(path, size))
-            })
-        };
-        let judgement =
-            from(Part::Judgements, "hit100").or_else(|| from(Part::Judgements, "hit100-0"));
         v_flex()
             .gap_3()
-            .child(
-                div()
-                    .relative()
-                    .h(px(210.))
-                    .rounded(theme.radius)
-                    .overflow_hidden()
-                    .bg(rgb(0x0a0b0e))
-                    .when(self.base.is_none(), |el| {
-                        el.child(
-                            h_flex()
-                                .size_full()
-                                .justify_center()
-                                .text_color(theme.muted_foreground)
-                                .child("The preview appears here"),
-                        )
-                    })
-                    .children(centered(1.4, from(Part::Circles, "approachcircle")))
-                    .children(centered(0.9, from(Part::Circles, "hitcircle")))
-                    .children(centered(0.9, from(Part::Circles, "hitcircleoverlay")))
-                    .children(centered(0.72, circles.and_then(|s| s.circle_number(1))))
-                    .children(judgement.map(|path| {
-                        div()
-                            .absolute()
-                            .left_3()
-                            .bottom_3()
-                            .child(picture(path, 44.))
-                    }))
-                    .children(from(Part::Cursor, "cursor").map(|path| {
-                        div()
-                            .absolute()
-                            .right_3()
-                            .bottom_3()
-                            .child(picture(path, 56.))
-                    })),
-            )
+            .map(|el| match self.base {
+                Some(_) => el.child(div().flex_shrink_0().child(self.preview.clone())),
+                None => el.child(
+                    h_flex()
+                        .h(px(300.))
+                        .justify_center()
+                        .text_color(theme.muted_foreground)
+                        .child("Choose a base skin to see it in action"),
+                ),
+            })
             .child(
                 h_flex()
-                    .h(px(26.))
+                    .h(px(28.))
                     .justify_center()
                     .overflow_hidden()
                     .children(
                         self.source(Some(Part::Hud))
                             .into_iter()
                             .flat_map(|s| (0..=9).filter_map(|digit| s.score_number(digit)))
-                            .map(|path| picture(path, 22.)),
+                            .map(|path| picture(path, 26.)),
                     ),
             )
     }
@@ -352,23 +372,27 @@ impl SkinsView {
         };
         let preview = self.render_preview(cx).into_any_element();
         let theme = cx.theme();
-        v_flex()
-            .w(px(272.))
+        panel(cx)
+            .id("result")
+            .overflow_y_scroll()
+            .w(relative(0.44))
             .flex_shrink_0()
             .h_full()
             .p_4()
             .gap_4()
-            .border_l_1()
-            .border_color(theme.border)
             .child(preview)
-            .child(Input::new(&self.name))
             .child(
-                Button::new("create")
-                    .primary()
-                    .label("Create skin")
-                    .loading(self.creating)
-                    .disabled(self.creating || self.base.is_none() || !has_name)
-                    .on_click(cx.listener(|this, _, _, cx| this.create(cx))),
+                h_flex()
+                    .gap_2()
+                    .child(div().flex_1().child(Input::new(&self.name)))
+                    .child(
+                        Button::new("create")
+                            .primary()
+                            .label("Create skin")
+                            .loading(self.creating)
+                            .disabled(self.creating || self.base.is_none() || !has_name)
+                            .on_click(cx.listener(|this, _, _, cx| this.create(cx))),
+                    ),
             )
             .children(hint.map(|hint| {
                 div()
@@ -431,12 +455,13 @@ fn thumbnails(skin: &Skin, slot: Slot) -> Div {
         pictures
             .into_iter()
             .flatten()
-            .map(|path| picture(path, 44.)),
+            .map(|path| picture(path, 38.)),
     )
 }
 
 impl Render for SkinsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.update_preview(cx);
         let total = self.store.read(cx).library.skins.len();
         let slots: Vec<_> = SLOTS
             .into_iter()
@@ -446,9 +471,9 @@ impl Render for SkinsView {
         let reset = Button::new("reset")
             .outline()
             .label("Start over")
-            .disabled(self.base.is_none() && self.swaps.is_empty())
+            .disabled(self.swaps.is_empty() && self.is_current(cx))
             .on_click(cx.listener(|this, _, _, cx| {
-                this.base = None;
+                this.base = this.current_skin(cx);
                 this.swaps.clear();
                 this.slot = None;
                 this.status = None;
@@ -474,46 +499,47 @@ impl Render for SkinsView {
             .size_full()
             .into_any_element()
         };
-        let border = cx.theme().border;
-
-        v_flex()
+        h_flex()
             .size_full()
-            .child(header(
-                "Skins",
-                "Combine parts of several skins into a new one. The originals stay the same."
-                    .to_owned(),
-                reset.into_any_element(),
-                cx,
-            ))
+            .items_start()
+            .gap_2()
             .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .items_start()
+                panel(cx)
+                    .w(px(256.))
+                    .flex_shrink_0()
+                    .h_full()
+                    .child(panel_header("Mix", "", cx).child(reset.small()))
                     .child(
                         v_flex()
                             .id("slots")
-                            .w(px(232.))
-                            .flex_shrink_0()
-                            .h_full()
-                            .p_2()
+                            .flex_1()
+                            .min_h_0()
+                            .px_2()
+                            .pb_2()
                             .gap(px(2.))
-                            .border_r_1()
-                            .border_color(border)
                             .overflow_y_scroll()
                             .children(slots),
-                    )
+                    ),
+            )
+            .child(
+                panel(cx)
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(panel_header(
+                        format!("Choose: {}", slot_label(self.slot).0),
+                        count(total, "skin", "skins"),
+                        cx,
+                    ))
                     .child(
                         div()
                             .relative()
                             .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .pt_2()
+                            .min_h_0()
                             .child(list)
                             .vertical_scrollbar(&self.scroll),
-                    )
-                    .child(result),
+                    ),
             )
+            .child(result)
     }
 }

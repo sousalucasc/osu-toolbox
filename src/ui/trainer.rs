@@ -1,19 +1,18 @@
 //! Trainer: adjusts a beatmap's AR, OD, CS and HP and creates a new difficulty.
 
-use std::ops::Range;
 use std::path::PathBuf;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::collections::map_name;
-use super::{count, duration, empty, header, icon, number, star_pill};
-use crate::filter::Filter;
+use super::art::{Art, Size};
+use super::details::Cover;
+use super::map_list::{MapList, MapListEvent};
+use super::{duration, empty, icon, number, panel, star_pill};
 use crate::osu::beatmap_file::{self, ar_with_dt, od_with_dt, Difficulty};
 use crate::osu::osu_db::Beatmap;
 use crate::store::{Store, StoreEvent};
@@ -61,7 +60,6 @@ impl Setting {
 struct MapFile {
     path: PathBuf,
     source: String,
-    background: Option<PathBuf>,
 }
 
 struct Chosen {
@@ -79,9 +77,9 @@ enum Status {
 
 pub struct TrainerView {
     store: Entity<Store>,
-    search: Entity<InputState>,
-    rows: Vec<usize>,
-    scroll: UniformListScrollHandle,
+    art: Entity<Art>,
+    pub list: Entity<MapList>,
+    cover: Cover,
     chosen: Option<Chosen>,
     target: Difficulty,
     sliders: [Entity<SliderState>; 4],
@@ -92,23 +90,36 @@ pub struct TrainerView {
 }
 
 impl TrainerView {
-    pub fn new(store: Entity<Store>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Choose a beatmap: name, stars>6"));
+    pub fn new(
+        store: Entity<Store>,
+        art: Entity<Art>,
+        home: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let list = cx.new(|cx| MapList::new(store.clone(), art.clone(), home, true, window, cx));
         let sliders =
             Setting::ALL.map(|_| cx.new(|_| SliderState::new().min(0.0).max(10.0).step(0.1)));
 
         let mut subscriptions = vec![
-            cx.subscribe_in(&store, window, |this, _, event, window, cx| match event {
-                StoreEvent::Loaded => this.refresh(cx),
-                StoreEvent::CollectionsChanged => {}
-                StoreEvent::Train(map) => this.choose((**map).clone(), window, cx),
-            }),
-            cx.subscribe(&search, |this: &mut Self, _, event, cx| {
-                if let InputEvent::Change = event {
-                    this.refresh(cx);
+            cx.subscribe_in(&store, window, |this, _, event, window, cx| {
+                if let StoreEvent::Train(map) = event {
+                    this.choose((**map).clone(), window, cx);
+                    this.list.update(cx, |list, cx| list.reveal(&map.md5, cx));
                 }
             }),
+            cx.subscribe_in(&list, window, |this, list, event, window, cx| {
+                let selected = list.read(cx).selected();
+                let library = this.store.read(cx).library.clone();
+                if let (MapListEvent::Selected, [ix]) = (event, &selected[..]) {
+                    let map = &library.maps[*ix];
+                    let is_open = |c: &Chosen| c.map.md5 == map.md5;
+                    if !this.chosen.as_ref().is_some_and(is_open) {
+                        this.choose(map.clone(), window, cx);
+                    }
+                }
+            }),
+            cx.observe(&art, |_, _, cx| cx.notify()),
         ];
         for (setting, slider) in Setting::ALL.into_iter().zip(&sliders) {
             subscriptions.push(cx.subscribe(slider, move |this: &mut Self, _, event, cx| {
@@ -124,9 +135,9 @@ impl TrainerView {
 
         Self {
             store,
-            search,
-            rows: Vec::new(),
-            scroll: UniformListScrollHandle::new(),
+            art,
+            list,
+            cover: Cover::new(Size::Cover),
             chosen: None,
             target: Difficulty {
                 ar: 0.0,
@@ -141,18 +152,6 @@ impl TrainerView {
         }
     }
 
-    fn refresh(&mut self, cx: &mut Context<Self>) {
-        let library = self.store.read(cx).library.clone();
-        let filter = Filter::parse(&self.search.read(cx).value());
-        self.rows = (0..library.maps.len())
-            .filter(|ix| filter.matches(&library.maps[*ix]))
-            .collect();
-        self.rows
-            .sort_by(|a, b| library.maps[*b].stars.total_cmp(&library.maps[*a].stars));
-        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
-        cx.notify();
-    }
-
     fn choose(&mut self, map: Beatmap, window: &mut Window, cx: &mut Context<Self>) {
         let original = Difficulty {
             ar: map.ar,
@@ -161,6 +160,9 @@ impl TrainerView {
             hp: map.hp,
         };
         let path = self.store.read(cx).library.map_path(&map);
+        self.cover.set(Some(path.clone()));
+        self.store
+            .update(cx, |store, cx| store.look_at(path.clone(), cx));
         self.status = None;
         self.chosen = Some(Chosen {
             map,
@@ -176,17 +178,7 @@ impl TrainerView {
                 .background_spawn(async move {
                     let source = std::fs::read_to_string(&path)?;
                     let stars = beatmap_file::stars(&source);
-                    let background = beatmap_file::background(&source)
-                        .map(|name| path.with_file_name(name))
-                        .filter(|p| p.is_file());
-                    std::io::Result::Ok((
-                        MapFile {
-                            path,
-                            source,
-                            background,
-                        },
-                        stars,
-                    ))
+                    std::io::Result::Ok((MapFile { path, source }, stars))
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -276,78 +268,51 @@ impl TrainerView {
         cx.notify();
     }
 
-    fn render_row(&self, row: usize, cx: &mut Context<Self>) -> AnyElement {
-        let library = self.store.read(cx).library.clone();
-        let map = library.maps[self.rows[row]].clone();
-        let active = self.chosen.as_ref().is_some_and(|c| c.map.md5 == map.md5);
-        let theme = cx.theme();
-        div()
-            .w_full()
-            .px_2()
-            .pb(px(2.))
-            .child(
-                h_flex()
-                    .id(row)
-                    .h(px(48.))
-                    .px_3()
-                    .gap_3()
-                    .rounded(theme.radius)
-                    .cursor_pointer()
-                    .when(active, |el| el.bg(theme.list_active))
-                    .when(!active, |el| el.hover(|s| s.bg(theme.list_hover)))
-                    .child(star_pill(map.stars))
-                    .child(map_name(&map, cx))
-                    .on_click(
-                        cx.listener(move |this, _, window, cx| {
-                            this.choose(map.clone(), window, cx)
-                        }),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    fn render_banner(&self, chosen: &Chosen, cx: &App) -> impl IntoElement {
-        let map = &chosen.map;
-        let background = chosen.file.as_ref().and_then(|f| f.background.clone());
+    fn render_banner(&mut self, window: &Window, cx: &mut App) -> impl IntoElement {
+        let art = self.art.clone();
+        let cover = self.cover.render(&art, window, cx);
+        let (title, note) = match &self.chosen {
+            Some(Chosen { map, .. }) => (
+                map.title.clone(),
+                format!("{} · {} · {}", map.artist, map.difficulty, map.creator),
+            ),
+            None => Default::default(),
+        };
         div()
             .relative()
-            .h(px(150.))
+            .h(px(190.))
             .flex_shrink_0()
             .overflow_hidden()
+            .rounded_t(px(10.))
             .bg(cx.theme().secondary)
-            .children(background.map(|path| {
-                img(path)
+            .child(cover)
+            // Darkens the image so the text stays readable.
+            .child(
+                div()
                     .absolute()
                     .inset_0()
-                    .size_full()
-                    .object_fit(ObjectFit::Cover)
-            }))
-            // Darkens the image so the text stays readable.
-            .child(div().absolute().inset_0().bg(linear_gradient(
-                180.,
-                linear_color_stop(black().opacity(0.25), 0.),
-                linear_color_stop(black().opacity(0.85), 1.),
-            )))
+                    .rounded_t(px(10.))
+                    .bg(linear_gradient(
+                        180.,
+                        linear_color_stop(black().opacity(0.1), 0.),
+                        linear_color_stop(black().opacity(0.88), 1.),
+                    )),
+            )
             .child(
                 v_flex()
                     .absolute()
-                    .bottom_0()
-                    .left_0()
-                    .right_0()
-                    .px_5()
-                    .pb_4()
+                    .bottom_4()
+                    .left_5()
+                    .right_5()
                     .text_color(white())
                     .child(
                         div()
-                            .text_xl()
+                            .text_2xl()
                             .font_weight(FontWeight::BOLD)
                             .truncate()
-                            .child(map.title.clone()),
+                            .child(title),
                     )
-                    .child(div().truncate().child(format!(
-                        "{} · {} · {}",
-                        map.artist, map.difficulty, map.creator
-                    ))),
+                    .child(div().truncate().child(note)),
             )
     }
 
@@ -526,22 +491,23 @@ impl TrainerView {
             )
     }
 
-    fn render_editor(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_editor(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let banner = self.render_banner(window, cx).into_any_element();
+        let card = panel(cx).size_full();
         let Some(chosen) = &self.chosen else {
-            return empty(
-                "gauge",
-                "Choose a beatmap",
-                "Click a beatmap in the list to change its AR, OD, CS and HP. The app creates a new \
-                 difficulty next to the original.",
-                cx,
-            )
-            .into_any_element();
+            return card
+                .child(empty(
+                    "gauge",
+                    "Choose a beatmap",
+                    "Click one in the list to change its AR, OD, CS and HP. The app creates a new \
+                     difficulty next to the original.",
+                    cx,
+                ))
+                .into_any_element();
         };
         let presets = self.render_presets(chosen.original, cx).into_any_element();
         let footer = self.render_footer(chosen, cx).into_any_element();
-        v_flex()
-            .size_full()
-            .child(self.render_banner(chosen, cx))
+        card.child(banner)
             .child(
                 div().flex_1().min_h_0().child(
                     v_flex()
@@ -565,56 +531,19 @@ impl TrainerView {
 }
 
 impl Render for TrainerView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let editor = self.render_editor(cx);
-        let search = Input::new(&self.search)
-            .w(px(340.))
-            .prefix(
-                icon("search")
-                    .size_4()
-                    .text_color(cx.theme().muted_foreground),
-            )
-            .cleanable(true);
-        v_flex()
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let editor = self.render_editor(window, cx);
+        h_flex()
             .size_full()
-            .child(header(
-                "Trainer",
-                count(
-                    self.rows.len(),
-                    "beatmap to choose from",
-                    "beatmaps to choose from",
-                ),
-                search.into_any_element(),
-                cx,
-            ))
+            .items_start()
+            .gap_2()
             .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .items_start()
-                    .child(
-                        div()
-                            .relative()
-                            .w(px(320.))
-                            .flex_shrink_0()
-                            .h_full()
-                            .pt_2()
-                            .border_r_1()
-                            .border_color(cx.theme().border)
-                            .child(
-                                uniform_list(
-                                    "training-maps",
-                                    self.rows.len(),
-                                    cx.processor(|this, range: Range<usize>, _, cx| {
-                                        range.map(|row| this.render_row(row, cx)).collect()
-                                    }),
-                                )
-                                .track_scroll(&self.scroll)
-                                .size_full(),
-                            )
-                            .vertical_scrollbar(&self.scroll),
-                    )
-                    .child(div().flex_1().min_w_0().h_full().child(editor)),
+                div()
+                    .w(px(420.))
+                    .flex_shrink_0()
+                    .h_full()
+                    .child(self.list.clone()),
             )
+            .child(div().flex_1().min_w_0().h_full().child(editor))
     }
 }

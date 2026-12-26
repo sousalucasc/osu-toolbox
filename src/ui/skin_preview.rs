@@ -1,0 +1,602 @@
+//! Shows the skin being mixed in action. A bot plays, until the player takes
+//! over with the mouse and the keyboard.
+
+use std::cell::Cell;
+use std::collections::HashSet;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Instant;
+
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::*;
+use image::Frame;
+
+use super::icon;
+use crate::preview::assets::{Assets, Options, Sources};
+use crate::preview::game::{Game, Sound, Who};
+use crate::preview::raster;
+use crate::preview::scene::{self, Stage, Trail};
+use crate::preview::sounds::{Clip, Sample, SoundBank, Speakers, KINDS, SETS};
+
+const BACKGROUND: raster::Color = [0.05, 0.05, 0.06];
+
+/// Hides the system's pointer while it lives, as the skin's cursor takes its
+/// place. Windows only applies this over this app's window.
+struct HiddenPointer;
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    /// Adds to or takes from a counter; the pointer shows if it is not below 0.
+    fn ShowCursor(show: i32) -> i32;
+}
+
+impl HiddenPointer {
+    fn new() -> Self {
+        // SAFETY: it takes a plain number and has no other requirements.
+        unsafe { ShowCursor(0) };
+        Self
+    }
+}
+
+impl Drop for HiddenPointer {
+    fn drop(&mut self) {
+        // SAFETY: as above. It undoes what `new` did.
+        unsafe { ShowCursor(1) };
+    }
+}
+
+pub struct SkinPreview {
+    sources: Option<Sources>,
+    assets: Option<Arc<Assets>>,
+    sounds: Option<Arc<SoundBank>>,
+    /// Replacing the task forgets the skin that was being loaded.
+    loading: Option<Task<()>>,
+    /// Play the main hitsound once the new skin is loaded.
+    try_sound: bool,
+
+    stage: Option<Arc<Stage>>,
+    making_stage: bool,
+    /// Where the picture is in the window, and the pixels per unit there.
+    place: Rc<Cell<(Bounds<Pixels>, f32)>>,
+
+    game: Game,
+    trail: Trail,
+    last: Instant,
+
+    drawing: bool,
+    shown: Option<Arc<RenderImage>>,
+    /// The picture before, which may still be on screen.
+    previous: Option<Arc<RenderImage>>,
+
+    focus: FocusHandle,
+    /// Letters and buttons that are down.
+    held: HashSet<String>,
+    pointer: Option<HiddenPointer>,
+
+    speakers: Option<Speakers>,
+    volume: f32,
+    /// `None` leaves sound on only while the player plays.
+    sound: Option<bool>,
+}
+
+impl SkinPreview {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        let game = Game::new(Who::Bot);
+        Self {
+            sources: None,
+            assets: None,
+            sounds: None,
+            loading: None,
+            try_sound: false,
+            stage: None,
+            making_stage: false,
+            place: Rc::default(),
+            trail: Trail::new(game.cursor),
+            game,
+            last: Instant::now(),
+            drawing: false,
+            shown: None,
+            previous: None,
+            focus: cx.focus_handle(),
+            held: HashSet::new(),
+            pointer: None,
+            speakers: None,
+            volume: 1.0,
+            sound: None,
+        }
+    }
+
+    /// Changes the skin. Until the new one is loaded, the old one plays on.
+    pub fn show(
+        &mut self,
+        sources: Sources,
+        options: Options,
+        volume: f32,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sources.as_ref() == Some(&sources) {
+            return;
+        }
+        if volume != self.volume {
+            self.volume = volume;
+            self.speakers = None;
+        }
+        self.sources = Some(sources.clone());
+        self.loading = Some(cx.spawn(async move |this, cx| {
+            let (assets, sounds) = cx
+                .background_spawn(async move {
+                    let assets = Assets::load(&sources, options);
+                    (assets, SoundBank::load(&sources.sounds))
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.assets = Some(Arc::new(assets));
+                this.sounds = Some(Arc::new(sounds));
+                if std::mem::take(&mut this.try_sound) {
+                    this.play(Sample::HIT);
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    /// Plays the main hitsound of the next skin when it is ready.
+    pub fn try_sound(&mut self) {
+        self.try_sound = true;
+    }
+
+    /// Goes quiet, as the screen is about to change.
+    pub fn leave(&mut self, cx: &mut Context<Self>) {
+        self.stop_playing(cx);
+        if let Some(speakers) = &mut self.speakers {
+            speakers.stop_slide();
+        }
+    }
+
+    fn is_playing(&self) -> bool {
+        self.game.who() == Who::Person
+    }
+
+    fn start_over(&mut self, who: Who) {
+        self.game = Game::new(who);
+        self.trail = Trail::new(self.game.cursor);
+        self.last = Instant::now();
+        self.held.clear();
+        if let Some(speakers) = &mut self.speakers {
+            speakers.stop_slide();
+        }
+    }
+
+    fn start_playing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_over(Who::Person);
+        self.focus.focus(window, cx);
+        self.aim(window.mouse_position());
+        cx.notify();
+    }
+
+    fn stop_playing(&mut self, cx: &mut Context<Self>) {
+        if self.is_playing() {
+            self.start_over(Who::Bot);
+            self.pointer = None;
+            cx.notify();
+        }
+    }
+
+    fn is_sound_on(&self) -> bool {
+        self.sound.unwrap_or(self.is_playing())
+    }
+
+    /// Opening the speakers takes a moment, so it waits for the first sound.
+    fn speakers(&mut self) -> Option<&mut Speakers> {
+        if self.speakers.is_none() {
+            self.speakers = Speakers::open(self.volume);
+        }
+        self.speakers.as_mut()
+    }
+
+    fn play(&mut self, sample: Sample) {
+        let Some(sounds) = self.sounds.clone() else {
+            return;
+        };
+        if let (Some(sound), Some(speakers)) = (sounds.get(sample), self.speakers()) {
+            speakers.play(sound);
+        }
+    }
+
+    /// Brings the game to this moment.
+    fn catch_up(&mut self) {
+        let Some(assets) = self.assets.clone() else {
+            return;
+        };
+        let elapsed = self.last.elapsed().as_secs_f64() * 1000.0;
+        self.last = Instant::now();
+        self.game
+            .advance(elapsed, |game| self.trail.follow(game, &assets));
+        self.play_game_sounds();
+    }
+
+    fn play_game_sounds(&mut self) {
+        for sound in self.game.take_sounds() {
+            if sound == Sound::SlideStop {
+                if let Some(speakers) = &mut self.speakers {
+                    speakers.stop_slide();
+                }
+            } else if self.is_sound_on() {
+                match sound {
+                    Sound::Hit => self.play(Sample::HIT),
+                    Sound::Tick => self.play(Sample::TICK),
+                    _ => {
+                        let sounds = self.sounds.clone();
+                        let slide = sounds.as_ref().and_then(|s| s.get(Sample::SLIDE));
+                        if let (Some(slide), Some(speakers)) = (slide, self.speakers()) {
+                            speakers.start_slide(slide);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Moves the skin's cursor to a place in the window.
+    fn aim(&mut self, position: gpui_kit::Point<Pixels>) {
+        let (bounds, scale) = self.place.get();
+        if let Some(stage) = &self.stage {
+            let pixels = |length: Pixels| f32::from(length) * scale;
+            let at = position - bounds.origin;
+            self.game.aim(stage.point((pixels(at.x), pixels(at.y))));
+        }
+    }
+
+    fn mouse_moved(&mut self, position: gpui_kit::Point<Pixels>) {
+        if !self.is_playing() {
+            return;
+        }
+        self.catch_up();
+        self.aim(position);
+        let inside = self.place.get().0.contains(&position);
+        if inside != self.pointer.is_some() {
+            self.pointer = inside.then(HiddenPointer::new);
+        }
+    }
+
+    fn press(&mut self, button: String) {
+        if self.is_playing() && self.held.insert(button) {
+            self.catch_up();
+            self.game.press();
+            self.play_game_sounds();
+        }
+    }
+
+    fn release(&mut self, button: &str) {
+        if self.held.remove(button) && self.held.is_empty() {
+            self.catch_up();
+            self.game.release();
+        }
+    }
+
+    fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let key = &event.keystroke;
+        if !self.is_playing() || key.modifiers.control || key.modifiers.alt {
+            return;
+        }
+        if key.key == "escape" {
+            self.stop_playing(cx);
+            cx.stop_propagation();
+        } else if is_letter(&key.key) {
+            if !event.is_held {
+                self.press(key.key.clone());
+            }
+            cx.stop_propagation();
+        }
+    }
+
+    fn fit_stage(&mut self, cx: &mut Context<Self>) {
+        let (bounds, scale) = self.place.get();
+        let pixels = |length: Pixels| (f32::from(length) * scale).round() as usize;
+        let (width, height) = (pixels(bounds.size.width), pixels(bounds.size.height));
+        let fits = |s: &Arc<Stage>| (s.width, s.height) == (width, height);
+        if self.making_stage || width < 32 || height < 32 || self.stage.as_ref().is_some_and(fits) {
+            return;
+        }
+        self.making_stage = true;
+        cx.spawn(async move |this, cx| {
+            let stage = cx
+                .background_spawn(async move { Stage::new(width, height) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.stage = Some(Arc::new(stage));
+                this.making_stage = false;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Starts drawing this moment, unless the last picture is not done yet.
+    fn draw(&mut self, cx: &mut Context<Self>) {
+        if self.drawing {
+            return;
+        }
+        self.catch_up();
+        let (Some(assets), Some(stage)) = (&self.assets, &self.stage) else {
+            return;
+        };
+        self.drawing = true;
+        let draws = scene::draw(&self.game, &self.trail, assets, stage);
+        let (width, height) = (stage.width, stage.height);
+        cx.spawn(async move |this, cx| {
+            let image = cx
+                .background_spawn(async move {
+                    let picture = raster::render(width, height, BACKGROUND, &draws);
+                    RenderImage::new(vec![Frame::new(picture)])
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.drawing = false;
+                if let Some(old) = this.previous.take() {
+                    cx.drop_image(old, None);
+                }
+                this.previous = this.shown.replace(Arc::new(image));
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn render_picture(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = cx.entity();
+        let place = self.place.clone();
+        let theme = cx.theme();
+        let playing = self.is_playing();
+        div()
+            .id("picture")
+            .relative()
+            .w_full()
+            .aspect_ratio(4.0 / 3.0)
+            .rounded(theme.radius)
+            .overflow_hidden()
+            .bg(rgb(0x0d0d0f))
+            .border_2()
+            .border_color(if playing {
+                theme.primary
+            } else {
+                theme.primary.opacity(0.0)
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    if this.is_playing() {
+                        this.focus.focus(window, cx);
+                        this.press("left button".into());
+                    } else {
+                        this.start_playing(window, cx);
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, _| this.press("right button".into())),
+            )
+            .children(self.shown.clone().map(|image| {
+                img(image)
+                    .absolute()
+                    .inset_0()
+                    .size_full()
+                    .rounded(theme.radius)
+                    .object_fit(ObjectFit::Fill)
+            }))
+            .child(
+                canvas(
+                    move |bounds, window, _| place.set((bounds, window.scale_factor())),
+                    move |_, _, window, _| {
+                        // The whole window counts, or a fast hand would leave
+                        // the cursor or a button behind.
+                        let moving = view.clone();
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Capture {
+                                moving.update(cx, |this, _| this.mouse_moved(event.position));
+                            }
+                        });
+                        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Capture {
+                                view.update(cx, |this, _| {
+                                    this.release(match event.button {
+                                        MouseButton::Left => "left button",
+                                        _ => "right button",
+                                    })
+                                });
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .inset_0()
+                .size_full(),
+            )
+    }
+
+    fn render_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let playing = self.is_playing();
+        let sound_on = self.is_sound_on();
+        let hint = if playing {
+            "Hit with any letter or a click. Esc stops."
+        } else {
+            "A miss, a 100, a 300 and a slider, on repeat."
+        };
+        h_flex()
+            .gap_2()
+            .child(
+                Button::new("take-over")
+                    .small()
+                    .map(|b| if playing { b.outline() } else { b.primary() })
+                    .icon(icon(if playing { "square" } else { "play" }))
+                    .label(if playing { "Stop" } else { "Play it yourself" })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.is_playing() {
+                            this.stop_playing(cx);
+                        } else {
+                            this.start_playing(window, cx);
+                        }
+                    })),
+            )
+            .child(
+                Button::new("sound")
+                    .small()
+                    .ghost()
+                    .icon(icon(if sound_on { "volume-2" } else { "volume-x" }))
+                    .accessibility_label("Sound")
+                    .tooltip(if sound_on {
+                        "Turn the sound off"
+                    } else {
+                        "Turn the sound on"
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.sound = Some(!this.is_sound_on());
+                        if this.sound == Some(false) {
+                            if let Some(speakers) = &mut this.speakers {
+                                speakers.stop_slide();
+                            }
+                        }
+                        this.keep_keyboard(window, cx);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(hint),
+            )
+    }
+
+    /// The buttons take the keyboard when clicked; the game needs it back.
+    fn keep_keyboard(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_playing() {
+            self.focus.focus(window, cx);
+        }
+    }
+
+    fn sound_button(
+        &self,
+        label: &'static str,
+        sample: Sample,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let problem = match self.sounds.as_ref().map(|s| s.clip(sample)) {
+            Some(Clip::Ready(_)) => None,
+            Some(Clip::Silent) => Some("Silent in this skin"),
+            Some(Clip::Unreadable) => Some("This file's format is not supported"),
+            Some(Clip::Missing) | None => Some("The skin leaves this one to osu!"),
+        };
+        let id = match sample {
+            Sample::Set(set, kind) => set * KINDS.len() + kind,
+            Sample::ComboBreak => 100,
+        };
+        Button::new(("sound", id))
+            .small()
+            .label(label)
+            .disabled(problem.is_some())
+            .when_some(problem, |b, problem| b.tooltip(problem))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.play(sample);
+                this.keep_keyboard(window, cx);
+            }))
+    }
+
+    fn render_sounds(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let rows: Vec<_> = SETS
+            .iter()
+            .enumerate()
+            .map(|(set, (name, _))| {
+                let buttons: Vec<_> = KINDS
+                    .iter()
+                    .enumerate()
+                    .map(|(kind, (label, _))| {
+                        let button = self.sound_button(label, Sample::Set(set, kind), cx);
+                        div().flex_1().child(button)
+                    })
+                    .collect();
+                h_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .w(px(52.))
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(*name),
+                    )
+                    .children(buttons)
+            })
+            .collect();
+        v_flex()
+            .gap_1()
+            .child(
+                h_flex()
+                    .h(px(28.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Hitsounds"),
+                    )
+                    .child(self.sound_button("Combo break", Sample::ComboBreak, cx)),
+            )
+            .children(rows)
+    }
+}
+
+/// Any letter hits, so that everyone finds their own keys.
+fn is_letter(key: &str) -> bool {
+    let mut chars = key.chars();
+    chars.next().is_some_and(char::is_alphabetic) && chars.next().is_none()
+}
+
+impl Render for SkinPreview {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.fit_stage(cx);
+        self.draw(cx);
+        if self.assets.is_some() {
+            // Only happens while this is on screen.
+            window.request_animation_frame();
+        }
+        let picture = self.render_picture(cx).into_any_element();
+        let controls = self.render_controls(cx).into_any_element();
+        let sounds = self.render_sounds(cx).into_any_element();
+        v_flex()
+            .w_full()
+            .gap_3()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::key_down))
+            .on_key_up(cx.listener(|this, event: &KeyUpEvent, _, _| {
+                this.release(&event.keystroke.key);
+            }))
+            // Going to do something else gives the preview back to the bot.
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| this.stop_playing(cx)))
+            .child(picture)
+            .child(controls)
+            .child(sounds)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_letter;
+
+    #[test]
+    fn only_letters_hit() {
+        assert!(is_letter("z") && is_letter("B") && is_letter("ç"));
+        for other in ["1", " ", ",", "space", "enter", "f5", ""] {
+            assert!(!is_letter(other), "{other:?}");
+        }
+    }
+}

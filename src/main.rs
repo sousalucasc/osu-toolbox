@@ -8,6 +8,7 @@ mod download;
 mod filter;
 mod links;
 mod osu;
+mod preview;
 mod store;
 mod ui;
 
@@ -18,12 +19,11 @@ fn main() {
         .with_assets(gpui_kit::assets::AllAssets)
         .run(|cx| {
             gpui_kit::init(cx);
-            ui::apply_theme(cx);
             app::bind_keys(cx);
 
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::centered(None, size(px(1180.), px(760.)), cx)),
-                window_min_size: Some(size(px(960.), px(600.))),
+                window_bounds: Some(WindowBounds::centered(None, size(px(1280.), px(800.)), cx)),
+                window_min_size: Some(size(px(1080.), px(620.))),
                 titlebar: Some(TitlebarOptions {
                     title: Some("osu-toolbox".into()),
                     ..Default::default()

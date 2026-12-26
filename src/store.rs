@@ -80,6 +80,20 @@ impl Library {
         library
     }
 
+    #[cfg(test)]
+    pub fn with_maps(maps: Vec<Beatmap>) -> Self {
+        Self {
+            by_md5: Arc::new(
+                maps.iter()
+                    .enumerate()
+                    .map(|(ix, m)| (m.md5.clone(), ix))
+                    .collect(),
+            ),
+            maps: Arc::new(maps),
+            ..Self::default()
+        }
+    }
+
     fn set_db(&mut self, db: Database) {
         self.missing = db
             .collections
@@ -139,6 +153,8 @@ pub enum StoreEvent {
 /// The result of the last action, shown at the bottom of the window.
 #[derive(Debug, Clone)]
 pub struct Notice {
+    /// Different for each notice.
+    pub id: usize,
     pub text: String,
     pub is_error: bool,
     pub can_undo: bool,
@@ -148,8 +164,11 @@ pub struct Store {
     pub library: Arc<Library>,
     pub loading: bool,
     pub notice: Option<Notice>,
+    /// The `.osu` file of the beatmap being looked at.
+    pub in_view: Option<PathBuf>,
     /// Earlier versions of `collection.db` from this session.
     undo: Vec<Vec<u8>>,
+    notices: usize,
 }
 
 impl EventEmitter<StoreEvent> for Store {}
@@ -160,7 +179,9 @@ impl Store {
             library: Arc::default(),
             loading: false,
             notice: None,
+            in_view: None,
             undo: Vec::new(),
+            notices: 0,
         };
         store.reload(cx);
         store
@@ -189,9 +210,17 @@ impl Store {
         .detach();
     }
 
-    pub fn dismiss_notice(&mut self, cx: &mut Context<Self>) {
-        self.notice = None;
+    pub fn look_at(&mut self, map: PathBuf, cx: &mut Context<Self>) {
+        self.in_view = Some(map);
         cx.notify();
+    }
+
+    /// Hides the notice, or only that one if there is an `id`.
+    pub fn dismiss_notice(&mut self, id: Option<usize>, cx: &mut Context<Self>) {
+        if id.is_none_or(|id| self.notice.as_ref().is_some_and(|n| n.id == id)) {
+            self.notice = None;
+            cx.notify();
+        }
     }
 
     /// Changes the collections and saves them right away. `done` is the
@@ -231,8 +260,11 @@ impl Store {
         cx: &mut Context<Self>,
     ) -> bool {
         let ok = result.is_ok();
+        let id = self.notices;
+        self.notices += 1;
         self.notice = Some(match result {
             Ok(changed) => Notice {
+                id,
                 text: if changed {
                     done
                 } else {
@@ -242,6 +274,7 @@ impl Store {
                 can_undo: changed && can_undo,
             },
             Err(text) => Notice {
+                id,
                 text,
                 is_error: true,
                 can_undo: false,
@@ -323,7 +356,9 @@ pub mod tests {
                 library: Arc::new(Library::load_from(self.0.clone(), self.0.join("data"))),
                 loading: false,
                 notice: None,
+                in_view: None,
                 undo: Vec::new(),
+                notices: 0,
             }
         }
 

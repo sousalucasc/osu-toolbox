@@ -74,11 +74,18 @@ pub fn data_dir() -> PathBuf {
 /// The beatmap folder. Players can change it, and the choice is stored in
 /// `osu!.<user>.cfg`.
 pub fn songs_dir(osu_dir: &Path) -> PathBuf {
-    let configured = std::env::var("USERNAME")
-        .ok()
-        .and_then(|user| std::fs::read_to_string(osu_dir.join(format!("osu!.{user}.cfg"))).ok())
-        .and_then(|cfg| config_value(&cfg, "BeatmapDirectory"));
-    osu_dir.join(configured.as_deref().unwrap_or("Songs"))
+    osu_dir.join(
+        option(osu_dir, "BeatmapDirectory")
+            .as_deref()
+            .unwrap_or("Songs"),
+    )
+}
+
+/// One of the player's options in osu!.
+pub fn option(osu_dir: &Path, key: &str) -> Option<String> {
+    let user = std::env::var("USERNAME").ok()?;
+    let cfg = std::fs::read_to_string(osu_dir.join(format!("osu!.{user}.cfg"))).ok()?;
+    config_value(&cfg, key)
 }
 
 fn config_value(cfg: &str, key: &str) -> Option<String> {

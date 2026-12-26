@@ -1,4 +1,6 @@
-//! The window: a sidebar with one section per tool.
+//! The window: a bar with one tab per tool, over the open tool's screen.
+
+use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable};
@@ -6,11 +8,19 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use crate::store::{Store, StoreEvent};
+use crate::ui::art::{Art, Size};
 use crate::ui::collections::CollectionsView;
+use crate::ui::details::Cover;
 use crate::ui::downloads::DownloadsView;
+use crate::ui::map_list::MapList;
+use crate::ui::motion::{self, Tween};
 use crate::ui::skins::SkinsView;
 use crate::ui::trainer::TrainerView;
-use crate::ui::{icon, thousands};
+use crate::ui::{self, icon, slant, thousands};
+
+const TAB_WIDTH: f32 = 150.0;
+/// How long good news stays on screen.
+const NOTICE_TIME: Duration = Duration::from_secs(7);
 
 actions!(
     toolbox,
@@ -19,7 +29,9 @@ actions!(
         ShowDownloads,
         ShowTrainer,
         ShowSkins,
-        Reload
+        Reload,
+        Search,
+        SelectAll
     ]
 );
 
@@ -30,6 +42,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-3", ShowTrainer, None),
         KeyBinding::new("ctrl-4", ShowSkins, None),
         KeyBinding::new("f5", Reload, None),
+        KeyBinding::new("ctrl-f", Search, None),
+        KeyBinding::new("ctrl-a", SelectAll, Some("Toolbox && !Input")),
     ]);
 }
 
@@ -66,32 +80,59 @@ impl Section {
             Section::Skins => "palette",
         }
     }
+
+    /// Each tool has a color of its own.
+    fn hue(self) -> f32 {
+        match self {
+            Section::Collections => 333.0,
+            Section::Downloads => 203.0,
+            Section::Trainer => 42.0,
+            Section::Skins => 262.0,
+        }
+    }
 }
 
 pub struct Toolbox {
     section: Section,
     store: Entity<Store>,
+    art: Entity<Art>,
     collections: Entity<CollectionsView>,
     downloads: Entity<DownloadsView>,
     trainer: Entity<TrainerView>,
     skins: Entity<SkinsView>,
-    focus: FocusHandle,
+    /// Has the keyboard when no text is being typed.
+    home: FocusHandle,
+    backdrop: Cover,
+    /// Position of the tab highlight.
+    highlight: Tween,
+    /// From 0 to 1 as a screen comes in.
+    enter: Tween,
+    notice: Tween,
+    hide_notice: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl Toolbox {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        motion::init(cx);
         let store = cx.new(Store::new);
-        let focus = cx.focus_handle();
-        focus.focus(window, cx);
+        let art = cx.new(|_| Art::default());
+        let home = cx.focus_handle();
+        home.focus(window, cx);
+        let section = Section::Collections;
+        ui::apply_theme(section.hue(), cx);
         Self {
-            section: Section::Collections,
-            collections: cx.new(|cx| CollectionsView::new(store.clone(), window, cx)),
+            section,
+            collections: cx.new(|cx| {
+                CollectionsView::new(store.clone(), art.clone(), home.clone(), window, cx)
+            }),
             downloads: cx.new(|cx| DownloadsView::new(store.clone(), cx)),
-            trainer: cx.new(|cx| TrainerView::new(store.clone(), window, cx)),
+            trainer: cx
+                .new(|cx| TrainerView::new(store.clone(), art.clone(), home.clone(), window, cx)),
             skins: cx.new(|cx| SkinsView::new(store.clone(), window, cx)),
             _subscriptions: vec![
-                cx.observe(&store, |_, _, cx| cx.notify()),
+                cx.observe(&store, |this, _, cx| this.store_changed(cx)),
+                cx.observe(&art, |_, _, cx| cx.notify()),
                 cx.subscribe(&store, |this, _, event, cx| {
                     if let StoreEvent::Train(_) = event {
                         this.show(Section::Trainer, cx);
@@ -99,12 +140,25 @@ impl Toolbox {
                 }),
             ],
             store,
-            focus,
+            art,
+            home,
+            backdrop: Cover::new(Size::Backdrop),
+            highlight: Tween::at(0.0),
+            enter: Tween::between(0.0, 1.0, motion::SMOOTH),
+            notice: Tween::at(0.0),
+            hide_notice: None,
         }
     }
 
     fn show(&mut self, section: Section, cx: &mut Context<Self>) {
+        if self.section == section {
+            return;
+        }
         self.section = section;
+        self.skins.update(cx, |skins, cx| skins.leave(cx));
+        ui::apply_theme(section.hue(), cx);
+        self.highlight.go(section as u8 as f32, motion::SMOOTH);
+        self.enter = Tween::between(0.0, 1.0, motion::SMOOTH);
         cx.notify();
     }
 
@@ -112,7 +166,132 @@ impl Toolbox {
         self.store.update(cx, |store, cx| store.reload(cx));
     }
 
-    fn render_nav_item(&self, section: Section, cx: &mut Context<Self>) -> impl IntoElement {
+    fn store_changed(&mut self, cx: &mut Context<Self>) {
+        let store = self.store.read(cx);
+        self.backdrop.set(store.in_view.clone());
+        let notice = store.notice.as_ref().map(|n| (n.id, n.is_error));
+        match notice {
+            Some((id, is_error)) => {
+                self.notice.go(1.0, motion::SMOOTH);
+                // Problems stay until they are read.
+                self.hide_notice = (!is_error).then(|| {
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(NOTICE_TIME).await;
+                        this.update(cx, |this, cx| {
+                            this.store
+                                .update(cx, |store, cx| store.dismiss_notice(Some(id), cx))
+                        })
+                        .ok();
+                    })
+                });
+            }
+            None => self.notice = Tween::at(0.0),
+        }
+        cx.notify();
+    }
+
+    /// The list of beatmaps of the open screen, if it has one.
+    fn map_list(&self, cx: &App) -> Option<Entity<MapList>> {
+        match self.section {
+            Section::Collections => Some(self.collections.read(cx).list.clone()),
+            Section::Trainer => Some(self.trainer.read(cx).list.clone()),
+            _ => None,
+        }
+    }
+
+    fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(list) = self.map_list(cx) {
+            let search = list.read(cx).search.clone();
+            search.update(cx, |search, cx| {
+                search.focus(window, cx);
+                search.select_all(window, cx);
+            });
+        }
+    }
+
+    /// Typing anywhere searches and the arrows move through the list, so the
+    /// mouse is rarely needed.
+    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = &event.keystroke;
+        let modifiers = key.modifiers;
+        if self.section == Section::Collections && self.collections.read(cx).is_naming() {
+            let used = self
+                .collections
+                .update(cx, |view, cx| view.key(key, window, cx));
+            if used {
+                cx.stop_propagation();
+            }
+            return;
+        }
+        let Some(list) = self.map_list(cx) else {
+            return;
+        };
+        let search = list.read(cx).search.clone();
+        let focused = window.focused(cx);
+        let at_home = focused.is_none() || focused.as_ref() == Some(&self.home);
+        let searching = focused.as_ref() == Some(&search.focus_handle(cx));
+        if !at_home && !searching {
+            // A menu or another field has the keyboard.
+            return;
+        }
+
+        let step = match key.key.as_str() {
+            "up" => Some(-1),
+            "down" => Some(1),
+            "pageup" => Some(-10),
+            "pagedown" => Some(10),
+            _ => None,
+        };
+        if let Some(step) = step {
+            list.update(cx, |list, cx| list.move_cursor(step, modifiers.shift, cx));
+            cx.stop_propagation();
+            return;
+        }
+        if key.key == "escape" {
+            if search.read(cx).value().is_empty() {
+                list.update(cx, |list, cx| list.clear_selection(cx));
+            } else {
+                search.update(cx, |search, cx| search.set_value("", window, cx));
+                list.update(cx, |list, cx| list.refresh(cx));
+            }
+            self.home.focus(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if searching {
+            if key.key == "enter" {
+                self.home.focus(window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+
+        let used = self.section == Section::Collections
+            && self
+                .collections
+                .update(cx, |view, cx| view.key(key, window, cx));
+        if used {
+            cx.stop_propagation();
+            return;
+        }
+        let typed = key.key_char.as_ref().filter(|text| {
+            !modifiers.control
+                && !modifiers.alt
+                && !modifiers.platform
+                && !text.trim().is_empty()
+                && !text.chars().any(char::is_control)
+        });
+        if let Some(text) = typed.cloned() {
+            search.update(cx, |search, cx| {
+                search.focus(window, cx);
+                search.select_all(window, cx);
+                search.insert(text, window, cx);
+            });
+            cx.stop_propagation();
+        }
+    }
+
+    fn render_tab(&self, section: Section, cx: &mut Context<Self>) -> impl IntoElement {
         let library = &self.store.read(cx).library;
         let badge = match section {
             Section::Collections => library.collections().len(),
@@ -122,69 +301,126 @@ impl Toolbox {
         };
         let active = self.section == section;
         let theme = cx.theme();
+        let own_color = hsla(section.hue() / 360.0, 1.0, 0.75, 1.0);
         h_flex()
             .id(section.label())
             .role(Role::Tab)
             .aria_label(section.label())
             .aria_selected(active)
-            .h(px(38.))
-            .px_3()
-            .gap_3()
-            .rounded(theme.radius)
+            .w(px(TAB_WIDTH))
+            .h_full()
+            .gap_2()
+            .justify_center()
             .cursor_pointer()
-            .text_color(theme.muted_foreground)
-            .when(active, |el| {
-                el.bg(theme.sidebar_accent)
-                    .text_color(theme.foreground)
-                    .font_weight(FontWeight::MEDIUM)
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(if active {
+                theme.primary_foreground
+            } else {
+                theme.muted_foreground
             })
-            .when(!active, |el| {
-                el.hover(|s| {
-                    s.bg(theme.sidebar_accent.opacity(0.5))
-                        .text_color(theme.foreground)
-                })
-            })
-            .child(
-                icon(section.icon())
-                    .size_4()
-                    .when(active, |el| el.text_color(theme.primary)),
-            )
-            .child(div().flex_1().child(section.label()))
+            .when(!active, |el| el.hover(|s| s.text_color(own_color)))
+            .child(icon(section.icon()).size_4())
+            .child(section.label())
             .when(badge > 0, |el| {
-                el.child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::NORMAL)
-                        .text_color(theme.muted_foreground)
-                        .child(thousands(badge)),
-                )
+                el.child(div().text_xs().opacity(0.75).child(thousands(badge)))
             })
-            .on_click(cx.listener(move |this, _, _, cx| this.show(section, cx)))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.home.focus(window, cx);
+                this.show(section, cx)
+            }))
     }
 
-    /// The result of the last change to the collections.
-    fn render_notice(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let store = self.store.read(cx);
+        let loading = store.loading;
+        let status = match loading {
+            true => "Reading osu!…".to_owned(),
+            false => format!("{} beatmaps", thousands(store.library.maps.len())),
+        };
+        let position = self.highlight.animate(window);
+        let tabs: Vec<_> = Section::ALL
+            .into_iter()
+            .map(|section| self.render_tab(section, cx).into_any_element())
+            .collect();
+        let theme = cx.theme();
+        h_flex()
+            .flex_shrink_0()
+            .h(px(52.))
+            .px_4()
+            .bg(theme.background.opacity(0.75))
+            .child(
+                div()
+                    .w(px(140.))
+                    .text_lg()
+                    .font_weight(FontWeight::BOLD)
+                    .child("osu-toolbox"),
+            )
+            .child(
+                h_flex()
+                    .id("tabs")
+                    .role(Role::TabList)
+                    .relative()
+                    .h(px(36.))
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left(px(position * TAB_WIDTH))
+                            .w(px(TAB_WIDTH))
+                            .child(slant(theme.primary, 10.0)),
+                    )
+                    .children(tabs),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .mr_2()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(status),
+            )
+            .child(
+                Button::new("reload")
+                    .ghost()
+                    .small()
+                    .icon(icon("refresh-cw"))
+                    .accessibility_label("Reload")
+                    .tooltip("Reload (F5)")
+                    .disabled(loading)
+                    .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
+            )
+    }
+
+    /// The result of the last change, floating at the bottom.
+    fn render_notice(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let notice = self.store.read(cx).notice.clone()?;
+        let shown = self.notice.animate(window);
         let theme = cx.theme();
         let (icon_name, color) = if notice.is_error {
             ("triangle-alert", theme.danger)
         } else {
             ("check", theme.primary)
         };
-        let bar = h_flex()
-            .flex_shrink_0()
-            .px_5()
+        let id = notice.id;
+        let card = h_flex()
+            .max_w(px(640.))
+            .pl_4()
+            .pr_2()
             .py_2()
             .gap_3()
-            .border_t_1()
+            .rounded(px(10.))
+            .bg(theme.popover)
+            .border_1()
             .border_color(theme.border)
-            .bg(theme.secondary)
+            .shadow_lg()
+            .occlude()
             .child(icon(icon_name).size_4().flex_shrink_0().text_color(color))
-            .child(div().flex_1().min_w_0().child(notice.text))
+            .child(div().min_w_0().child(notice.text))
             .when(notice.can_undo, |el| {
                 el.child(
                     Button::new("undo")
-                        .outline()
+                        .primary()
                         .small()
                         .label("Undo")
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -198,85 +434,25 @@ impl Toolbox {
                     .small()
                     .icon(icon("x"))
                     .accessibility_label("Dismiss")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.store.update(cx, |store, cx| store.dismiss_notice(cx));
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.store
+                            .update(cx, |store, cx| store.dismiss_notice(Some(id), cx));
                     })),
             );
-        Some(bar.into_any_element())
-    }
-
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let store = self.store.read(cx);
-        let loading = store.loading;
-        let maps = store.library.maps.len();
-        let dir = store
-            .library
-            .osu_dir
-            .as_ref()
-            .map(|dir| SharedString::from(dir.display().to_string()));
-        let nav: Vec<_> = Section::ALL
-            .into_iter()
-            .map(|section| self.render_nav_item(section, cx).into_any_element())
-            .collect();
-        let theme = cx.theme();
-
-        v_flex()
-            .w(px(212.))
-            .flex_shrink_0()
-            .h_full()
-            .p_3()
-            .bg(theme.sidebar)
-            .border_r_1()
-            .border_color(theme.sidebar_border)
-            .child(
-                div()
-                    .px_3()
-                    .pt_2()
-                    .pb_5()
-                    .text_lg()
-                    .font_weight(FontWeight::BOLD)
-                    .child("osu-toolbox"),
-            )
-            .child(
-                v_flex()
-                    .id("sections")
-                    .gap_1()
-                    .role(Role::TabList)
-                    .children(nav),
-            )
-            .child(div().flex_1())
-            .child(
-                h_flex()
-                    .pl_3()
-                    .gap_2()
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(match (loading, maps) {
-                                (true, _) => "Reading osu!…".to_owned(),
-                                (false, n) => format!("{} beatmaps", thousands(n)),
-                            })
-                            .children(dir.map(|dir| div().truncate().child(dir))),
-                    )
-                    .child(
-                        Button::new("reload")
-                            .ghost()
-                            .small()
-                            .icon(icon("refresh-cw"))
-                            .accessibility_label("Reload")
-                            .tooltip("Reload (F5)")
-                            .disabled(loading)
-                            .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
-                    ),
-            )
+        let place = h_flex()
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom(px(20.0 - 24.0 * (1.0 - shown)))
+            .justify_center()
+            .opacity(shown)
+            .child(card);
+        Some(place.into_any_element())
     }
 }
 
 impl Render for Toolbox {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content: AnyView = match self.section {
             Section::Collections => self.collections.clone().into(),
             Section::Downloads => self.downloads.clone().into(),
@@ -284,12 +460,17 @@ impl Render for Toolbox {
             Section::Skins => self.skins.clone().into(),
         };
         let errors = self.store.read(cx).library.errors.clone();
-        let notice = self.render_notice(cx);
-        let sidebar = self.render_sidebar(cx).into_any_element();
+        let art = self.art.clone();
+        let backdrop = self.backdrop.render(&art, window, cx).opacity(0.30);
+        let bar = self.render_bar(window, cx).into_any_element();
+        let notice = self.render_notice(window, cx);
+        let enter = self.enter.animate(window);
         let theme = cx.theme();
 
-        h_flex()
-            .track_focus(&self.focus)
+        div()
+            .key_context("Toolbox")
+            .track_focus(&self.home)
+            .capture_key_down(cx.listener(Self::key_down))
             .on_action(
                 cx.listener(|this, _: &ShowCollections, _, cx| this.show(Section::Collections, cx)),
             )
@@ -299,28 +480,44 @@ impl Render for Toolbox {
             .on_action(cx.listener(|this, _: &ShowTrainer, _, cx| this.show(Section::Trainer, cx)))
             .on_action(cx.listener(|this, _: &ShowSkins, _, cx| this.show(Section::Skins, cx)))
             .on_action(cx.listener(|this, _: &Reload, _, cx| this.reload(cx)))
+            .on_action(cx.listener(|this, _: &Search, window, cx| this.focus_search(window, cx)))
+            .on_action(cx.listener(|this, _: &SelectAll, _, cx| {
+                if let Some(list) = this.map_list(cx) {
+                    list.update(cx, |list, cx| list.select_all(cx));
+                }
+            }))
+            .relative()
             .size_full()
-            .items_start()
+            .overflow_hidden()
             .bg(theme.background)
             .text_color(theme.foreground)
             .text_sm()
-            .child(sidebar)
+            .child(backdrop)
             .child(
                 v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
+                    .relative()
+                    .size_full()
+                    .child(bar)
                     .children(errors.into_iter().map(|error| {
                         h_flex()
                             .px_5()
                             .py_2()
                             .gap_2()
-                            .bg(theme.danger.opacity(0.15))
+                            .bg(theme.danger.opacity(0.2))
                             .child(icon("triangle-alert").size_4().text_color(theme.danger))
                             .child(div().flex_1().min_w_0().child(error))
                     }))
-                    .child(div().flex_1().min_h_0().child(content))
-                    .children(notice),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .px_2()
+                            .pb_2()
+                            .pt(px(8.0 + 10.0 * (1.0 - enter)))
+                            .opacity(enter)
+                            .child(content),
+                    ),
             )
+            .children(notice)
     }
 }

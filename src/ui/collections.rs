@@ -1,4 +1,5 @@
-//! Collections: the player's lists on the left, their beatmaps on the right.
+//! Collections: the player's lists on the left, their beatmaps in the middle
+//! and the details of the selection on the right.
 
 use std::collections::HashSet;
 use std::ops::Range;
@@ -11,56 +12,14 @@ use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::{count, duration, empty, header, icon, number, star_pill, thousands};
-use crate::filter::Filter;
+use super::art::Art;
+use super::details::Details;
+use super::map_list::{menu_item, DraggedMaps, MapList, MapListEvent};
+use super::motion::{self, Tween};
+use super::{count, empty, icon, panel, panel_header, thousands};
+use crate::links::MapLink;
 use crate::osu::collection_db::{combine, free_name, Collection, Combine};
-use crate::osu::osu_db::Beatmap;
 use crate::store::{Library, Store, StoreEvent};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Column {
-    Stars,
-    Title,
-    Bpm,
-    Ar,
-    Od,
-    Cs,
-    Length,
-}
-
-impl Column {
-    const NUMBERS: [Column; 5] = [
-        Column::Bpm,
-        Column::Ar,
-        Column::Od,
-        Column::Cs,
-        Column::Length,
-    ];
-
-    fn label(self) -> &'static str {
-        match self {
-            Column::Stars => "Stars",
-            Column::Title => "Beatmap",
-            Column::Bpm => "BPM",
-            Column::Ar => "AR",
-            Column::Od => "OD",
-            Column::Cs => "CS",
-            Column::Length => "Length",
-        }
-    }
-
-    fn compare(self, a: &Beatmap, b: &Beatmap) -> std::cmp::Ordering {
-        match self {
-            Column::Stars => a.stars.total_cmp(&b.stars),
-            Column::Title => a.search.cmp(&b.search),
-            Column::Bpm => a.bpm.total_cmp(&b.bpm),
-            Column::Ar => a.ar.total_cmp(&b.ar),
-            Column::Od => a.od.total_cmp(&b.od),
-            Column::Cs => a.cs.total_cmp(&b.cs),
-            Column::Length => a.length_secs.cmp(&b.length_secs),
-        }
-    }
-}
 
 type MenuAction = Box<dyn Fn(&mut CollectionsView, &mut Window, &mut Context<CollectionsView>)>;
 
@@ -74,62 +33,66 @@ enum Naming {
 
 pub struct CollectionsView {
     store: Entity<Store>,
+    art: Entity<Art>,
+    home: FocusHandle,
+    pub list: Entity<MapList>,
+    details: Details,
+    /// Collections with the beatmap in the details.
+    found_in: Vec<usize>,
     /// Chosen collections. None means every installed beatmap.
     chosen: Vec<usize>,
     naming: Option<Naming>,
     name: Entity<InputState>,
-    search: Entity<InputState>,
-    sort: (Column, bool),
-    /// Indices of the visible beatmaps, already filtered and sorted.
-    rows: Vec<usize>,
-    marked: HashSet<usize>,
-    /// Row where a Shift+click range starts.
-    anchor: usize,
+    /// How dark the screen is behind the name box.
+    dim: Tween,
     list_scroll: UniformListScrollHandle,
-    map_scroll: UniformListScrollHandle,
     _subscriptions: Vec<Subscription>,
 }
 
 impl CollectionsView {
-    pub fn new(store: Entity<Store>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Search: artist, mapper, stars>6 ar>=9")
+    pub fn new(
+        store: Entity<Store>,
+        art: Entity<Art>,
+        home: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let list =
+            cx.new(|cx| MapList::new(store.clone(), art.clone(), home.clone(), false, window, cx));
+        let view = cx.entity();
+        list.update(cx, |list, _| {
+            list.set_menu(move |menu, window, cx| Self::map_menu(menu, &view, window, cx))
         });
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("Collection name"));
         let subscriptions = vec![
-            cx.subscribe(&store, |this: &mut Self, _, event, cx| match event {
-                StoreEvent::Loaded => {
-                    this.marked.clear();
+            cx.subscribe(&store, |this: &mut Self, _, event, cx| {
+                if let StoreEvent::Loaded | StoreEvent::CollectionsChanged = event {
                     this.collections_changed(cx);
                 }
-                StoreEvent::CollectionsChanged => this.collections_changed(cx),
-                StoreEvent::Train(_) => {}
             }),
-            cx.subscribe(&search, |this: &mut Self, _, event, cx| {
-                if let InputEvent::Change = event {
-                    this.refresh(cx);
-                    this.map_scroll.scroll_to_item(0, ScrollStrategy::Top);
-                }
+            cx.subscribe(&list, |this: &mut Self, _, event, cx| match event {
+                MapListEvent::Selected => this.show_selection(cx),
+                MapListEvent::Opened => this.open_in_trainer(cx),
             }),
-            cx.subscribe(&name, |this: &mut Self, _, event, cx| {
+            cx.subscribe_in(&name, window, |this: &mut Self, _, event, window, cx| {
                 if let InputEvent::PressEnter { .. } = event {
-                    this.confirm_name(cx);
+                    this.confirm_name(window, cx);
                 }
                 cx.notify();
             }),
         ];
         Self {
             store,
+            art,
+            home,
+            list,
+            details: Details::new(),
+            found_in: Vec::new(),
             chosen: Vec::new(),
             naming: None,
             name,
-            search,
-            sort: (Column::Stars, true),
-            rows: Vec::new(),
-            marked: HashSet::new(),
-            anchor: 0,
+            dim: Tween::at(0.0),
             list_scroll: UniformListScrollHandle::new(),
-            map_scroll: UniformListScrollHandle::new(),
             _subscriptions: subscriptions,
         }
     }
@@ -137,35 +100,70 @@ impl CollectionsView {
     fn collections_changed(&mut self, cx: &mut Context<Self>) {
         let total = self.store.read(cx).library.collections().len();
         self.chosen.retain(|ix| *ix < total);
-        self.refresh(cx);
+        let chosen = self.chosen.clone();
+        self.list
+            .update(cx, |list, cx| list.show_collections(chosen, cx));
+        self.show_selection(cx);
     }
 
-    fn refresh(&mut self, cx: &mut Context<Self>) {
+    /// Updates the details and what is behind the window.
+    fn show_selection(&mut self, cx: &mut Context<Self>) {
         let library = self.store.read(cx).library.clone();
-        let filter = Filter::parse(&self.search.read(cx).value());
-        let mut rows: Vec<usize> = if self.chosen.is_empty() {
-            (0..library.maps.len()).collect()
-        } else {
-            combine(Combine::Merge, &pick(&library, &self.chosen))
+        let selected = self.list.read(cx).selected();
+        let maps: Vec<_> = selected
+            .iter()
+            .map(|ix| library.maps[*ix].clone())
+            .collect();
+        let path = maps.first().map(|map| library.map_path(map));
+        if let Some(path) = path.clone() {
+            self.store.update(cx, |store, cx| store.look_at(path, cx));
+        }
+        self.found_in = match &maps[..] {
+            [map] => library
+                .collections()
                 .iter()
-                .filter_map(|md5| library.map(md5))
-                .collect()
+                .enumerate()
+                .filter(|(_, c)| c.beatmap_md5s.contains(&map.md5))
+                .map(|(ix, _)| ix)
+                .collect(),
+            _ => Vec::new(),
         };
-        rows.retain(|ix| filter.matches(&library.maps[*ix]));
-        let (column, descending) = self.sort;
-        rows.sort_by(|a, b| {
-            let order = column.compare(&library.maps[*a], &library.maps[*b]);
-            if descending {
-                order.reverse()
-            } else {
-                order
-            }
-        });
-        // Marks on beatmaps that can't be seen would be a surprise later.
-        let visible: HashSet<usize> = rows.iter().copied().collect();
-        self.marked.retain(|ix| visible.contains(ix));
-        self.rows = rows;
+        self.details.set(maps, path);
         cx.notify();
+    }
+
+    fn open_in_trainer(&mut self, cx: &mut Context<Self>) {
+        if let Some(map) = self.details.single().cloned() {
+            self.store.update(cx, |_, cx| {
+                cx.emit(StoreEvent::Train(Box::new(map)));
+            });
+        }
+    }
+
+    /// Handles a key that nothing else wanted. Returns whether it was used.
+    pub fn key(&mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.naming.is_some() {
+            if key.key == "escape" {
+                self.stop_naming(window, cx);
+                return true;
+            }
+            return false;
+        }
+        match key.key.as_str() {
+            "enter" => self.open_in_trainer(cx),
+            "delete" if !self.chosen.is_empty() => self.remove_marked(cx),
+            "f2" => {
+                let [ix] = self.chosen[..] else { return false };
+                let name = self.store.read(cx).library.collections()[ix].name.clone();
+                self.start_naming(Naming::Rename(ix), name, window, cx);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    pub fn is_naming(&self) -> bool {
+        self.naming.is_some()
     }
 
     fn choose(&mut self, target: Option<usize>, add: bool, cx: &mut Context<Self>) {
@@ -181,44 +179,11 @@ impl CollectionsView {
             }
             Some(ix) => self.chosen = vec![ix],
         }
-        self.marked.clear();
-        self.refresh(cx);
-        self.map_scroll.scroll_to_item(0, ScrollStrategy::Top);
-    }
-
-    fn sort_by(&mut self, column: Column, cx: &mut Context<Self>) {
-        // Numbers start from the highest; names go from A to Z.
-        self.sort = match self.sort {
-            (current, descending) if current == column => (column, !descending),
-            _ => (column, column != Column::Title),
-        };
-        self.refresh(cx);
-    }
-
-    /// Click marks one beatmap, Ctrl adds or removes it, Shift marks a range.
-    fn mark(&mut self, row: usize, modifiers: Modifiers, cx: &mut Context<Self>) {
-        let map = self.rows[row];
-        if modifiers.shift {
-            let (from, to) = (self.anchor.min(row), self.anchor.max(row));
-            let range = self.rows.iter().skip(from).take(to - from + 1);
-            self.marked.extend(range);
-        } else {
-            let only_one = self.marked.len() == 1 && self.marked.contains(&map);
-            if !modifiers.control && !only_one {
-                self.marked.clear();
-            }
-            if !self.marked.remove(&map) {
-                self.marked.insert(map);
-            }
-            self.anchor = row;
-        }
-        cx.notify();
+        self.collections_changed(cx);
     }
 
     fn marked_md5s(&self, cx: &App) -> Vec<String> {
-        let library = &self.store.read(cx).library;
-        let marked = self.rows.iter().filter(|ix| self.marked.contains(ix));
-        marked.map(|ix| library.maps[*ix].md5.clone()).collect()
+        self.list.read(cx).selected_md5s(cx)
     }
 
     fn start_naming(
@@ -229,11 +194,26 @@ impl CollectionsView {
         cx: &mut Context<Self>,
     ) {
         self.naming = Some(naming);
+        self.dim.go(1.0, motion::FAST);
         self.name.update(cx, |input, cx| {
             input.set_value(name, window, cx);
             input.focus(window, cx);
+            input.select_all(window, cx);
         });
         cx.notify();
+    }
+
+    fn stop_naming(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.naming = None;
+        self.dim.go(0.0, motion::FAST);
+        self.home.focus(window, cx);
+        cx.notify();
+    }
+
+    fn name_marked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let md5s = self.marked_md5s(cx);
+        let name = free_name("New collection", self.store.read(cx).library.collections());
+        self.start_naming(Naming::New(md5s), name, window, cx);
     }
 
     /// Why the typed name can't be used, if it can't.
@@ -256,7 +236,7 @@ impl CollectionsView {
             .then_some("That name is taken")
     }
 
-    fn confirm_name(&mut self, cx: &mut Context<Self>) {
+    fn confirm_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.name_problem(cx).is_some() {
             return;
         }
@@ -278,9 +258,8 @@ impl CollectionsView {
             ),
         });
         if saved {
-            self.naming = None;
+            self.stop_naming(window, cx);
         }
-        cx.notify();
     }
 
     fn duplicate(&mut self, ix: usize, cx: &mut Context<Self>) {
@@ -465,15 +444,109 @@ impl CollectionsView {
         ))
     }
 
+    /// What a right click on the selected beatmaps offers.
+    fn map_menu(
+        menu: PopupMenu,
+        view: &Entity<Self>,
+        window: &mut Window,
+        cx: &mut Context<PopupMenu>,
+    ) -> PopupMenu {
+        let this = view.read(cx);
+        let single = this.details.single().cloned();
+        let in_collection = !this.chosen.is_empty();
+        let library = this.store.read(cx).library.clone();
+        let menu = match &single {
+            Some(map) => {
+                let folder = library.map_path(map);
+                let link = match map.set_id {
+                    id if id > 0 => Some(MapLink::Set(id)),
+                    _ => None,
+                };
+                menu.item(menu_item(
+                    "Open in Trainer",
+                    "gauge",
+                    view,
+                    |this, _, cx| this.open_in_trainer(cx),
+                ))
+                .item(
+                    menu_item(
+                        "Open beatmap page",
+                        "external-link",
+                        view,
+                        move |_, _, cx| {
+                            if let Some(link) = link {
+                                cx.open_url(&link.url());
+                            }
+                        },
+                    )
+                    .disabled(link.is_none()),
+                )
+                .item(menu_item(
+                    "Show in folder",
+                    "folder-open",
+                    view,
+                    move |_, _, cx| cx.reveal_path(&folder),
+                ))
+                .separator()
+            }
+            None => menu,
+        };
+        let targets = view.clone();
+        let menu = menu.submenu("Add to collection", window, cx, move |menu, _, cx| {
+            Self::add_menu(menu, &targets, cx)
+        });
+        if in_collection {
+            menu.item(menu_item(
+                "Remove from collection",
+                "trash",
+                view,
+                |this, _, cx| this.remove_marked(cx),
+            ))
+        } else {
+            menu
+        }
+    }
+
+    /// Every collection, to add the selected beatmaps to one.
+    fn add_menu(menu: PopupMenu, view: &Entity<Self>, cx: &App) -> PopupMenu {
+        let library = view.read(cx).store.read(cx).library.clone();
+        let menu = menu
+            .scrollable(true)
+            .max_h(px(360.))
+            .item(menu_item(
+                "New collection",
+                "plus",
+                view,
+                |this, window, cx| this.name_marked(window, cx),
+            ))
+            .separator();
+        let targets = library.collections().iter().enumerate();
+        targets.fold(menu, |menu, (ix, c)| {
+            menu.item(menu_item(
+                c.name.clone(),
+                "library",
+                view,
+                move |this, _, cx| this.add_marked_to(ix, cx),
+            ))
+        })
+    }
+
     /// Row 0 is "All beatmaps"; the others are the collections.
     fn render_collection(&self, row: usize, cx: &mut Context<Self>) -> AnyElement {
         let library = self.store.read(cx).library.clone();
         let target = row.checked_sub(1);
-        let (name, total, missing) = match target {
-            None => ("All beatmaps".to_owned(), library.maps.len(), 0),
+        let (name, total) = match target {
+            None => ("All beatmaps".to_owned(), thousands(library.maps.len())),
             Some(ix) => {
                 let c = &library.collections()[ix];
-                (c.name.clone(), c.beatmap_md5s.len(), library.missing(ix))
+                let total = c.beatmap_md5s.len();
+                let have = total - library.missing(ix);
+                let total = if have == total {
+                    thousands(total)
+                } else {
+                    format!("{}/{}", thousands(have), thousands(total))
+                };
+                (c.name.clone(), total)
             }
         };
         let active = match target {
@@ -482,41 +555,41 @@ impl CollectionsView {
         };
         let view = cx.entity();
         let theme = cx.theme();
+        let accent = theme.primary;
         let item = h_flex()
             .id(row)
-            .h(px(46.))
+            .relative()
+            .h(px(34.))
             .px_3()
-            .gap_3()
+            .gap_2()
             .rounded(theme.radius)
+            .overflow_hidden()
             .cursor_pointer()
-            .when(active, |el| el.bg(theme.list_active))
-            .when(!active, |el| el.hover(|s| s.bg(theme.list_hover)))
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
+            .when(active, |el| {
+                el.bg(theme.list_active)
+                    .font_weight(FontWeight::SEMIBOLD)
                     .child(
                         div()
-                            .truncate()
-                            .when(active, |el| el.font_weight(FontWeight::MEDIUM))
-                            .child(name),
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .bottom_0()
+                            .w(px(4.))
+                            .bg(accent),
                     )
-                    .when(missing > 0, |el| {
-                        el.child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(format!("{} missing", thousands(missing))),
-                        )
-                    }),
-            )
+            })
+            .when(!active, |el| el.hover(|s| s.bg(theme.list_hover)))
+            .child(div().flex_1().min_w_0().truncate().child(name))
             .child(
                 div()
+                    .flex_shrink_0()
                     .text_xs()
+                    .font_weight(FontWeight::NORMAL)
                     .text_color(theme.muted_foreground)
-                    .child(thousands(total)),
+                    .child(total),
             )
-            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                this.home.focus(window, cx);
                 this.choose(target, event.modifiers().control, cx)
             }));
         let item = match target {
@@ -528,40 +601,33 @@ impl CollectionsView {
                 } else {
                     vec![ix]
                 };
-                item.context_menu(move |menu, _, cx| {
-                    Self::collection_menu(menu, &view, targets.clone(), cx)
-                })
-                .into_any_element()
+                item.drag_over::<DraggedMaps>(move |style, _, _, _| style.bg(accent.opacity(0.45)))
+                    .on_drop(
+                        cx.listener(move |this, _: &DraggedMaps, _, cx| this.add_marked_to(ix, cx)),
+                    )
+                    .context_menu(move |menu, _, cx| {
+                        Self::collection_menu(menu, &view, targets.clone(), cx)
+                    })
+                    .into_any_element()
             }
         };
         div()
             .w_full()
+            .h(px(36.))
             .px_2()
-            .pb(px(2.))
             .child(item)
             .into_any_element()
     }
 
-    fn render_list_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_collections(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity();
         let targets = self.chosen.clone();
-        let theme = cx.theme();
-        h_flex()
-            .flex_shrink_0()
-            .h(px(42.))
-            .pl_5()
-            .pr_3()
-            .gap_1()
-            .child(
-                div()
-                    .flex_1()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(match self.chosen.len() {
-                        0 | 1 => "Ctrl+click to choose several".to_owned(),
-                        n => format!("{n} chosen"),
-                    }),
-            )
+        let total = self.store.read(cx).library.collections().len();
+        let note = match self.chosen.len() {
+            0 | 1 => String::new(),
+            n => format!("{n} chosen"),
+        };
+        let header = panel_header("Collections", note, cx)
             .child(
                 Button::new("new-collection")
                     .ghost()
@@ -585,178 +651,13 @@ impl CollectionsView {
                     .dropdown_menu(move |menu, _, cx| {
                         Self::collection_menu(menu, &view, targets.clone(), cx)
                     }),
-            )
-    }
-
-    fn render_naming(&self, naming: &Naming, cx: &mut Context<Self>) -> impl IntoElement {
-        let problem = self.name_problem(cx);
-        let (label, confirm) = match naming {
-            Naming::Rename(_) => ("Rename collection".to_owned(), "Rename"),
-            Naming::New(md5s) if md5s.is_empty() => ("New empty collection".to_owned(), "Create"),
-            Naming::New(md5s) => (
-                format!(
-                    "New collection with {}",
-                    count(md5s.len(), "beatmap", "beatmaps")
-                ),
-                "Create",
-            ),
-        };
-        let theme = cx.theme();
-        v_flex()
+            );
+        let muted = cx.theme().muted_foreground;
+        panel(cx)
+            .w(px(248.))
             .flex_shrink_0()
-            .mx_2()
-            .mb_2()
-            .p_3()
-            .gap_2()
-            .rounded(theme.radius)
-            .bg(theme.secondary)
-            .child(div().text_xs().child(label))
-            .child(Input::new(&self.name).small())
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_xs()
-                            .text_color(theme.warning)
-                            .children(problem),
-                    )
-                    .child(
-                        Button::new("cancel-name")
-                            .ghost()
-                            .small()
-                            .label("Cancel")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.naming = None;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("confirm-name")
-                            .primary()
-                            .small()
-                            .label(confirm)
-                            .disabled(problem.is_some())
-                            .on_click(cx.listener(|this, _, _, cx| this.confirm_name(cx))),
-                    ),
-            )
-    }
-
-    fn render_column_header(&self, column: Column, cx: &mut Context<Self>) -> Stateful<Div> {
-        let (current, descending) = self.sort;
-        let theme = cx.theme();
-        h_flex()
-            .id(column.label())
             .h_full()
-            .gap_1()
-            .cursor_pointer()
-            .hover(|s| s.text_color(theme.foreground))
-            .child(column.label())
-            .when(current == column, |el| {
-                el.text_color(theme.foreground).child(
-                    icon(if descending {
-                        "chevron-down"
-                    } else {
-                        "chevron-up"
-                    })
-                    .size_3(),
-                )
-            })
-            .on_click(cx.listener(move |this, _, _, cx| this.sort_by(column, cx)))
-    }
-
-    fn render_map(&self, row: usize, cx: &mut Context<Self>) -> AnyElement {
-        let library = self.store.read(cx).library.clone();
-        let ix = self.rows[row];
-        let map = &library.maps[ix];
-        let marked = self.marked.contains(&ix);
-        let store = self.store.clone();
-        let chosen = map.clone();
-        let theme = cx.theme();
-        h_flex()
-            .id(row)
-            .w_full()
-            .h(px(50.))
-            .px_5()
-            .gap_3()
-            .when(marked, |el| el.bg(theme.primary.opacity(0.14)))
-            .when(!marked, |el| el.hover(|s| s.bg(theme.list_hover)))
-            .child(div().w(px(70.)).child(star_pill(map.stars)))
-            .child(map_name(map, cx))
-            .children(Column::NUMBERS.map(|column| {
-                let value = match column {
-                    Column::Bpm => format!("{:.0}", map.bpm),
-                    Column::Ar => number(map.ar),
-                    Column::Od => number(map.od),
-                    Column::Cs => number(map.cs),
-                    _ => duration(map.length_secs),
-                };
-                div().w(px(48.)).flex_shrink_0().child(value)
-            }))
-            .child(
-                Button::new("train")
-                    .ghost()
-                    .small()
-                    .icon(icon("gauge"))
-                    .accessibility_label("Open in Trainer")
-                    .tooltip("Open in Trainer")
-                    .on_click(move |_, _, cx| {
-                        cx.stop_propagation();
-                        store.update(cx, |_, cx| {
-                            cx.emit(StoreEvent::Train(Box::new(chosen.clone())))
-                        });
-                    }),
-            )
-            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                this.mark(row, event.modifiers(), cx)
-            }))
-            .into_any_element()
-    }
-
-    fn render_maps(&self, cx: &mut Context<Self>) -> AnyElement {
-        if self.rows.is_empty() {
-            return if self.store.read(cx).loading {
-                empty("refresh-cw", "Reading your beatmaps…", "", cx)
-            } else if self.search.read(cx).value().is_empty() {
-                empty(
-                    "library",
-                    "No beatmaps installed here",
-                    "This collection is empty, or its beatmaps are not on your PC. See the \
-                     Downloads section.",
-                    cx,
-                )
-            } else {
-                empty(
-                    "search",
-                    "No beatmaps found",
-                    "Try fewer words or a wider condition, such as stars>5.",
-                    cx,
-                )
-            }
-            .into_any_element();
-        }
-        let headers: Vec<_> = Column::NUMBERS
-            .into_iter()
-            .map(|c| self.render_column_header(c, cx).w(px(48.)).flex_shrink_0())
-            .collect();
-        v_flex()
-            .size_full()
-            .child(
-                h_flex()
-                    .flex_shrink_0()
-                    .h(px(42.))
-                    .px_5()
-                    .gap_3()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(self.render_column_header(Column::Stars, cx).w(px(70.)))
-                    .child(self.render_column_header(Column::Title, cx).flex_1())
-                    .children(headers)
-                    .child(div().w(px(24.))),
-            )
+            .child(header)
             .child(
                 div()
                     .relative()
@@ -764,96 +665,186 @@ impl CollectionsView {
                     .min_h_0()
                     .child(
                         uniform_list(
-                            "maps",
-                            self.rows.len(),
+                            "collections",
+                            total + 1,
                             cx.processor(|this, range: Range<usize>, _, cx| {
-                                range.map(|row| this.render_map(row, cx)).collect()
+                                range.map(|row| this.render_collection(row, cx)).collect()
                             }),
                         )
-                        .track_scroll(&self.map_scroll)
+                        .track_scroll(&self.list_scroll)
                         .size_full(),
                     )
-                    .vertical_scrollbar(&self.map_scroll),
+                    .vertical_scrollbar(&self.list_scroll),
             )
-            .into_any_element()
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .px_4()
+                    .py_3()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("Drag beatmaps here to add them. Ctrl+click chooses several."),
+            )
     }
 
-    /// Actions for the marked beatmaps.
-    fn render_mark_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_details(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let card = panel(cx).w(px(304.)).flex_shrink_0().h_full();
+        if self.details.is_empty() {
+            return card.child(empty(
+                "mouse-pointer-2",
+                "Select a beatmap",
+                "Its details and actions show up here.",
+                cx,
+            ));
+        }
+        let art = self.art.clone();
+        let details = self.details.render(&art, window, cx);
+        let library = self.store.read(cx).library.clone();
         let view = cx.entity();
-        let all = self.marked.len() == self.rows.len();
+        let single = self.details.single().is_some();
         let theme = cx.theme();
-        h_flex()
+        let chips: Vec<_> = self
+            .found_in
+            .iter()
+            .filter_map(|ix| Some((*ix, library.collections().get(*ix)?.name.clone())))
+            .map(|(ix, name)| {
+                div()
+                    .id(("in", ix))
+                    .max_w_full()
+                    .px_2()
+                    .py(px(2.))
+                    .rounded_full()
+                    .bg(theme.secondary)
+                    .hover(|s| s.bg(theme.secondary_hover))
+                    .cursor_pointer()
+                    .text_xs()
+                    .truncate()
+                    .child(name)
+                    .on_click(cx.listener(move |this, _, _, cx| this.choose(Some(ix), false, cx)))
+            })
+            .collect();
+        let actions = v_flex()
             .flex_shrink_0()
-            .px_5()
-            .py_3()
+            .p_4()
             .gap_2()
-            .border_t_1()
-            .border_color(theme.border)
-            .child(div().flex_1().child(format!(
-                "{} selected",
-                count(self.marked.len(), "beatmap", "beatmaps")
-            )))
-            .child(
-                Button::new("mark-all")
-                    .ghost()
-                    .small()
-                    .label(if all { "Clear" } else { "Select all" })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.marked = if all {
-                            HashSet::new()
-                        } else {
-                            this.rows.iter().copied().collect()
-                        };
-                        cx.notify();
-                    })),
-            )
-            .when(!self.chosen.is_empty(), |el| {
+            .when(single, |el| {
                 el.child(
-                    Button::new("remove-marked")
-                        .outline()
-                        .small()
-                        .label("Remove from collection")
-                        .on_click(cx.listener(|this, _, _, cx| this.remove_marked(cx))),
+                    Button::new("train")
+                        .primary()
+                        .icon(icon("gauge"))
+                        .label("Open in Trainer")
+                        .on_click(cx.listener(|this, _, _, cx| this.open_in_trainer(cx))),
                 )
             })
             .child(
-                Button::new("add-marked")
-                    .primary()
-                    .small()
+                Button::new("add")
+                    .map(|b| if single { b } else { b.primary() })
+                    .icon(icon("plus"))
                     .label("Add to collection")
-                    .dropdown_caret(true)
-                    .dropdown_menu(move |menu, _, cx| {
-                        let library = view.read(cx).store.read(cx).library.clone();
-                        let new = view.clone();
-                        let menu = menu
-                            .scrollable(true)
-                            .max_h(px(360.))
-                            .item(
-                                PopupMenuItem::new("New collection")
-                                    .icon(icon("plus"))
-                                    .on_click(move |_, window, cx| {
-                                        new.update(cx, |this, cx| {
-                                            let collections =
-                                                this.store.read(cx).library.collections();
-                                            let name = free_name("New collection", collections);
-                                            let md5s = this.marked_md5s(cx);
-                                            this.start_naming(Naming::New(md5s), name, window, cx)
-                                        })
-                                    }),
-                            )
-                            .separator();
-                        let targets = library.collections().iter().enumerate();
-                        targets.fold(menu, |menu, (ix, c)| {
-                            let view = view.clone();
-                            menu.item(PopupMenuItem::new(c.name.clone()).on_click(
-                                move |_, _, cx| {
-                                    view.update(cx, |this, cx| this.add_marked_to(ix, cx))
-                                },
-                            ))
+                    .dropdown_menu(move |menu, _, cx| Self::add_menu(menu, &view, cx)),
+            )
+            .when(!self.chosen.is_empty(), |el| {
+                el.child(
+                    Button::new("remove")
+                        .ghost()
+                        .icon(icon("trash"))
+                        .label(if self.chosen.len() == 1 {
+                            "Remove from this collection"
+                        } else {
+                            "Remove from these collections"
                         })
+                        .on_click(cx.listener(|this, _, _, cx| this.remove_marked(cx))),
+                )
+            });
+        card.child(details)
+            .child(
+                v_flex()
+                    .id("found-in")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px_4()
+                    .gap_2()
+                    .when(!chips.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("In collections"),
+                        )
+                        .child(h_flex().flex_wrap().gap_1().children(chips))
                     }),
             )
+            .child(actions)
+    }
+
+    /// The box for typing a name, over a dimmed screen.
+    fn render_naming(&self, dim: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if dim <= 0.0 {
+            return None;
+        }
+        let card =
+            self.naming.as_ref().map(|naming| {
+                let problem = self.name_problem(cx);
+                let (label, confirm) = match naming {
+                    Naming::Rename(_) => ("Rename collection".to_owned(), "Rename"),
+                    Naming::New(md5s) if md5s.is_empty() => ("New collection".to_owned(), "Create"),
+                    Naming::New(md5s) => (
+                        format!(
+                            "New collection with {}",
+                            count(md5s.len(), "beatmap", "beatmaps")
+                        ),
+                        "Create",
+                    ),
+                };
+                let theme = cx.theme();
+                v_flex()
+                    .w(px(400.))
+                    .p_5()
+                    .gap_4()
+                    .rounded(px(12.))
+                    .bg(theme.popover)
+                    .shadow_lg()
+                    .mt(px(16.0 * (1.0 - dim)))
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(label),
+                    )
+                    .child(Input::new(&self.name))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_xs()
+                                    .text_color(theme.warning)
+                                    .children(problem),
+                            )
+                            .child(Button::new("cancel-name").ghost().label("Cancel").on_click(
+                                cx.listener(|this, _, window, cx| this.stop_naming(window, cx)),
+                            ))
+                            .child(
+                                Button::new("confirm-name")
+                                    .primary()
+                                    .label(confirm)
+                                    .disabled(problem.is_some())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.confirm_name(window, cx)
+                                    })),
+                            ),
+                    )
+            });
+        let overlay = h_flex()
+            .absolute()
+            .inset_0()
+            .justify_center()
+            .bg(black().opacity(0.6 * dim))
+            .when(self.naming.is_some(), |el| el.occlude())
+            .children(card);
+        Some(overlay.into_any_element())
     }
 }
 
@@ -864,95 +855,20 @@ fn pick<'a>(library: &'a Library, targets: &[usize]) -> Vec<&'a Collection> {
         .collect()
 }
 
-/// Artist and title on top, difficulty and mapper below.
-pub fn map_name(map: &Beatmap, cx: &App) -> Div {
-    v_flex()
-        .flex_1()
-        .min_w_0()
-        .child(
-            div()
-                .truncate()
-                .child(format!("{} - {}", map.artist, map.title)),
-        )
-        .child(
-            div()
-                .truncate()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(format!("{} · {}", map.difficulty, map.creator)),
-        )
-}
-
 impl Render for CollectionsView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let library = self.store.read(cx).library.clone();
-        let title = match &self.chosen[..] {
-            [] => "All beatmaps".to_owned(),
-            [ix] => library.collections()[*ix].name.clone(),
-            many => format!("{} collections", many.len()),
-        };
-        let summary = count(self.rows.len(), "beatmap", "beatmaps");
-        let maps = self.render_maps(cx);
-        let list_header = self.render_list_header(cx).into_any_element();
-        let naming = self.naming.clone();
-        let naming = naming.map(|n| self.render_naming(&n, cx).into_any_element());
-        let mark_bar =
-            (!self.marked.is_empty()).then(|| self.render_mark_bar(cx).into_any_element());
-        let search = Input::new(&self.search)
-            .w(px(340.))
-            .prefix(
-                icon("search")
-                    .size_4()
-                    .text_color(cx.theme().muted_foreground),
-            )
-            .cleanable(true);
-
-        v_flex()
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let dim = self.dim.animate(window);
+        let collections = self.render_collections(cx).into_any_element();
+        let details = self.render_details(window, cx).into_any_element();
+        let naming = self.render_naming(dim, cx);
+        h_flex()
+            .relative()
             .size_full()
-            .child(header(title, summary, search.into_any_element(), cx))
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .items_start()
-                    .child(
-                        v_flex()
-                            .w(px(256.))
-                            .flex_shrink_0()
-                            .h_full()
-                            .border_r_1()
-                            .border_color(cx.theme().border)
-                            .child(list_header)
-                            .children(naming)
-                            .child(
-                                div()
-                                    .relative()
-                                    .flex_1()
-                                    .min_h_0()
-                                    .child(
-                                        uniform_list(
-                                            "collections",
-                                            library.collections().len() + 1,
-                                            cx.processor(|this, range: Range<usize>, _, cx| {
-                                                range
-                                                    .map(|row| this.render_collection(row, cx))
-                                                    .collect()
-                                            }),
-                                        )
-                                        .track_scroll(&self.list_scroll)
-                                        .size_full(),
-                                    )
-                                    .vertical_scrollbar(&self.list_scroll),
-                            ),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .child(div().flex_1().min_h_0().child(maps))
-                            .children(mark_bar),
-                    ),
-            )
+            .items_start()
+            .gap_2()
+            .child(collections)
+            .child(div().flex_1().min_w_0().h_full().child(self.list.clone()))
+            .child(details)
+            .children(naming)
     }
 }

@@ -1,38 +1,53 @@
 //! Theme and pieces shared by the screens.
 
+pub mod art;
 pub mod collections;
+pub mod details;
 pub mod downloads;
+pub mod map_list;
+pub mod motion;
+mod skin_preview;
 pub mod skins;
 pub mod trainer;
 
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Icon, Theme, ThemeMode};
 use gpui_kit::*;
 
-pub fn apply_theme(cx: &mut App) {
-    Theme::change(ThemeMode::Dark, None, cx);
+/// Dresses the whole app in one hue, from 0 to 360. Each tool has its own, so
+/// a glance tells which one is open.
+pub fn apply_theme(hue: f32, cx: &mut App) {
+    let tone = |saturation: f32, lightness: f32| hsla(hue / 360.0, saturation, lightness, 1.0);
+    if !cx.theme().is_dark() {
+        Theme::change(ThemeMode::Dark, None, cx);
+    }
     Theme::update(cx, |theme| {
         let c = &mut theme.colors;
-        let accent: Hsla = rgb(0x5fd6a8).into();
-        let accent_hover: Hsla = rgb(0x7be3bb).into();
-        let on_accent: Hsla = rgb(0x08251a).into();
-        let border: Hsla = rgb(0x272c36).into();
-        let raised: Hsla = rgb(0x1f242d).into();
+        let accent = tone(1.0, 0.70);
+        let accent_hover = tone(1.0, 0.78);
+        let on_accent = tone(0.6, 0.10);
+        let raised = tone(0.13, 0.17);
+        let raised_hover = tone(0.14, 0.22);
 
-        c.background = rgb(0x14171c).into();
-        c.foreground = rgb(0xe9ecf1).into();
+        c.background = tone(0.18, 0.06);
+        c.foreground = tone(0.25, 0.95);
+        // Panels let a little of the backdrop through.
+        c.sidebar = tone(0.15, 0.10).opacity(0.90);
+        c.sidebar_border = tone(0.12, 0.20);
         c.muted = raised;
-        c.muted_foreground = rgb(0x98a0ae).into();
-        c.border = border;
-        c.popover = raised;
+        c.muted_foreground = tone(0.12, 0.70);
+        c.border = tone(0.12, 0.22);
+        c.popover = tone(0.15, 0.13);
         c.popover_foreground = c.foreground;
-        c.input = rgb(0x363d4a).into();
-        c.sidebar = rgb(0x0e1014).into();
-        c.sidebar_border = border;
-        c.sidebar_accent = raised;
+        c.input = tone(0.12, 0.28);
+        c.accent = raised_hover;
+        c.accent_foreground = c.foreground;
         c.secondary = raised;
-        c.secondary_hover = rgb(0x29303b).into();
-        c.list_hover = rgb(0x1a1e25).into();
-        c.list_active = raised;
+        c.secondary_hover = raised_hover;
+        c.secondary_active = raised_hover;
+        c.secondary_foreground = c.foreground;
+        c.list_hover = raised;
+        c.list_active = raised_hover;
+        c.selection = accent.opacity(0.35);
         c.primary = accent;
         c.primary_hover = accent_hover;
         c.primary_active = accent;
@@ -42,12 +57,50 @@ pub fn apply_theme(cx: &mut App) {
         c.button_primary_active = accent;
         c.button_primary_foreground = on_accent;
         c.slider_bar = accent;
+        c.slider_thumb = accent;
         c.progress_bar = accent;
         c.ring = accent;
         c.caret = accent;
-        c.warning = rgb(0xf0b35a).into();
-        theme.radius = px(6.);
+        c.warning = hsla(38.0 / 360.0, 0.85, 0.65, 1.0);
+        c.danger = hsla(0.0, 0.85, 0.66, 1.0);
+        c.success = hsla(150.0 / 360.0, 0.6, 0.6, 1.0);
+        theme.radius = px(8.);
     });
+}
+
+/// One area of a screen.
+pub fn panel(cx: &App) -> Div {
+    let theme = cx.theme();
+    v_flex()
+        .rounded(px(10.))
+        .overflow_hidden()
+        .bg(theme.sidebar)
+}
+
+/// A filled parallelogram, leaning like the panels in osu!.
+pub fn slant(color: Hsla, lean: f32) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let (left, right) = (bounds.left(), bounds.right());
+            let (top, bottom) = (bounds.top(), bounds.bottom());
+            let lean = px(lean);
+            let mut path = PathBuilder::fill();
+            path.add_polygon(
+                &[
+                    point(left + lean, top),
+                    point(right, top),
+                    point(right - lean, bottom),
+                    point(left, bottom),
+                ],
+                true,
+            );
+            if let Ok(path) = path.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .size_full()
 }
 
 /// A Lucide icon by name.
@@ -55,39 +108,33 @@ pub fn icon(name: &str) -> Icon {
     Icon::empty().path(format!("icons/{name}.svg"))
 }
 
-/// Top of each section: title, summary and the main control on the right.
-pub fn header(
+/// Top of a panel: what it is, a short note and its main action.
+pub fn panel_header(
     title: impl Into<SharedString>,
-    summary: String,
-    action: AnyElement,
+    note: impl Into<SharedString>,
     cx: &App,
 ) -> Div {
     h_flex()
         .flex_shrink_0()
-        .h(px(72.))
-        .px_5()
-        .gap_4()
-        .border_b_1()
-        .border_color(cx.theme().border)
+        .h(px(48.))
+        .pl_4()
+        .pr_2()
+        .gap_2()
         .child(
-            v_flex()
+            div()
+                .flex_shrink_0()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(title.into()),
+        )
+        .child(
+            div()
                 .flex_1()
                 .min_w_0()
-                .child(
-                    div()
-                        .text_lg()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(title.into()),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .truncate()
-                        .child(summary),
-                ),
+                .truncate()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(note.into()),
         )
-        .child(action)
 }
 
 /// Message in the middle of an empty area, saying what to do.

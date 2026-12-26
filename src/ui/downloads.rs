@@ -12,7 +12,7 @@ use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::{count, empty, header, icon, thousands};
+use super::{count, empty, icon, panel, panel_header, thousands};
 use crate::download::finder::Finder;
 use crate::download::queue::{self, Job, Queue, State};
 use crate::download::server::Server;
@@ -362,14 +362,20 @@ impl DownloadsView {
     fn render_finder(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let progress = self.finder.progress();
         let jobs = self.queue.jobs();
-        let mut sets = self.missing_sets(cx);
+        let missing = self.missing_sets(cx);
+        let mut sets = missing.clone();
         sets.retain(|id| !jobs.iter().any(|j| j.link == MapLink::Set(*id)));
-        let theme = cx.theme();
+        let note = match (&progress, missing.len()) {
+            (p, _) if p.running => "Checking…".to_owned(),
+            (p, _) if !p.done => String::new(),
+            (_, 0) => "Everything the server has is installed".to_owned(),
+            (_, n) => format!("{} available", count(n, "set", "sets")),
+        };
         let action = if progress.done && !sets.is_empty() {
             Button::new("download-all")
                 .primary()
                 .icon(icon("download"))
-                .label(format!("Download {}", count(sets.len(), "set", "sets")))
+                .label("Download all")
                 .on_click(cx.listener(move |this, _, _, cx| this.download_sets(&sets, cx)))
         } else {
             Button::new("find")
@@ -385,27 +391,18 @@ impl DownloadsView {
                 .loading(progress.running)
                 .on_click(cx.listener(|this, _, _, cx| this.find(cx)))
         };
+        let warning = cx.theme().warning;
         v_flex()
             .flex_shrink_0()
-            .px_5()
-            .pt_4()
-            .pb_5()
-            .gap_2()
-            .child(
-                h_flex()
-                    .child(
-                        div()
-                            .flex_1()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child("Missing from collections"),
-                    )
-                    .child(action.small()),
-            )
-            .children(
-                progress
-                    .error
-                    .map(|error| div().text_xs().text_color(theme.warning).child(error)),
-            )
+            .child(panel_header("Missing from collections", note, cx).child(action.small()))
+            .children(progress.error.map(|error| {
+                div()
+                    .px_4()
+                    .pb_2()
+                    .text_xs()
+                    .text_color(warning)
+                    .child(error)
+            }))
     }
 
     fn render_job(&self, ix: usize, job: &Job, cx: &mut Context<Self>) -> AnyElement {
@@ -503,27 +500,12 @@ impl DownloadsView {
         let failed = jobs.iter().any(|j| matches!(j.state, State::Failed(_)));
         let waiting = jobs.iter().any(|j| j.state == State::Waiting);
         let running = self.queue.is_running() && !self.queue.is_paused();
-        let theme = cx.theme();
-        let detail = match (&self.message, jobs.is_empty()) {
-            (Some(message), _) => message.clone(),
-            (None, false) => format!("{finished} of {} finished", jobs.len()).into(),
-            (None, true) => "".into(),
+        let note = match &self.message {
+            Some(message) => message.to_string(),
+            None if !jobs.is_empty() => format!("{finished} of {} finished", jobs.len()),
+            None => String::new(),
         };
-        h_flex()
-            .flex_shrink_0()
-            .h(px(56.))
-            .px_5()
-            .gap_2()
-            .child(div().font_weight(FontWeight::MEDIUM).child("Queue"))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(detail),
-            )
+        panel_header("Queue", note, cx)
             .when(finished > 0, |el| {
                 el.child(
                     Button::new("clear")
@@ -657,63 +639,62 @@ fn megabytes(bytes: u64) -> String {
 
 impl Render for DownloadsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let missing = self.store.read(cx).library.all_missing().len();
-        let sets = self.missing_sets(cx).len();
-        let summary = match (self.waiting_for_import, missing) {
-            (0, 0) => "Your collections are complete".to_owned(),
-            (0, _) if sets > 0 => format!("{} to download", count(sets, "set", "sets")),
-            (0, _) if self.finder.progress().done => {
-                "Everything the server has is installed".to_owned()
-            }
-            (0, n) => format!(
-                "{} from your collections",
-                count(n, "beatmap missing", "beatmaps missing")
-            ),
-            (n, _) => format!(
-                "{} ready. Open osu! to import, then press F5 here.",
-                count(n, "set", "sets")
-            ),
-        };
+        let jobs = self.queue.jobs();
+        let finder = self.render_finder(cx).into_any_element();
+        let missing_list = self.render_missing(cx);
         let paste = Button::new("paste")
             .primary()
+            .small()
             .icon(icon("clipboard-paste"))
             .label("Paste links")
             .on_click(cx.listener(|this, _, _, cx| this.paste(cx)));
-        let jobs = self.queue.jobs();
-        let finder = (missing > 0).then(|| self.render_finder(cx).into_any_element());
-        let missing_list = self.render_missing(cx);
-        let queue_header = self.render_queue_header(&jobs, cx).into_any_element();
+        let queue_header = self.render_queue_header(&jobs, cx);
+        let queue_header = h_flex()
+            .flex_shrink_0()
+            .pr_2()
+            .child(div().flex_1().min_w_0().child(queue_header))
+            .child(paste);
         let queue = self.render_queue(&jobs, cx);
         let destination = self.render_destination(cx).into_any_element();
-        let theme = cx.theme();
+        let accent = cx.theme().primary;
+        let import = (self.waiting_for_import > 0).then(|| {
+            h_flex()
+                .flex_shrink_0()
+                .mx_2()
+                .mb_2()
+                .px_3()
+                .py_2()
+                .gap_3()
+                .rounded(cx.theme().radius)
+                .bg(accent.opacity(0.18))
+                .child(icon("check").size_4().flex_shrink_0().text_color(accent))
+                .child(div().flex_1().min_w_0().child(format!(
+                    "{} ready. Open osu! to import, then press F5 here.",
+                    count(self.waiting_for_import, "set", "sets")
+                )))
+        });
 
-        v_flex()
+        h_flex()
             .size_full()
-            .child(header("Downloads", summary, paste.into_any_element(), cx))
+            .items_start()
+            .gap_2()
             .child(
-                h_flex()
+                panel(cx)
                     .flex_1()
-                    .min_h_0()
-                    .items_start()
-                    .child(
-                        v_flex()
-                            .w(px(380.))
-                            .flex_shrink_0()
-                            .h_full()
-                            .border_r_1()
-                            .border_color(theme.border)
-                            .children(finder)
-                            .child(div().flex_1().min_h_0().child(missing_list)),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .child(queue_header)
-                            .child(div().flex_1().min_h_0().child(queue))
-                            .child(destination),
-                    ),
+                    .min_w_0()
+                    .h_full()
+                    .child(finder)
+                    .child(div().flex_1().min_h_0().child(missing_list)),
+            )
+            .child(
+                panel(cx)
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(queue_header)
+                    .children(import)
+                    .child(div().flex_1().min_h_0().child(queue))
+                    .child(destination),
             )
     }
 }

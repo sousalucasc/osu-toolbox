@@ -1,6 +1,6 @@
 //! Lists skins and creates a new one by mixing parts of several.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -73,6 +73,13 @@ pub struct Skin {
     ini: String,
     /// Relative paths, with `/`, as they are on disk.
     files: Vec<String>,
+    /// Position of each file by its name in lowercase. The app asks for these
+    /// many times a second, so they are worked out only once.
+    by_name: HashMap<String, usize>,
+    counts: [usize; 6],
+    circle_prefix: String,
+    score_prefix: String,
+    combo_prefix: String,
 }
 
 impl Skin {
@@ -90,43 +97,70 @@ impl Skin {
             .and_then(|f| std::fs::read(dir.join(f)).ok())
             .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
             .unwrap_or_default();
-        Ok(Self {
+        let prefix = |key: &str, default: &str| {
+            ini_get(&ini, key).map_or_else(|| default.to_owned(), |v| v.replace('\\', "/"))
+        };
+        let mut skin = Self {
             name,
             dir,
+            by_name: files
+                .iter()
+                .enumerate()
+                .map(|(ix, f)| (f.to_lowercase(), ix))
+                .collect(),
+            counts: [0; 6],
+            circle_prefix: prefix("HitCirclePrefix", "default"),
+            score_prefix: prefix("ScorePrefix", "score"),
+            combo_prefix: prefix("ComboPrefix", "score"),
             ini,
             files,
-        })
+        };
+        let mut counts = [0; 6];
+        for part in skin.files.iter().filter_map(|f| skin.part_of(f)) {
+            counts[part as usize] += 1;
+        }
+        skin.counts = counts;
+        Ok(skin)
     }
 
     /// The image of an element, in high resolution if there is one.
     pub fn image(&self, element: &str) -> Option<PathBuf> {
-        [format!("{element}@2x.png"), format!("{element}.png")]
+        self.find(element, &["@2x.png", ".png"])
+    }
+
+    /// The file of a sound, such as `normal-hitnormal`.
+    pub fn sound(&self, name: &str) -> Option<PathBuf> {
+        self.find(name, &[".wav", ".mp3", ".ogg"])
+    }
+
+    fn find(&self, name: &str, endings: &[&str]) -> Option<PathBuf> {
+        let name = name.to_lowercase();
+        let ix = endings
             .iter()
-            .find_map(|wanted| self.files.iter().find(|f| f.eq_ignore_ascii_case(wanted)))
-            .map(|f| self.dir.join(f))
+            .find_map(|ending| self.by_name.get(&format!("{name}{ending}")))?;
+        Some(self.dir.join(&self.files[*ix]))
     }
 
     /// The image of a hit circle number, in the font the skin uses.
     pub fn circle_number(&self, digit: u8) -> Option<PathBuf> {
-        self.image(&format!(
-            "{}-{digit}",
-            self.prefix("HitCirclePrefix", "default")
-        ))
+        self.image(&format!("{}-{digit}", self.circle_prefix))
     }
 
     pub fn score_number(&self, digit: u8) -> Option<PathBuf> {
-        self.image(&format!("{}-{digit}", self.prefix("ScorePrefix", "score")))
+        self.image(&format!("{}-{digit}", self.score_prefix))
     }
 
-    fn prefix(&self, key: &str, default: &str) -> String {
-        ini_get(&self.ini, key).map_or_else(|| default.to_owned(), |v| v.replace('\\', "/"))
+    /// An option of the skin.ini.
+    pub fn setting(&self, key: &str) -> Option<&str> {
+        ini_get(&self.ini, key)
+    }
+
+    pub fn has_ini(&self) -> bool {
+        !self.ini.trim().is_empty()
     }
 
     pub fn count(&self, part: Part) -> usize {
-        self.files
-            .iter()
-            .filter(|f| self.part_of(f) == Some(part))
-            .count()
+        self.counts[part as usize]
     }
 
     /// The part a file belongs to; `None` always comes from the base skin.
@@ -138,17 +172,15 @@ impl Skin {
         }
         let stem = stem.strip_suffix("@2x").unwrap_or(stem);
         let starts = |list: &[&str]| list.iter().any(|p| stem.starts_with(p));
-        let font = |key: &str, default: &str| {
-            stem.strip_prefix(&self.prefix(key, default).to_lowercase())
+        let font = |prefix: &str| {
+            stem.strip_prefix(&prefix.to_lowercase())
                 .is_some_and(|rest| rest.starts_with('-'))
         };
 
-        if font("HitCirclePrefix", "default")
-            || starts(&["hitcircle", "approachcircle", "followpoint"])
-        {
+        if font(&self.circle_prefix) || starts(&["hitcircle", "approachcircle", "followpoint"]) {
             Some(Part::Circles)
-        } else if font("ScorePrefix", "score")
-            || font("ComboPrefix", "score")
+        } else if font(&self.score_prefix)
+            || font(&self.combo_prefix)
             || starts(&[
                 "scorebar-",
                 "inputoverlay-",
@@ -171,29 +203,6 @@ impl Skin {
             None
         }
     }
-}
-
-/// Longest side of a .png in osu! units, where @2x counts as half. Only reads
-/// the file header.
-pub fn image_size(path: &Path) -> Option<f32> {
-    use std::io::Read;
-    let mut header = [0; 24];
-    std::fs::File::open(path)
-        .ok()?
-        .read_exact(&mut header)
-        .ok()?;
-    if &header[12..16] != b"IHDR" {
-        return None;
-    }
-    let side = |at: usize| {
-        u32::from_be_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]])
-    };
-    let scale = if path.file_stem()?.to_string_lossy().ends_with("@2x") {
-        0.5
-    } else {
-        1.0
-    };
-    Some(side(16).max(side(20)) as f32 * scale)
 }
 
 /// Every installed skin, in alphabetical order.

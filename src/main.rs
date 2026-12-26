@@ -1,4 +1,4 @@
-//! stable-utility: ferramentas para o osu! stable num app só.
+//! osu-toolbox: ferramentas para o osu! stable num app só.
 
 // Na versão release, não abre um console junto com a janela.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -21,7 +21,7 @@ fn main() {
                 window_bounds: Some(WindowBounds::centered(None, size(px(900.), px(640.)), cx)),
                 window_min_size: Some(size(px(480.), px(320.))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("stable-utility".into()),
+                    title: Some("osu-toolbox".into()),
                     ..Default::default()
                 }),
                 ..Default::default()

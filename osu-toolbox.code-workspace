@@ -38,8 +38,8 @@
       {
         "type": "lldb",
         "request": "launch",
-        "name": "Debug stable-utility",
-        "cargo": { "args": ["build", "--bin=stable-utility"] },
+        "name": "Debug osu-toolbox",
+        "cargo": { "args": ["build", "--bin=osu-toolbox"] },
         "args": [],
         "cwd": "${workspaceFolder}",
         "terminal": "external"

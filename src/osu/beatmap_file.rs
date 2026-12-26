@@ -224,7 +224,8 @@ impl Changes {
     pub fn describe(&self, original: &Difficulty) -> String {
         let mut changes = Vec::new();
         if self.has_rate() {
-            changes.push(format!("{}x", self.rate));
+            let pitch = if self.pitch { " pitch" } else { "" };
+            changes.push(format!("{}x{pitch}", self.rate));
         }
         changes.push(self.difficulty.describe_changes(original));
         changes.push(self.mirror.suffix().to_owned());
@@ -315,9 +316,14 @@ pub fn retune(source: &str, changes: &Changes, version: &str) -> String {
     out
 }
 
-/// Creates the difficulty next to the original, and the song too when the
-/// speed is different. Never overwrites a file.
-pub fn create(original: &Path, changes: &Changes, version: &str) -> io::Result<PathBuf> {
+/// Creates the difficulty in the folder `into`, and the song too when the speed
+/// is different. Never makes what is already next to the original.
+pub fn create(
+    original: &Path,
+    into: &Path,
+    changes: &Changes,
+    version: &str,
+) -> io::Result<PathBuf> {
     let source = std::fs::read_to_string(original)?;
     if !source.contains("[Difficulty]") || !source.contains("[Metadata]") {
         return Err(invalid("the beatmap file is incomplete"));
@@ -328,16 +334,17 @@ pub fn create(original: &Path, changes: &Changes, version: &str) -> io::Result<P
         .to_string_lossy();
     // File names look like "Artist - Title (Mapper) [Difficulty].osu".
     let base = stem.rfind(" [").map_or(&*stem, |ix| &stem[..ix]);
-    let path = original.with_file_name(format!("{base} [{}].osu", safe_file_name(version)));
+    let name = format!("{base} [{}].osu", safe_file_name(version));
     // Found out now, because the song takes a while.
-    if path.exists() {
+    if original.with_file_name(&name).exists() {
         return Err(io::ErrorKind::AlreadyExists.into());
     }
     let new_song = if changes.needs_song() {
-        create_song(original, &source, changes)?
+        create_song(original, into, &source, changes)?
     } else {
         None
     };
+    let path = into.join(name);
     let written = write_new(&path, retune(&source, changes, version).as_bytes());
     if let (Err(_), Some(song)) = (&written, new_song) {
         // Nothing uses it.
@@ -347,12 +354,18 @@ pub fn create(original: &Path, changes: &Changes, version: &str) -> io::Result<P
 }
 
 /// Creates the song at the new speed, unless another difficulty already has.
-fn create_song(original: &Path, source: &str, changes: &Changes) -> io::Result<Option<PathBuf>> {
+fn create_song(
+    original: &Path,
+    into: &Path,
+    source: &str,
+    changes: &Changes,
+) -> io::Result<Option<PathBuf>> {
     let name = audio(source).ok_or_else(|| invalid("the beatmap has no song"))?;
-    let path = original.with_file_name(changes.song(name));
-    if path.exists() {
+    let new_name = changes.song(name);
+    if original.with_file_name(&new_name).exists() {
         return Ok(None);
     }
+    let path = into.join(new_name);
     // Only gets its name when it is whole.
     let unfinished = path.with_extension("part");
     let made = std::fs::File::create(&unfinished)
@@ -520,9 +533,9 @@ mod tests {
         let original = dir.join("A - B (C) [Insane].osu");
         std::fs::write(&original, MAP).unwrap();
 
-        let path = create(&original, &changed(), "Insane: AR9.5?").unwrap();
+        let path = create(&original, &dir, &changed(), "Insane: AR9.5?").unwrap();
         assert_eq!(path.file_name().unwrap(), "A - B (C) [Insane AR9.5].osu");
-        let again = create(&original, &changed(), "Insane: AR9.5?").unwrap_err();
+        let again = create(&original, &dir, &changed(), "Insane: AR9.5?").unwrap_err();
         assert_eq!(again.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read_to_string(&original).unwrap(), MAP);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -570,6 +583,12 @@ mod tests {
             ..changed()
         };
         assert_eq!(changes.describe(&NEW), "1.2x AR10.3 OD10.5");
+        // With the pitch it is another difficulty, so it needs another name.
+        let pitched = Changes {
+            pitch: true,
+            ..changes
+        };
+        assert_eq!(pitched.describe(&NEW), "1.2x pitch AR10.3 OD10.5");
         assert!((changes.file_rate() - 0.8).abs() < 1e-6);
         // DT turns the file into what was chosen.
         let file = changes.file_difficulty();
@@ -624,12 +643,12 @@ mod tests {
         let files = || std::fs::read_dir(&dir).unwrap().count();
 
         // Without the song nothing is left behind.
-        let error = create(&original, &changes, &version).unwrap_err();
+        let error = create(&original, &dir, &changes, &version).unwrap_err();
         assert!(error.to_string().contains("song"), "{error}");
         assert_eq!(files(), 1);
 
         std::fs::write(dir.join("a.ogg"), crate::osu::audio::tests::clicks()).unwrap();
-        let path = create(&original, &changes, &version).unwrap();
+        let path = create(&original, &dir, &changes, &version).unwrap();
         let new = std::fs::read_to_string(path).unwrap();
         assert!(new.contains("AudioFilename: a.ogg (1.25x).ogg\r\n"));
         assert!(new.contains("\r\n256,192,800,1,0\r\n"), "{new}");
@@ -638,9 +657,9 @@ mod tests {
         assert_eq!(files(), 4);
 
         // Another difficulty at the same speed uses the same song.
-        create(&original, &changes, "Other").unwrap();
+        create(&original, &dir, &changes, "Other").unwrap();
         assert_eq!(files(), 5);
-        let again = create(&original, &changes, "Other").unwrap_err();
+        let again = create(&original, &dir, &changes, "Other").unwrap_err();
         assert_eq!(again.kind(), io::ErrorKind::AlreadyExists);
         std::fs::remove_dir_all(&dir).unwrap();
     }

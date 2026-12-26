@@ -17,6 +17,7 @@ use super::details::Cover;
 use super::map_list::{MapList, MapListEvent};
 use super::{duration, empty, icon, number, panel, star_pill};
 use crate::osu::beatmap_file::{self, ar_at_rate, od_at_rate, Changes, Difficulty, DT};
+use crate::osu::import::{self, Created};
 use crate::osu::live::{Live, Picked, Watcher};
 use crate::osu::osu_db::Beatmap;
 use crate::osu::remix::Mirror;
@@ -498,12 +499,16 @@ impl TrainerView {
             return;
         }
         let (path, title, changes) = (file.path.clone(), chosen.map.title.clone(), self.changes);
+        let library = self.store.read(cx).library.clone();
         self.status = None;
         self.create_task = Some(cx.spawn(async move |this, cx| {
             let original = path.clone();
             let name = version.clone();
             let created = cx
-                .background_spawn(async move { beatmap_file::create(&original, &changes, &name) })
+                .background_spawn(async move {
+                    let osu_dir = library.osu_dir.as_deref();
+                    import::create(osu_dir, &library.songs_dir, &original, &changes, &name)
+                })
                 .await;
             this.update(cx, |this, cx| {
                 this.create_task = None;
@@ -515,7 +520,13 @@ impl TrainerView {
                     format!("{title} [{version}]")
                 };
                 this.status = Some(match created {
-                    Ok(_) => Status::Created(name),
+                    Ok(Created::Added) => Status::Created(format!("Added {name} to osu!.")),
+                    Ok(Created::Sent) => {
+                        Status::Created(format!("Sent {name} to osu!, which has not added it yet."))
+                    }
+                    Ok(Created::Written) => Status::Created(format!(
+                        "Created {name}. In osu!, press F5 in song select."
+                    )),
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                         Status::Failed(format!("You already created {name}."))
                     }
@@ -790,7 +801,7 @@ impl TrainerView {
         let theme = cx.theme();
         let message =
             match (&self.status, version) {
-                (Some(Status::Created(name)), _) => h_flex()
+                (Some(Status::Created(message)), _) => h_flex()
                     .gap_2()
                     .child(
                         icon("check")
@@ -798,12 +809,7 @@ impl TrainerView {
                             .flex_shrink_0()
                             .text_color(theme.primary),
                     )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(format!("Created {name}. In osu!, press F5 in song select.")),
-                    ),
+                    .child(div().flex_1().min_w_0().child(message.clone())),
                 (Some(Status::Failed(error)), _) => h_flex()
                     .gap_2()
                     .child(

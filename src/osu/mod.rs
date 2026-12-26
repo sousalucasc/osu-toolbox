@@ -3,6 +3,7 @@
 pub mod audio;
 pub mod beatmap_file;
 pub mod collection_db;
+pub mod import;
 pub mod install;
 pub mod live;
 pub mod osu_db;

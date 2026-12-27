@@ -32,7 +32,7 @@ jobs:
           name: linux
       - name: Check the update information
         run: |
-          chmod +x osu-toolbox-x86_64.AppImage
           expected='gh-releases-zsync|sousalucasc|osu-toolbox|latest|osu-toolbox-x86_64.AppImage.zsync'
-          actual="$(APPIMAGE_EXTRACT_AND_RUN=1 ./osu-toolbox-x86_64.AppImage --appimage-updateinformation)"
+          # Read from the file, since running it needs FUSE and a display.
+          actual="$(objcopy --dump-section .upd_info=/dev/stdout osu-toolbox-x86_64.AppImage /dev/null | tr -d '\0')"
           test "$actual" = "$expected"

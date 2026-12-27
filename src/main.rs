@@ -8,7 +8,9 @@ mod download;
 mod filter;
 mod links;
 mod osu;
+mod platform;
 mod preview;
+mod settings;
 mod store;
 mod ui;
 

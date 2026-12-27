@@ -14,6 +14,7 @@ use gpui_kit::*;
 use image::Frame;
 
 use super::icon;
+use crate::platform::HiddenPointer;
 use crate::preview::assets::{Assets, Options, Sources};
 use crate::preview::game::{Game, Sound, Who};
 use crate::preview::raster;
@@ -21,31 +22,6 @@ use crate::preview::scene::{self, Stage, Trail};
 use crate::preview::sounds::{Clip, Sample, SoundBank, Speakers, KINDS, SETS};
 
 const BACKGROUND: raster::Color = [0.05, 0.05, 0.06];
-
-/// Hides the system's pointer while it lives, as the skin's cursor takes its
-/// place. Windows only applies this over this app's window.
-struct HiddenPointer;
-
-#[link(name = "user32")]
-unsafe extern "system" {
-    /// Adds to or takes from a counter; the pointer shows if it is not below 0.
-    fn ShowCursor(show: i32) -> i32;
-}
-
-impl HiddenPointer {
-    fn new() -> Self {
-        // SAFETY: it takes a plain number and has no other requirements.
-        unsafe { ShowCursor(0) };
-        Self
-    }
-}
-
-impl Drop for HiddenPointer {
-    fn drop(&mut self) {
-        // SAFETY: as above. It undoes what `new` did.
-        unsafe { ShowCursor(1) };
-    }
-}
 
 pub struct SkinPreview {
     sources: Option<Sources>,

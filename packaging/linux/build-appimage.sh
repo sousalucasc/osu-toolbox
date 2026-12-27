@@ -8,13 +8,12 @@
 set -euo pipefail
 shopt -s inherit_errexit
 
-# Pinned tool releases.
-# TODO: fill in both sha256 values. While they are empty, downloads are not
-# verified (a warning is printed).
+# Pinned tool releases, verified by sha256 (recorded on first download; the
+# projects publish no checksums). Update both lines together when bumping.
 LINUXDEPLOY_URL="https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20250213-2/linuxdeploy-x86_64.AppImage"
-LINUXDEPLOY_SHA256=""
+LINUXDEPLOY_SHA256="4648f278ab3ef31f819e67c30d50f462640e5365a77637d7e6f2ad9fd0b4522a"
 APPIMAGETOOL_URL="https://github.com/AppImage/appimagetool/releases/download/1.9.0/appimagetool-x86_64.AppImage"
-APPIMAGETOOL_SHA256=""
+APPIMAGETOOL_SHA256="46fdd785094c7f6e545b61afcfb0f3d98d8eab243f644b4b17698c01d06083d1"
 
 UPDATE_INFO="gh-releases-zsync|sousalucasc|osu-toolbox|latest|osu-toolbox-x86_64.AppImage.zsync"
 APPIMAGE_NAME="osu-toolbox-x86_64.AppImage"
@@ -27,9 +26,14 @@ trap 'rm -rf "$work_dir"' EXIT
 
 # The tools are AppImages themselves, so run them without needing FUSE.
 export APPIMAGE_EXTRACT_AND_RUN=1
+# linuxdeploy's bundled strip is too old for libraries built on newer distros
+# (it fails on `.relr.dyn`), so nothing in the image is stripped.
+export NO_STRIP=1
 
 download_tool() {
-    local url="$1" expected_sha256="$2" file="$tools_dir/$(basename "$url")"
+    # One `local` can't use a variable it sets itself, so `file` comes after.
+    local url="$1" expected_sha256="$2"
+    local file="$tools_dir/$(basename "$url")"
     if [ ! -x "$file" ]; then
         mkdir -p "$tools_dir" || return 1
         curl --fail --location --silent --show-error --output "$file.part" "$url" || return 1
@@ -56,9 +60,18 @@ find_library() {
     echo "$path"
 }
 
-for needed in curl zsyncmake; do
-    command -v "$needed" > /dev/null || { echo "error: $needed is not installed" >&2; exit 1; }
-done
+command -v curl > /dev/null || { echo "error: curl is not installed" >&2; exit 1; }
+# The .zsync is only needed for releases, so CI requires zsyncmake and a local
+# build goes on without it.
+if command -v zsyncmake > /dev/null; then
+    makes_zsync=true
+elif [ -n "${CI:-}" ]; then
+    echo "error: zsyncmake is not installed" >&2
+    exit 1
+else
+    makes_zsync=false
+    echo "warning: zsyncmake is not installed, so no .zsync will be made" >&2
+fi
 [ -x "$repo_root/target/release/osu-toolbox" ] || { echo "error: run cargo build --release --locked first" >&2; exit 1; }
 
 linuxdeploy="$(download_tool "$LINUXDEPLOY_URL" "$LINUXDEPLOY_SHA256")" || exit 1
@@ -86,6 +99,8 @@ app_dir="$work_dir/AppDir"
     --exclude-library "libX11.so*" \
     --exclude-library "libX11-xcb.so*" \
     --exclude-library "libxcb*" \
+    --exclude-library "libXau.so*" \
+    --exclude-library "libXdmcp.so*" \
     --exclude-library "libc.so*" \
     --exclude-library "libm.so*" \
     --exclude-library "libdl.so*" \
@@ -99,5 +114,9 @@ mkdir -p "$out_dir"
     cd "$out_dir"
     ARCH=x86_64 "$appimagetool" --updateinformation "$UPDATE_INFO" "$app_dir" "$APPIMAGE_NAME"
 )
+if [ "$makes_zsync" = false ]; then
+    echo "Built $out_dir/$APPIMAGE_NAME (no .zsync)"
+    exit 0
+fi
 [ -f "$out_dir/$APPIMAGE_NAME.zsync" ] || { echo "error: appimagetool did not write the .zsync" >&2; exit 1; }
 echo "Built $out_dir/$APPIMAGE_NAME and $out_dir/$APPIMAGE_NAME.zsync"

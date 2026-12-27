@@ -11,6 +11,7 @@ use zip::{CompressionMethod, ZipWriter};
 use super::beatmap_file::{self, Changes};
 use super::install;
 use super::reader::invalid;
+use crate::platform;
 
 /// How long osu! has to add it. It can be slow with a big beatmap.
 const LONGEST_WAIT: Duration = Duration::from_secs(30);
@@ -69,10 +70,7 @@ fn send(
     std::fs::create_dir(&new)?;
     let map = beatmap_file::create(original, &new, changes, version)?;
     let osz = pack(folder, &new, work)?;
-    // The osu! that is open receives the file from this one, which closes.
-    std::process::Command::new(osu_dir.join("osu!.exe"))
-        .arg(&osz)
-        .spawn()?;
+    platform::send_to_osu(osu_dir, &osz)?;
     let added = folder.join(map.file_name().unwrap_or_default());
     Ok(if wait(&osz, &added, LONGEST_WAIT) {
         Created::Added

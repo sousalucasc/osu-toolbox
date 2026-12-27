@@ -9,9 +9,9 @@ mod linux;
 mod windows;
 
 #[cfg(target_os = "linux")]
-pub use linux::{is_this_install, osu_dir_candidates, user_cfg, HiddenPointer};
+pub use linux::{is_this_install, osu_dir_candidates, send_to_osu, user_cfg, HiddenPointer};
 #[cfg(windows)]
-pub use windows::{is_this_install, osu_dir_candidates, user_cfg, HiddenPointer};
+pub use windows::{is_this_install, osu_dir_candidates, send_to_osu, user_cfg, HiddenPointer};
 
 #[cfg(not(any(windows, target_os = "linux")))]
 compile_error!("osu-toolbox supports Windows and Linux");

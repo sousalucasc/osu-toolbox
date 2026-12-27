@@ -35,6 +35,15 @@ fn dir_from_command(command: &str) -> Option<PathBuf> {
     Path::new(exe).parent().map(Path::to_path_buf)
 }
 
+/// Starts `osu!.exe` with the `.osz`. The osu! that is open receives the file
+/// from this one, which closes.
+pub fn send_to_osu(osu_dir: &Path, osz: &Path) -> std::io::Result<()> {
+    std::process::Command::new(osu_dir.join("osu!.exe"))
+        .arg(osz)
+        .spawn()?;
+    Ok(())
+}
+
 /// The player's options file, `osu!.<user>.cfg`.
 pub fn user_cfg(osu_dir: &Path) -> Option<PathBuf> {
     let user = std::env::var("USERNAME").ok()?;

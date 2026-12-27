@@ -1,6 +1,10 @@
 //! Where things are on Linux, with osu! stable running under Wine.
 
+use std::ffi::{OsStr, OsString};
+use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::SystemTime;
 
 const PROC: &str = "/proc";
@@ -70,6 +74,67 @@ pub fn is_this_install(pid: u32, osu_dir: &Path) -> bool {
         (Ok(cwd), Ok(osu_dir)) => cwd == osu_dir,
         _ => false,
     }
+}
+
+/// Hands the `.osz` to the osu! that is open, which imports it. A new osu!
+/// would not do: it has to start inside the same Wine as the open one.
+pub fn send_to_osu(osu_dir: &Path, osz: &Path) -> io::Result<()> {
+    let pid = osu_memory::osu_processes()
+        .into_iter()
+        .find(|pid| is_this_install(*pid, osu_dir))
+        .ok_or_else(|| io::Error::other("Open osu! first."))?;
+    wine_command(Path::new(PROC), pid, &osu_dir.join("osu!.exe"), osz)?.spawn()?;
+    Ok(())
+}
+
+/// The command that starts `osu_exe osz` in the Wine that runs process `pid`:
+/// its environment (so the same prefix) and its Wine.
+fn wine_command(proc_root: &Path, pid: u32, osu_exe: &Path, osz: &Path) -> io::Result<Command> {
+    let process = proc_root.join(pid.to_string());
+    let environment = parse_environment(&std::fs::read(process.join("environ"))?);
+    let wine = wine_program(&environment, &process.join("exe"));
+    let mut command = Command::new(wine);
+    command
+        .env_clear()
+        .envs(environment)
+        .arg(windows_path(osu_exe))
+        .arg(windows_path(osz));
+    Ok(command)
+}
+
+/// Splits what `/proc/<pid>/environ` holds: `NAME=value` entries ending in NUL.
+fn parse_environment(raw: &[u8]) -> Vec<(OsString, OsString)> {
+    raw.split(|byte| *byte == 0)
+        .filter_map(|entry| {
+            let at = entry.iter().position(|byte| *byte == b'=')?;
+            let (name, value) = entry.split_at(at);
+            Some((
+                OsStr::from_bytes(name).to_owned(),
+                OsStr::from_bytes(&value[1..]).to_owned(),
+            ))
+        })
+        .collect()
+}
+
+/// The Wine to run: the one the process names, the one beside its loader, or
+/// the one on the PATH.
+fn wine_program(environment: &[(OsString, OsString)], exe_link: &Path) -> PathBuf {
+    let named = environment
+        .iter()
+        .find(|(name, _)| name == "WINELOADER")
+        .map(|(_, value)| PathBuf::from(value));
+    let beside_loader = std::fs::read_link(exe_link)
+        .ok()
+        .and_then(|loader| Some(loader.parent()?.join("wine")))
+        .filter(|wine| wine.is_file());
+    named
+        .or(beside_loader)
+        .unwrap_or_else(|| PathBuf::from("wine"))
+}
+
+/// How Wine sees a path: the whole file system is drive Z.
+fn windows_path(path: &Path) -> String {
+    format!("Z:{}", path.to_string_lossy().replace('/', "\\"))
 }
 
 /// Hides the system's pointer while it lives. On Linux the window system
@@ -150,5 +215,71 @@ mod tests {
         std::os::unix::fs::symlink("/some/osu!", root.path().join("42/cwd")).unwrap();
         assert_eq!(cwd_of(root.path(), 42), Some(PathBuf::from("/some/osu!")));
         assert_eq!(cwd_of(root.path(), 43), None);
+    }
+
+    fn fake_proc(environ: &[u8], loader: &Path) -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("7")).unwrap();
+        std::fs::write(root.path().join("7/environ"), environ).unwrap();
+        std::os::unix::fs::symlink(loader, root.path().join("7/exe")).unwrap();
+        root
+    }
+
+    fn command_for(root: &Path) -> Command {
+        wine_command(
+            root,
+            7,
+            Path::new("/g/osu!/osu!.exe"),
+            Path::new("/t/a b.osz"),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn wine_command_prefers_wineloader() {
+        let root = fake_proc(
+            b"WINELOADER=/opt/wine/bin/wine\0A=b\0",
+            Path::new("/x/wine-preloader"),
+        );
+        assert_eq!(command_for(root.path()).get_program(), "/opt/wine/bin/wine");
+    }
+
+    #[test]
+    fn wine_command_uses_wine_next_to_loader() {
+        let bin = tempfile::tempdir().unwrap();
+        std::fs::write(bin.path().join("wine"), "").unwrap();
+        let loader = bin.path().join("wine-preloader");
+        let root = fake_proc(b"A=b\0", &loader);
+        let wine = bin.path().join("wine");
+        assert_eq!(command_for(root.path()).get_program(), wine.as_os_str());
+    }
+
+    #[test]
+    fn wine_command_falls_back_to_path_wine() {
+        let bin = tempfile::tempdir().unwrap();
+        let root = fake_proc(b"A=b\0", &bin.path().join("wine-preloader"));
+        assert_eq!(command_for(root.path()).get_program(), "wine");
+    }
+
+    #[test]
+    fn wine_command_passes_the_process_environment() {
+        std::env::set_var("TOOLBOX_UNRELATED_VAR", "1");
+        let root = fake_proc(b"WINEPREFIX=/p/x\0", Path::new("/x/wine-preloader"));
+        let command = command_for(root.path());
+        let envs: Vec<_> = command.get_envs().collect();
+        assert!(envs.contains(&(OsStr::new("WINEPREFIX"), Some(OsStr::new("/p/x")))));
+        assert!(envs
+            .iter()
+            .all(|(name, _)| *name != "TOOLBOX_UNRELATED_VAR"));
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(args, ["Z:\\g\\osu!\\osu!.exe", "Z:\\t\\a b.osz"]);
+    }
+
+    #[test]
+    fn windows_path_maps_root_to_z() {
+        assert_eq!(
+            windows_path(Path::new("/home/a/b c.osz")),
+            "Z:\\home\\a\\b c.osz"
+        );
     }
 }

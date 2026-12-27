@@ -10,3 +10,4 @@ pub mod osu_db;
 mod reader;
 pub mod remix;
 pub mod skin;
+pub mod stretch;

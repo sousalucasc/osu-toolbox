@@ -38,15 +38,17 @@ download_tool() {
         else
             echo "warning: no sha256 pinned for $(basename "$url")" >&2
         fi
-        chmod +x "$file.part"
-        mv "$file.part" "$file"
+        chmod +x "$file.part" || return 1
+        mv "$file.part" "$file" || return 1
     fi
     echo "$file"
 }
 
 find_library() {
     local name="$1" path
-    path="$(ldconfig -p | awk -v name="$name" '$1 == name && /x86-64/ { print $NF; exit }')"
+    # Reads all of ldconfig's output: stopping early would make it die of a
+    # broken pipe, which `pipefail` turns into a silent failure of the script.
+    path="$(ldconfig -p | awk -v name="$name" '!found && $1 == name && /x86-64/ { print $NF; found = 1 }')"
     if [ -z "$path" ]; then
         echo "error: $name is not installed" >&2
         exit 1

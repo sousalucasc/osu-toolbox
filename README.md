@@ -37,6 +37,8 @@
 
 It works with **osu! stable** on 64-bit Windows 10 and 11, and on Linux with osu! running under Wine ([osu-winello](https://github.com/NelloKudo/osu-winello) is tested). osu!lazer is not supported.
 
+On Linux, start osu! from its own folder (osu-winello already does), so the app can tell which install is open.
+
 The app updates itself, and the AppImage also works with AppImage update tools.
 
 ## Collections

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=osu-toolbox
+Comment=Collections, downloads, map training and skins for osu! stable
+Exec=osu-toolbox
+Icon=osu-toolbox
+Categories=Game;Utility;
+Terminal=false

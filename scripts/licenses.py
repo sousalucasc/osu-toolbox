@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 
 NAMES = re.compile(r"(licen[sc]e|copying|copyright|notice|unlicense)", re.IGNORECASE)
-TARGET = "x86_64-pc-windows-msvc"
+TARGETS = ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"]
 
 
 def cargo(*args):
@@ -19,11 +19,15 @@ def cargo(*args):
     ).stdout
 
 
-# Leaves out what is only used to build or test.
-tree = cargo(
-    "tree", "--locked", "--target", TARGET, "-e", "normal", "--prefix", "none", "-f", "{p}"
-)
-used = {tuple(line.split()[:2]) for line in tree.splitlines() if line}
+# Leaves out what is only used to build or test. Both releases are listed, so a
+# package only one of them uses is still included.
+used = set()
+for target in TARGETS:
+    tree = cargo(
+        "tree", "--workspace", "--locked", "--target", target, "-e", "normal",
+        "--prefix", "none", "-f", "{p}",
+    )
+    used |= {tuple(line.split()[:2]) for line in tree.splitlines() if line}
 packages = json.loads(cargo("metadata", "--locked", "--format-version", "1"))["packages"]
 
 # The same text is written once, with everyone that uses it.

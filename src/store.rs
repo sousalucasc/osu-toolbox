@@ -12,6 +12,7 @@ use crate::osu::install;
 use crate::osu::osu_db::{self, Beatmap};
 use crate::osu::skin::{self, Skin};
 use crate::settings::{self, Settings};
+use crate::update::Release;
 
 #[derive(Default, Clone)]
 pub struct Library {
@@ -156,6 +157,8 @@ pub struct Notice {
     pub can_undo: bool,
     /// A button next to the text.
     pub action: Option<NoticeAction>,
+    /// Stays until dismissed instead of hiding by itself.
+    pub keep: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,6 +171,8 @@ pub struct Store {
     pub library: Arc<Library>,
     pub loading: bool,
     pub notice: Option<Notice>,
+    /// A newer release, shown as soon as no notice is in the way.
+    pub pending_update: Option<Release>,
     /// The `.osu` file of the beatmap being looked at.
     pub in_view: Option<PathBuf>,
     /// Earlier versions of `collection.db` from this session.
@@ -185,6 +190,7 @@ impl Store {
             library: Arc::default(),
             loading: false,
             notice: None,
+            pending_update: None,
             in_view: None,
             undo: Vec::new(),
             notices: 0,
@@ -234,12 +240,43 @@ impl Store {
         cx.notify();
     }
 
-    /// Hides the notice, or only that one if there is an `id`.
+    /// Hides the notice, or only that one if there is an `id`. A release that
+    /// is waiting is offered next, unless the notice hidden was that offer.
     pub fn dismiss_notice(&mut self, id: Option<usize>, cx: &mut Context<Self>) {
-        if id.is_none_or(|id| self.notice.as_ref().is_some_and(|n| n.id == id)) {
-            self.notice = None;
-            cx.notify();
+        let Some(notice) = &self.notice else {
+            return;
+        };
+        if id.is_some_and(|id| id != notice.id) {
+            return;
         }
+        if notice.action == Some(NoticeAction::InstallUpdate) {
+            self.pending_update = None;
+        }
+        self.notice = None;
+        self.offer_pending_update(cx);
+        cx.notify();
+    }
+
+    /// Remembers a newer release and offers it when nothing else is showing.
+    pub fn offer_update(&mut self, release: Release, cx: &mut Context<Self>) {
+        self.pending_update = Some(release);
+        self.offer_pending_update(cx);
+    }
+
+    fn offer_pending_update(&mut self, cx: &mut Context<Self>) {
+        if self.notice.is_some() {
+            return;
+        }
+        let Some(release) = &self.pending_update else {
+            return;
+        };
+        let text = format!("osu-toolbox {} is out.", release.version);
+        self.show_info(text, Some(NoticeAction::InstallUpdate), cx);
+    }
+
+    /// The release the player chose to install. It is not offered again.
+    pub fn take_pending_update(&mut self) -> Option<Release> {
+        self.pending_update.take()
     }
 
     /// Remembers the osu! folder the player chose and loads it. A folder
@@ -278,8 +315,17 @@ impl Store {
             is_error: false,
             can_undo: false,
             action,
+            keep: action.is_some(),
         });
         cx.notify();
+    }
+
+    /// A message for something that takes a while. It stays until replaced.
+    pub fn show_progress(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
+        self.show_info(text, None, cx);
+        if let Some(notice) = &mut self.notice {
+            notice.keep = true;
+        }
     }
 
     pub fn show_error(
@@ -296,6 +342,7 @@ impl Store {
             is_error: true,
             can_undo: false,
             action,
+            keep: true,
         });
         cx.notify();
     }
@@ -350,6 +397,7 @@ impl Store {
                 is_error: false,
                 can_undo: changed && can_undo,
                 action: None,
+                keep: false,
             },
             Err(text) => Notice {
                 id,
@@ -357,6 +405,7 @@ impl Store {
                 is_error: true,
                 can_undo: false,
                 action: None,
+                keep: true,
             },
         });
         cx.notify();
@@ -411,6 +460,7 @@ pub mod tests {
     use gpui_kit::{AppContext, TestAppContext};
 
     use super::{Collection, Database, Library, NoticeAction, Settings, Store};
+    use crate::update::Release;
 
     /// A folder with only a `collection.db`, removed at the end of the test.
     pub struct FakeOsu(pub PathBuf);
@@ -435,6 +485,7 @@ pub mod tests {
                 library: Arc::new(Library::load_from(self.0.clone(), self.0.join("data"))),
                 loading: false,
                 notice: None,
+                pending_update: None,
                 in_view: None,
                 undo: Vec::new(),
                 notices: 0,
@@ -503,6 +554,46 @@ pub mod tests {
             assert_eq!(notice.action, Some(NoticeAction::ChooseOsuFolder));
         });
         assert!(!osu.0.join("settings.json").exists());
+    }
+
+    fn newer_release() -> Release {
+        Release {
+            version: "v9.9.9".into(),
+            assets: Vec::new(),
+        }
+    }
+
+    #[gpui_kit::test]
+    fn an_update_offer_waits_for_the_error_in_the_way(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("offer");
+        let store = cx.new(|_| osu.store());
+        store.update(cx, |store, cx| {
+            store.use_osu_dir(osu.0.clone(), cx);
+            let error_id = store.notice.as_ref().unwrap().id;
+
+            store.offer_update(newer_release(), cx);
+            let notice = store.notice.as_ref().unwrap();
+            assert_eq!(notice.id, error_id);
+            assert_eq!(notice.action, Some(NoticeAction::ChooseOsuFolder));
+
+            store.dismiss_notice(Some(error_id), cx);
+            let notice = store.notice.as_ref().unwrap();
+            assert_eq!(notice.action, Some(NoticeAction::InstallUpdate));
+            assert_eq!(notice.text, "osu-toolbox v9.9.9 is out.");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_dismissed_update_offer_does_not_come_back(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("offer-dismissed");
+        let store = cx.new(|_| osu.store());
+        store.update(cx, |store, cx| {
+            store.notice = None;
+            store.offer_update(newer_release(), cx);
+            store.dismiss_notice(None, cx);
+            assert!(store.notice.is_none());
+            assert!(store.pending_update.is_none());
+        });
     }
 
     #[gpui_kit::test]

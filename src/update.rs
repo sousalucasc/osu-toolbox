@@ -115,6 +115,8 @@ pub enum UpdateError {
     MissingAsset(String),
     /// The download doesn't match what the release published.
     HashMismatch,
+    /// The new app is in place but did not start.
+    RestartFailed,
     Io(io::Error),
 }
 
@@ -123,6 +125,9 @@ impl fmt::Display for UpdateError {
         match self {
             Self::MissingAsset(name) => write!(f, "The release has no {name}."),
             Self::HashMismatch => write!(f, "The download is damaged, so nothing was changed."),
+            Self::RestartFailed => {
+                write!(f, "Updated, but couldn't restart. Open osu-toolbox again.")
+            }
             Self::Io(error) => write!(f, "The update failed: {error}"),
         }
     }
@@ -192,9 +197,11 @@ pub fn install(
 }
 
 /// Starts the updated app.
-pub fn restart(target: &Path) -> io::Result<()> {
-    Command::new(target).spawn()?;
-    Ok(())
+pub fn restart(target: &Path) -> Result<(), UpdateError> {
+    Command::new(target)
+        .spawn()
+        .map(drop)
+        .map_err(|_| UpdateError::RestartFailed)
 }
 
 /// The hash of `file` in `sha256sum` output: `<hex>  <file>` on each line.
@@ -305,6 +312,17 @@ mod tests {
         release
             .assets
             .retain(|asset| asset.name != platform::UPDATE_ASSET);
+        let result = install(&releases, &release, &target);
+        assert!(matches!(result, Err(UpdateError::MissingAsset(_))));
+        assert_eq!(std::fs::read(&target).unwrap(), b"the old app");
+    }
+
+    #[test]
+    fn install_refuses_when_checksums_have_no_line_for_the_asset() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = installed_app(dir.path());
+        let (mut releases, release) = release_publishing(NEW_APP);
+        releases.files[1].1 = format!("{}  some-other-file\n", sha256_hex(NEW_APP)).into_bytes();
         let result = install(&releases, &release, &target);
         assert!(matches!(result, Err(UpdateError::MissingAsset(_))));
         assert_eq!(std::fs::read(&target).unwrap(), b"the old app");

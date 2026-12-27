@@ -158,13 +158,22 @@ pub fn replace_file(target: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut staged = target.as_os_str().to_owned();
     staged.push(".new");
     let staged = PathBuf::from(staged);
-    let result = std::fs::write(&staged, bytes)
+    let result = write_to_disk(&staged, bytes)
         .and_then(|()| std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)))
         .and_then(|()| std::fs::rename(&staged, target));
     if result.is_err() {
         std::fs::remove_file(&staged).ok();
     }
     result
+}
+
+/// Writes the file and waits until it is on the disk, so a crash right after
+/// the rename can't leave an empty app.
+fn write_to_disk(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
 }
 
 /// Hides the system's pointer while it lives. On Linux the window system

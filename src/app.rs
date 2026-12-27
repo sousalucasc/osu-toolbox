@@ -110,8 +110,6 @@ pub struct Toolbox {
     enter: Tween,
     notice: Tween,
     hide_notice: Option<Task<()>>,
-    /// A newer release, and the file it would replace.
-    update: Option<(update::Release, std::path::PathBuf)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -150,7 +148,6 @@ impl Toolbox {
             enter: Tween::between(0.0, 1.0, motion::SMOOTH),
             notice: Tween::at(0.0),
             hide_notice: None,
-            update: None,
         };
         // Development builds are never behind a release.
         if !cfg!(debug_assertions) {
@@ -215,9 +212,9 @@ impl Toolbox {
     /// Looks for a newer release without holding up the window. Errors are
     /// silent: being offline is no reason to bother anyone.
     fn check_for_update(&mut self, cx: &mut Context<Self>) {
-        let Some(target) = update::target_file() else {
+        if update::target_file().is_none() {
             return;
-        };
+        }
         cx.spawn(async move |this, cx| {
             let release = cx
                 .background_spawn(async { update::newer_release(&update::GitHubReleases::new()) })
@@ -226,31 +223,33 @@ impl Toolbox {
                 return;
             };
             this.update(cx, |this, cx| {
-                let text = format!("osu-toolbox {} is out.", release.version);
-                this.update = Some((release, target));
-                this.store.update(cx, |store, cx| {
-                    store.show_info(text, Some(NoticeAction::InstallUpdate), cx)
-                });
+                this.store
+                    .update(cx, |store, cx| store.offer_update(release, cx));
             })
             .ok();
         })
         .detach();
     }
 
-    /// Downloads and installs the release that was found, then opens the new
-    /// app and closes this one.
+    /// Downloads and installs the release that was offered, then opens the
+    /// new app and closes this one.
     fn install_update(&mut self, cx: &mut Context<Self>) {
-        let Some((release, target)) = self.update.clone() else {
+        let Some(target) = update::target_file() else {
+            return;
+        };
+        let Some(release) = self
+            .store
+            .update(cx, |store, _| store.take_pending_update())
+        else {
             return;
         };
         self.store
-            .update(cx, |store, cx| store.show_info("Updating...", None, cx));
+            .update(cx, |store, cx| store.show_progress("Updating...", cx));
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
                     update::install(&update::GitHubReleases::new(), &release, &target)?;
-                    update::restart(&target)?;
-                    Ok::<(), update::UpdateError>(())
+                    update::restart(&target)
                 })
                 .await;
             this.update(cx, |this, cx| match result {
@@ -267,14 +266,11 @@ impl Toolbox {
     fn store_changed(&mut self, cx: &mut Context<Self>) {
         let store = self.store.read(cx);
         self.backdrop.set(store.in_view.clone());
-        let notice = store
-            .notice
-            .as_ref()
-            .map(|n| (n.id, n.is_error || n.action.is_some()));
+        let notice = store.notice.as_ref().map(|n| (n.id, n.keep));
         match notice {
             Some((id, stays)) => {
                 self.notice.go(1.0, motion::SMOOTH);
-                // Problems and notices with a button stay until they are read.
+                // Problems, offers and progress stay until they are read or replaced.
                 self.hide_notice = (!stays).then(|| {
                     cx.spawn(async move |this, cx| {
                         cx.background_executor().timer(NOTICE_TIME).await;

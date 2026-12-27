@@ -210,7 +210,7 @@ impl TrainerView {
     /// Keeps an eye on osu! for as long as the screen exists.
     fn follow(window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
         cx.spawn_in(window, async move |this, cx| {
-            let mut watcher = Watcher::default();
+            let mut watcher = Watcher::new();
             loop {
                 let Ok(osu_dir) = this.update(cx, |this, cx| {
                     let library = &this.store.read(cx).library;

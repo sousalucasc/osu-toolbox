@@ -106,7 +106,10 @@ fn wine_command(proc_root: &Path, pid: u32, osu_exe: &Path, osz: &Path) -> io::R
 fn parse_environment(raw: &[u8]) -> Vec<(OsString, OsString)> {
     raw.split(|byte| *byte == 0)
         .filter_map(|entry| {
-            let at = entry.iter().position(|byte| *byte == b'=')?;
+            let at = entry
+                .iter()
+                .position(|byte| *byte == b'=')
+                .filter(|at| *at > 0)?;
             let (name, value) = entry.split_at(at);
             Some((
                 OsStr::from_bytes(name).to_owned(),
@@ -237,9 +240,11 @@ mod tests {
 
     #[test]
     fn wine_command_prefers_wineloader() {
+        let bin = tempfile::tempdir().unwrap();
+        std::fs::write(bin.path().join("wine"), "").unwrap();
         let root = fake_proc(
             b"WINELOADER=/opt/wine/bin/wine\0A=b\0",
-            Path::new("/x/wine-preloader"),
+            &bin.path().join("wine-preloader"),
         );
         assert_eq!(command_for(root.path()).get_program(), "/opt/wine/bin/wine");
     }
@@ -262,15 +267,26 @@ mod tests {
     }
 
     #[test]
-    fn wine_command_passes_the_process_environment() {
-        std::env::set_var("TOOLBOX_UNRELATED_VAR", "1");
-        let root = fake_proc(b"WINEPREFIX=/p/x\0", Path::new("/x/wine-preloader"));
+    fn wine_command_runs_with_only_the_process_environment() {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = tempfile::tempdir().unwrap();
+        let script = bin.path().join("fake-wine");
+        std::fs::write(&script, "#!/bin/sh\nexec /usr/bin/env\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let environ = format!("WINEPREFIX=/p/x\0WINELOADER={}\0", script.display());
+        let root = fake_proc(environ.as_bytes(), Path::new("/x/wine-preloader"));
+        let output = command_for(root.path()).output().unwrap();
+        let printed = String::from_utf8(output.stdout).unwrap();
+        assert!(printed.lines().any(|line| line == "WINEPREFIX=/p/x"));
+        // Cargo sets this for the tests, so the test itself has it.
+        assert!(std::env::var_os("CARGO_PKG_NAME").is_some());
+        assert!(!printed.contains("CARGO_PKG_NAME="));
+    }
+
+    #[test]
+    fn wine_command_passes_the_windows_paths() {
+        let root = fake_proc(b"A=b\0", Path::new("/x/wine-preloader"));
         let command = command_for(root.path());
-        let envs: Vec<_> = command.get_envs().collect();
-        assert!(envs.contains(&(OsStr::new("WINEPREFIX"), Some(OsStr::new("/p/x")))));
-        assert!(envs
-            .iter()
-            .all(|(name, _)| *name != "TOOLBOX_UNRELATED_VAR"));
         let args: Vec<_> = command.get_args().collect();
         assert_eq!(args, ["Z:\\g\\osu!\\osu!.exe", "Z:\\t\\a b.osz"]);
     }

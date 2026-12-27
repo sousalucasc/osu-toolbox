@@ -178,8 +178,18 @@ impl Toolbox {
             prompt: None,
         });
         cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = picked.await else {
-                return;
+            let paths = match picked.await {
+                Ok(Ok(Some(paths))) => paths,
+                Ok(Ok(None)) | Err(_) => return,
+                Ok(Err(_)) => {
+                    this.update(cx, |this, cx| {
+                        this.store.update(cx, |store, cx| {
+                            store.show_error("The folder picker didn't open.", None, cx)
+                        });
+                    })
+                    .ok();
+                    return;
+                }
             };
             let Some(dir) = paths.into_iter().next() else {
                 return;

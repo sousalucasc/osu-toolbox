@@ -33,8 +33,9 @@ pub struct Library {
 }
 
 impl Library {
-    fn load() -> Self {
-        match install::find() {
+    /// Loads `dir`, or the osu! folder found on this system.
+    fn load(dir: Option<PathBuf>) -> Self {
+        match dir.or_else(install::find) {
             Some(dir) => Self::load_from(dir, install::data_dir()),
             None => Self::default(),
         }
@@ -196,13 +197,18 @@ impl Store {
     }
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
+        self.load_library(None, cx);
+    }
+
+    /// Loads the library from `dir`, or from the folder found on this system.
+    fn load_library(&mut self, dir: Option<PathBuf>, cx: &mut Context<Self>) {
         if self.loading {
             return;
         }
         self.loading = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let library = cx.background_spawn(async { Library::load() }).await;
+            let library = cx.background_spawn(async { Library::load(dir) }).await;
             this.update(cx, |this, cx| {
                 if library.db_bytes != this.library.db_bytes {
                     // Going back would throw away what changed outside.
@@ -250,16 +256,16 @@ impl Store {
             return;
         }
         let mut settings = Settings::load_from(&self.settings_file);
-        settings.osu_dir = Some(dir);
+        settings.osu_dir = Some(dir.clone());
         if let Err(e) = settings.save_to(&self.settings_file) {
             self.show_error(format!("Could not remember the folder: {e}"), None, cx);
             return;
         }
         self.dismiss_notice(None, cx);
-        self.reload(cx);
+        self.load_library(Some(dir), cx);
     }
 
-    fn show_error(
+    pub fn show_error(
         &mut self,
         text: impl Into<String>,
         action: Option<NoticeAction>,
@@ -491,7 +497,11 @@ pub mod tests {
             store.notice = None;
             store.use_osu_dir(osu.0.clone(), cx);
             assert!(store.notice.is_none());
-            assert!(store.loading);
+        });
+        cx.run_until_parked();
+        store.read_with(cx, |store, _| {
+            assert!(!store.loading);
+            assert_eq!(store.library.osu_dir, Some(osu.0.clone()));
         });
         let saved = Settings::load_from(&osu.0.join("settings.json"));
         assert_eq!(saved.osu_dir, Some(osu.0.clone()));

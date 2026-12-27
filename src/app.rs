@@ -7,7 +7,7 @@ use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use crate::store::{Store, StoreEvent};
+use crate::store::{NoticeAction, Store, StoreEvent};
 use crate::ui::art::{Art, Size};
 use crate::ui::collections::CollectionsView;
 use crate::ui::details::Cover;
@@ -167,6 +167,30 @@ impl Toolbox {
 
     fn reload(&mut self, cx: &mut Context<Self>) {
         self.store.update(cx, |store, cx| store.reload(cx));
+    }
+
+    /// Asks for the osu! folder with the system's folder picker.
+    fn choose_osu_folder(&mut self, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else {
+                return;
+            };
+            let Some(dir) = paths.into_iter().next() else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                this.store
+                    .update(cx, |store, cx| store.use_osu_dir(dir, cx));
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn store_changed(&mut self, cx: &mut Context<Self>) {
@@ -420,6 +444,16 @@ impl Toolbox {
             .occlude()
             .child(icon(icon_name).size_4().flex_shrink_0().text_color(color))
             .child(div().min_w_0().child(notice.text))
+            .when(notice.action == Some(NoticeAction::ChooseOsuFolder), |el| {
+                el.child(
+                    Button::new("choose-osu-folder")
+                        .primary()
+                        .small()
+                        .label("Choose folder")
+                        .accessibility_label("Choose the osu! folder")
+                        .on_click(cx.listener(|this, _, _, cx| this.choose_osu_folder(cx))),
+                )
+            })
             .when(notice.can_undo, |el| {
                 el.child(
                     Button::new("undo")

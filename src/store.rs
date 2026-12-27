@@ -11,6 +11,7 @@ use crate::osu::collection_db::{self, Collection, Database, SaveError};
 use crate::osu::install;
 use crate::osu::osu_db::{self, Beatmap};
 use crate::osu::skin::{self, Skin};
+use crate::settings::{self, Settings};
 
 #[derive(Default, Clone)]
 pub struct Library {
@@ -35,13 +36,7 @@ impl Library {
     fn load() -> Self {
         match install::find() {
             Some(dir) => Self::load_from(dir, install::data_dir()),
-            None => Self {
-                errors: vec![
-                    "osu! stable was not found. Set the OSU_PATH environment variable to its folder."
-                        .into(),
-                ],
-                ..Self::default()
-            },
+            None => Self::default(),
         }
     }
 
@@ -158,6 +153,16 @@ pub struct Notice {
     pub text: String,
     pub is_error: bool,
     pub can_undo: bool,
+    /// A button next to the text.
+    pub action: Option<NoticeAction>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeAction {
+    ChooseOsuFolder,
+    // Shown by the updater, which comes later.
+    #[allow(dead_code)]
+    InstallUpdate,
 }
 
 pub struct Store {
@@ -169,6 +174,8 @@ pub struct Store {
     /// Earlier versions of `collection.db` from this session.
     undo: Vec<Vec<u8>>,
     notices: usize,
+    /// Where the chosen osu! folder is remembered.
+    settings_file: PathBuf,
 }
 
 impl EventEmitter<StoreEvent> for Store {}
@@ -182,6 +189,7 @@ impl Store {
             in_view: None,
             undo: Vec::new(),
             notices: 0,
+            settings_file: settings::settings_file(),
         };
         store.reload(cx);
         store
@@ -202,6 +210,13 @@ impl Store {
                 }
                 this.library = Arc::new(library);
                 this.loading = false;
+                if this.library.osu_dir.is_none() {
+                    this.show_error(
+                        "osu! stable wasn't found. Choose the folder that has osu!.exe.",
+                        Some(NoticeAction::ChooseOsuFolder),
+                        cx,
+                    );
+                }
                 cx.emit(StoreEvent::Loaded);
                 cx.notify();
             })
@@ -221,6 +236,45 @@ impl Store {
             self.notice = None;
             cx.notify();
         }
+    }
+
+    /// Remembers the osu! folder the player chose and loads it. A folder
+    /// without `osu!.exe` is refused and nothing is saved.
+    pub fn use_osu_dir(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        if !install::is_osu_dir(&dir) {
+            self.show_error(
+                "That folder has no osu!.exe. Choose the osu! folder.",
+                Some(NoticeAction::ChooseOsuFolder),
+                cx,
+            );
+            return;
+        }
+        let mut settings = Settings::load_from(&self.settings_file);
+        settings.osu_dir = Some(dir);
+        if let Err(e) = settings.save_to(&self.settings_file) {
+            self.show_error(format!("Could not remember the folder: {e}"), None, cx);
+            return;
+        }
+        self.dismiss_notice(None, cx);
+        self.reload(cx);
+    }
+
+    fn show_error(
+        &mut self,
+        text: impl Into<String>,
+        action: Option<NoticeAction>,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.notices;
+        self.notices += 1;
+        self.notice = Some(Notice {
+            id,
+            text: text.into(),
+            is_error: true,
+            can_undo: false,
+            action,
+        });
+        cx.notify();
     }
 
     /// Changes the collections and saves them right away. `done` is the
@@ -272,12 +326,14 @@ impl Store {
                 },
                 is_error: false,
                 can_undo: changed && can_undo,
+                action: None,
             },
             Err(text) => Notice {
                 id,
                 text,
                 is_error: true,
                 can_undo: false,
+                action: None,
             },
         });
         cx.notify();
@@ -331,7 +387,7 @@ pub mod tests {
 
     use gpui_kit::{AppContext, TestAppContext};
 
-    use super::{Collection, Database, Library, Store};
+    use super::{Collection, Database, Library, NoticeAction, Settings, Store};
 
     /// A folder with only a `collection.db`, removed at the end of the test.
     pub struct FakeOsu(pub PathBuf);
@@ -359,6 +415,7 @@ pub mod tests {
                 in_view: None,
                 undo: Vec::new(),
                 notices: 0,
+                settings_file: self.0.join("settings.json"),
             }
         }
 
@@ -410,5 +467,33 @@ pub mod tests {
             std::fs::read(osu.0.join("collection.db")).unwrap(),
             b"garbage"
         );
+    }
+
+    #[gpui_kit::test]
+    fn choosing_a_folder_without_osu_exe_keeps_the_error(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("no-exe");
+        let store = cx.new(|_| osu.store());
+        store.update(cx, |store, cx| {
+            store.use_osu_dir(osu.0.clone(), cx);
+            let notice = store.notice.as_ref().unwrap();
+            assert!(notice.is_error);
+            assert_eq!(notice.action, Some(NoticeAction::ChooseOsuFolder));
+        });
+        assert!(!osu.0.join("settings.json").exists());
+    }
+
+    #[gpui_kit::test]
+    fn choosing_a_valid_folder_saves_and_loads(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("with-exe");
+        std::fs::write(osu.0.join("osu!.exe"), b"").unwrap();
+        let store = cx.new(|_| osu.store());
+        store.update(cx, |store, cx| {
+            store.notice = None;
+            store.use_osu_dir(osu.0.clone(), cx);
+            assert!(store.notice.is_none());
+            assert!(store.loading);
+        });
+        let saved = Settings::load_from(&osu.0.join("settings.json"));
+        assert_eq!(saved.osu_dir, Some(osu.0.clone()));
     }
 }

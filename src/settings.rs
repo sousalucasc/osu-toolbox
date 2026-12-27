@@ -19,20 +19,14 @@ impl Settings {
         Self::load_from(&settings_file())
     }
 
-    // Nothing saves a picked folder yet: the folder picker comes next.
-    #[allow(dead_code)]
-    pub fn save(&self) -> std::io::Result<()> {
-        self.save_to(&settings_file())
-    }
-
-    fn load_from(file: &Path) -> Self {
+    pub fn load_from(file: &Path) -> Self {
         std::fs::read_to_string(file)
             .ok()
             .and_then(|json| serde_json::from_str(&json).ok())
             .unwrap_or_default()
     }
 
-    fn save_to(&self, file: &Path) -> std::io::Result<()> {
+    pub fn save_to(&self, file: &Path) -> std::io::Result<()> {
         if let Some(parent) = file.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -41,7 +35,8 @@ impl Settings {
     }
 }
 
-fn settings_file() -> PathBuf {
+/// Where the settings are kept.
+pub fn settings_file() -> PathBuf {
     platform::data_dir().join("settings.json")
 }
 

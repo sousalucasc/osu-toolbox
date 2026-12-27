@@ -11,6 +11,9 @@ use crate::osu::collection_db::{self, Collection, Database, SaveError};
 use crate::osu::install;
 use crate::osu::osu_db::{self, Beatmap};
 use crate::osu::skin::{self, Skin};
+use crate::platform;
+use crate::settings::{self, Settings};
+use crate::update::Release;
 
 #[derive(Default, Clone)]
 pub struct Library {
@@ -32,16 +35,11 @@ pub struct Library {
 }
 
 impl Library {
-    fn load() -> Self {
-        match install::find() {
-            Some(dir) => Self::load_from(dir, install::data_dir()),
-            None => Self {
-                errors: vec![
-                    "osu! stable was not found. Set the OSU_PATH environment variable to its folder."
-                        .into(),
-                ],
-                ..Self::default()
-            },
+    /// Loads `dir`, or the osu! folder found on this system.
+    fn load(dir: Option<PathBuf>) -> Self {
+        match dir.or_else(install::find) {
+            Some(dir) => Self::load_from(dir, platform::data_dir()),
+            None => Self::default(),
         }
     }
 
@@ -156,19 +154,51 @@ pub struct Notice {
     /// Different for each notice.
     pub id: usize,
     pub text: String,
-    pub is_error: bool,
+    pub kind: NoticeKind,
     pub can_undo: bool,
+    /// A button next to the text.
+    pub action: Option<NoticeAction>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeKind {
+    /// Something that worked, or news.
+    Info,
+    /// Something that takes a while.
+    Progress,
+    Error,
+}
+
+impl Notice {
+    /// Whether it stays until read or replaced, instead of hiding by itself.
+    /// Problems and progress do, and so does anything with a button to press.
+    pub fn stays_until_read(&self) -> bool {
+        match self.kind {
+            NoticeKind::Info => self.action.is_some(),
+            NoticeKind::Progress | NoticeKind::Error => true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeAction {
+    ChooseOsuFolder,
+    InstallUpdate,
 }
 
 pub struct Store {
     pub library: Arc<Library>,
     pub loading: bool,
     pub notice: Option<Notice>,
+    /// A newer release, shown as soon as no notice is in the way.
+    pub pending_update: Option<Release>,
     /// The `.osu` file of the beatmap being looked at.
     pub in_view: Option<PathBuf>,
     /// Earlier versions of `collection.db` from this session.
     undo: Vec<Vec<u8>>,
     notices: usize,
+    /// Where the chosen osu! folder is remembered.
+    settings_file: PathBuf,
 }
 
 impl EventEmitter<StoreEvent> for Store {}
@@ -179,22 +209,29 @@ impl Store {
             library: Arc::default(),
             loading: false,
             notice: None,
+            pending_update: None,
             in_view: None,
             undo: Vec::new(),
             notices: 0,
+            settings_file: settings::settings_file(),
         };
         store.reload(cx);
         store
     }
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
+        self.load_library(None, cx);
+    }
+
+    /// Loads the library from `dir`, or from the folder found on this system.
+    fn load_library(&mut self, dir: Option<PathBuf>, cx: &mut Context<Self>) {
         if self.loading {
             return;
         }
         self.loading = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let library = cx.background_spawn(async { Library::load() }).await;
+            let library = cx.background_spawn(async { Library::load(dir) }).await;
             this.update(cx, |this, cx| {
                 if library.db_bytes != this.library.db_bytes {
                     // Going back would throw away what changed outside.
@@ -202,6 +239,13 @@ impl Store {
                 }
                 this.library = Arc::new(library);
                 this.loading = false;
+                if this.library.osu_dir.is_none() {
+                    this.show_error(
+                        "osu! stable wasn't found. Choose the folder that has osu!.exe.",
+                        Some(NoticeAction::ChooseOsuFolder),
+                        cx,
+                    );
+                }
                 cx.emit(StoreEvent::Loaded);
                 cx.notify();
             })
@@ -215,12 +259,120 @@ impl Store {
         cx.notify();
     }
 
-    /// Hides the notice, or only that one if there is an `id`.
+    /// Hides the notice, or only that one if there is an `id`. A release that
+    /// is waiting is offered next, unless the notice hidden was that offer.
     pub fn dismiss_notice(&mut self, id: Option<usize>, cx: &mut Context<Self>) {
-        if id.is_none_or(|id| self.notice.as_ref().is_some_and(|n| n.id == id)) {
-            self.notice = None;
-            cx.notify();
+        let Some(notice) = &self.notice else {
+            return;
+        };
+        if id.is_some_and(|id| id != notice.id) {
+            return;
         }
+        if notice.action == Some(NoticeAction::InstallUpdate) {
+            self.pending_update = None;
+        }
+        self.notice = None;
+        self.offer_pending_update(cx);
+        cx.notify();
+    }
+
+    /// Remembers a newer release and offers it when nothing else is showing.
+    pub fn offer_update(&mut self, release: Release, cx: &mut Context<Self>) {
+        self.pending_update = Some(release);
+        self.offer_pending_update(cx);
+    }
+
+    fn offer_pending_update(&mut self, cx: &mut Context<Self>) {
+        if self.notice.is_some() {
+            return;
+        }
+        let Some(release) = &self.pending_update else {
+            return;
+        };
+        let text = format!("osu-toolbox {} is out.", release.version);
+        self.show_info(text, Some(NoticeAction::InstallUpdate), cx);
+    }
+
+    /// The release the player chose to install. It is not offered again.
+    pub fn take_pending_update(&mut self) -> Option<Release> {
+        self.pending_update.take()
+    }
+
+    /// Remembers the osu! folder the player chose and loads it. A folder
+    /// without `osu!.exe` is refused and nothing is saved.
+    pub fn use_osu_dir(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        if !install::is_osu_dir(&dir) {
+            self.show_error(
+                "That folder has no osu!.exe. Choose the osu! folder.",
+                Some(NoticeAction::ChooseOsuFolder),
+                cx,
+            );
+            return;
+        }
+        let mut settings = Settings::load_from(&self.settings_file);
+        settings.osu_dir = Some(dir.clone());
+        if let Err(e) = settings.save_to(&self.settings_file) {
+            self.show_error(format!("Could not remember the folder: {e}"), None, cx);
+            return;
+        }
+        self.dismiss_notice(None, cx);
+        self.load_library(Some(dir), cx);
+    }
+
+    /// A message that is not a problem, with a button if it has an `action`.
+    pub fn show_info(
+        &mut self,
+        text: impl Into<String>,
+        action: Option<NoticeAction>,
+        cx: &mut Context<Self>,
+    ) {
+        self.push_notice(NoticeKind::Info, text.into(), action, cx);
+    }
+
+    /// A message for something that takes a while. It stays until replaced.
+    pub fn show_progress(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
+        self.push_notice(NoticeKind::Progress, text.into(), None, cx);
+    }
+
+    pub fn show_error(
+        &mut self,
+        text: impl Into<String>,
+        action: Option<NoticeAction>,
+        cx: &mut Context<Self>,
+    ) {
+        self.push_notice(NoticeKind::Error, text.into(), action, cx);
+    }
+
+    /// Shows what went wrong with installing `release`, and keeps the release
+    /// to be offered again once the error is read.
+    pub fn show_update_failed(
+        &mut self,
+        text: impl Into<String>,
+        release: Release,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_error(text, None, cx);
+        self.offer_update(release, cx);
+    }
+
+    /// Replaces the notice. Every notice gets its own id.
+    fn push_notice(
+        &mut self,
+        kind: NoticeKind,
+        text: String,
+        action: Option<NoticeAction>,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.notices;
+        self.notices += 1;
+        self.notice = Some(Notice {
+            id,
+            text,
+            kind,
+            can_undo: false,
+            action,
+        });
+        cx.notify();
     }
 
     /// Changes the collections and saves them right away. `done` is the
@@ -260,28 +412,27 @@ impl Store {
         cx: &mut Context<Self>,
     ) -> bool {
         let ok = result.is_ok();
-        let id = self.notices;
-        self.notices += 1;
-        self.notice = Some(match result {
-            Ok(changed) => Notice {
-                id,
-                text: if changed {
+        match result {
+            Ok(changed) => {
+                let text = if changed {
                     done
                 } else {
                     "Nothing to change".into()
-                },
-                is_error: false,
-                can_undo: changed && can_undo,
-            },
-            Err(text) => Notice {
-                id,
-                text,
-                is_error: true,
-                can_undo: false,
-            },
-        });
-        cx.notify();
+                };
+                self.push_notice(NoticeKind::Info, text, None, cx);
+                if changed && can_undo {
+                    self.allow_undo_of_notice();
+                }
+            }
+            Err(text) => self.push_notice(NoticeKind::Error, text, None, cx),
+        }
         ok
+    }
+
+    fn allow_undo_of_notice(&mut self) {
+        if let Some(notice) = &mut self.notice {
+            notice.can_undo = true;
+        }
     }
 
     /// Writes `collection.db`. `Ok(false)` means it already was like that.
@@ -331,7 +482,8 @@ pub mod tests {
 
     use gpui_kit::{AppContext, TestAppContext};
 
-    use super::{Collection, Database, Library, Store};
+    use super::{Collection, Database, Library, NoticeAction, NoticeKind, Settings, Store};
+    use crate::update::Release;
 
     /// A folder with only a `collection.db`, removed at the end of the test.
     pub struct FakeOsu(pub PathBuf);
@@ -356,9 +508,11 @@ pub mod tests {
                 library: Arc::new(Library::load_from(self.0.clone(), self.0.join("data"))),
                 loading: false,
                 notice: None,
+                pending_update: None,
                 in_view: None,
                 undo: Vec::new(),
                 notices: 0,
+                settings_file: self.0.join("settings.json"),
             }
         }
 
@@ -404,11 +558,122 @@ pub mod tests {
         store.update(cx, |store, cx| {
             assert!(!store.library.errors.is_empty());
             assert!(!store.edit_collections("done", |c| c.clear(), cx));
-            assert!(store.notice.as_ref().unwrap().is_error);
+            assert_eq!(store.notice.as_ref().unwrap().kind, NoticeKind::Error);
         });
         assert_eq!(
             std::fs::read(osu.0.join("collection.db")).unwrap(),
             b"garbage"
         );
+    }
+
+    #[gpui_kit::test]
+    fn choosing_a_folder_without_osu_exe_keeps_the_error(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("no-exe");
+        let store = cx.new(|_| osu.store());
+        store.update(cx, |store, cx| {
+            store.use_osu_dir(osu.0.clone(), cx);
+            let notice = store.notice.as_ref().unwrap();
+            assert_eq!(notice.kind, NoticeKind::Error);
+            assert_eq!(notice.action, Some(NoticeAction::ChooseOsuFolder));
+        });
+        assert!(!osu.0.join("settings.json").exists());
+    }
+
+    fn newer_release() -> Release {
+        Release {
+            version: "v9.9.9".into(),
+            assets: Vec::new(),
+        }
+    }
+
+    #[gpui_kit::test]
+    fn an_update_offer_waits_for_the_error_in_the_way(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("offer");
+        let store = cx.new(|_| osu.store());
+        store.update(cx, |store, cx| {
+            store.show_error(
+                "osu! stable wasn't found.",
+                Some(NoticeAction::ChooseOsuFolder),
+                cx,
+            );
+            let error_id = store.notice.as_ref().unwrap().id;
+
+            store.offer_update(newer_release(), cx);
+            let notice = store.notice.as_ref().unwrap();
+            assert_eq!(notice.id, error_id);
+            assert_eq!(notice.action, Some(NoticeAction::ChooseOsuFolder));
+
+            store.dismiss_notice(Some(error_id), cx);
+            let notice = store.notice.as_ref().unwrap();
+            assert_eq!(notice.action, Some(NoticeAction::InstallUpdate));
+            assert_eq!(notice.text, "osu-toolbox v9.9.9 is out.");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_dismissed_update_offer_does_not_come_back(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("offer-dismissed");
+        let store = cx.new(|_| osu.store());
+        store.update(cx, |store, cx| {
+            store.offer_update(newer_release(), cx);
+            store.dismiss_notice(None, cx);
+            assert!(store.notice.is_none());
+            assert!(store.pending_update.is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_failed_install_offers_the_update_again_after_the_error(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("offer-retry");
+        let store = cx.new(|_| osu.store());
+        store.update(cx, |store, cx| {
+            store.offer_update(newer_release(), cx);
+            let release = store.take_pending_update().unwrap();
+            store.show_progress("Updating...", cx);
+
+            store.show_update_failed("The update failed.", release, cx);
+            let error = store.notice.as_ref().unwrap();
+            assert_eq!(error.kind, NoticeKind::Error);
+
+            let error_id = error.id;
+            store.dismiss_notice(Some(error_id), cx);
+            let notice = store.notice.as_ref().unwrap();
+            assert_eq!(notice.action, Some(NoticeAction::InstallUpdate));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn only_problems_progress_and_buttons_stay_until_read(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("stays");
+        let store = cx.new(|_| osu.store());
+        store.update(cx, |store, cx| {
+            store.show_info("Done", None, cx);
+            assert!(!store.notice.as_ref().unwrap().stays_until_read());
+            store.show_info("Out now", Some(NoticeAction::InstallUpdate), cx);
+            assert!(store.notice.as_ref().unwrap().stays_until_read());
+            store.show_progress("Working", cx);
+            assert!(store.notice.as_ref().unwrap().stays_until_read());
+            store.show_error("Broke", None, cx);
+            assert!(store.notice.as_ref().unwrap().stays_until_read());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn choosing_a_valid_folder_saves_and_loads(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("with-exe");
+        std::fs::write(osu.0.join("osu!.exe"), b"").unwrap();
+        let store = cx.new(|_| osu.store());
+        store.update(cx, |store, cx| {
+            store.notice = None;
+            store.use_osu_dir(osu.0.clone(), cx);
+            assert!(store.notice.is_none());
+        });
+        cx.run_until_parked();
+        store.read_with(cx, |store, _| {
+            assert!(!store.loading);
+            assert_eq!(store.library.osu_dir, Some(osu.0.clone()));
+        });
+        let saved = Settings::load_from(&osu.0.join("settings.json"));
+        assert_eq!(saved.osu_dir, Some(osu.0.clone()));
     }
 }

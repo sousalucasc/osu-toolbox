@@ -316,14 +316,19 @@ pub fn retune(source: &str, changes: &Changes, version: &str) -> String {
     out
 }
 
+/// What `create` made.
+#[derive(Debug)]
+pub struct Made {
+    /// The new difficulty.
+    pub map: PathBuf,
+    /// File name of the song at the new speed, even when another difficulty
+    /// had already made it. `None` when the speed is the same.
+    pub song: Option<String>,
+}
+
 /// Creates the difficulty in the folder `into`, and the song too when the speed
 /// is different. Never makes what is already next to the original.
-pub fn create(
-    original: &Path,
-    into: &Path,
-    changes: &Changes,
-    version: &str,
-) -> io::Result<PathBuf> {
+pub fn create(original: &Path, into: &Path, changes: &Changes, version: &str) -> io::Result<Made> {
     let source = std::fs::read_to_string(original)?;
     if !source.contains("[Difficulty]") || !source.contains("[Metadata]") {
         return Err(invalid("the beatmap file is incomplete"));
@@ -350,7 +355,11 @@ pub fn create(
         // Nothing uses it.
         let _ = std::fs::remove_file(song);
     }
-    written.map(|()| path)
+    written?;
+    let song = audio(&source)
+        .filter(|_| changes.needs_song())
+        .map(|name| changes.song(name));
+    Ok(Made { map: path, song })
 }
 
 /// Creates the song at the new speed, unless another difficulty already has.
@@ -404,7 +413,7 @@ pub fn safe_file_name(name: &str) -> String {
 }
 
 /// Name of the song.
-fn audio(source: &str) -> Option<&str> {
+pub fn audio(source: &str) -> Option<&str> {
     source
         .lines()
         .take_while(|line| !line.starts_with("[HitObjects]"))
@@ -533,7 +542,9 @@ mod tests {
         let original = dir.join("A - B (C) [Insane].osu");
         std::fs::write(&original, MAP).unwrap();
 
-        let path = create(&original, &dir, &changed(), "Insane: AR9.5?").unwrap();
+        let path = create(&original, &dir, &changed(), "Insane: AR9.5?")
+            .unwrap()
+            .map;
         assert_eq!(path.file_name().unwrap(), "A - B (C) [Insane AR9.5].osu");
         let again = create(&original, &dir, &changed(), "Insane: AR9.5?").unwrap_err();
         assert_eq!(again.kind(), io::ErrorKind::AlreadyExists);
@@ -648,7 +659,9 @@ mod tests {
         assert_eq!(files(), 1);
 
         std::fs::write(dir.join("a.ogg"), crate::osu::audio::tests::clicks()).unwrap();
-        let path = create(&original, &dir, &changes, &version).unwrap();
+        let made = create(&original, &dir, &changes, &version).unwrap();
+        assert_eq!(made.song.as_deref(), Some("a.ogg (1.25x).ogg"));
+        let path = made.map;
         let new = std::fs::read_to_string(path).unwrap();
         assert!(new.contains("AudioFilename: a.ogg (1.25x).ogg\r\n"));
         assert!(new.contains("\r\n256,192,800,1,0\r\n"), "{new}");

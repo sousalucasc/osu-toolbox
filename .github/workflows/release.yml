@@ -1,5 +1,6 @@
-# Pushing a tag such as v0.1.0 tests and builds the app, then publishes it. The
-# text of the release is the message of the tag.
+# Pushing a tag such as v0.1.0 builds the app for Windows and Linux (build.yml), then
+# publishes it. The text of the release is the message of the tag. The tests
+# run on every pull request, so they don't run again here.
 name: Release
 
 on:
@@ -7,34 +8,44 @@ on:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  TAG: ${{ github.ref_name }}
 
 jobs:
-  release:
-    runs-on: windows-latest
-    defaults:
-      run:
-        shell: bash
-    env:
-      GH_TOKEN: ${{ github.token }}
-      TAG: ${{ github.ref_name }}
+  check-version:
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
       - name: Check the version
         run: grep -qx "version = \"${TAG#v}\"" Cargo.toml
-      - name: Update Rust
-        run: rustup update stable --no-self-update && rustup default stable
-      - name: Test
-        run: cargo test --locked
-      - name: Build
-        run: cargo build --release --locked
-      - name: List the licenses
-        run: python scripts/licenses.py THIRD-PARTY-LICENSES.txt
+
+  build:
+    needs: check-version
+    uses: ./.github/workflows/build.yml
+
+  publish:
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
       - name: Publish
         run: |
           # The checkout leaves out the message of the tag.
           git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
           git tag -l --format='%(contents:body)' "$TAG" > notes.md
-          cp target/release/osu-toolbox.exe .
-          gh release create "$TAG" osu-toolbox.exe THIRD-PARTY-LICENSES.txt \
-            --verify-tag --title "osu-toolbox ${TAG#v}" --notes-file notes.md
+          cd dist
+          # The app checks downloads against this file.
+          sha256sum osu-toolbox.exe osu-toolbox-x86_64.AppImage > SHA256SUMS
+          gh release create "$TAG" osu-toolbox.exe osu-toolbox-x86_64.AppImage \
+            osu-toolbox-x86_64.AppImage.zsync SHA256SUMS THIRD-PARTY-LICENSES.txt \
+            --verify-tag --title "osu-toolbox ${TAG#v}" --notes-file ../notes.md

@@ -7,7 +7,8 @@ use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use crate::store::{Store, StoreEvent};
+use crate::platform;
+use crate::store::{NoticeAction, NoticeKind, Store, StoreEvent};
 use crate::ui::art::{Art, Size};
 use crate::ui::collections::CollectionsView;
 use crate::ui::details::Cover;
@@ -17,6 +18,7 @@ use crate::ui::motion::{self, Tween};
 use crate::ui::skins::SkinsView;
 use crate::ui::trainer::TrainerView;
 use crate::ui::{self, icon, slant, thousands};
+use crate::update::{self, SharedReleases};
 
 const TAB_WIDTH: f32 = 150.0;
 /// How long good news stays on screen.
@@ -109,11 +111,13 @@ pub struct Toolbox {
     enter: Tween,
     notice: Tween,
     hide_notice: Option<Task<()>>,
+    /// Where new releases come from, for checking and for installing.
+    releases: SharedReleases,
     _subscriptions: Vec<Subscription>,
 }
 
 impl Toolbox {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(releases: SharedReleases, window: &mut Window, cx: &mut Context<Self>) -> Self {
         motion::init(cx);
         let store = cx.new(Store::new);
         let art = cx.new(|_| Art::default());
@@ -121,7 +125,7 @@ impl Toolbox {
         home.focus(window, cx);
         let section = Section::Collections;
         ui::apply_theme(section.hue(), cx);
-        Self {
+        let mut toolbox = Self {
             section,
             collections: cx.new(|cx| {
                 CollectionsView::new(store.clone(), art.clone(), home.clone(), window, cx)
@@ -147,7 +151,13 @@ impl Toolbox {
             enter: Tween::between(0.0, 1.0, motion::SMOOTH),
             notice: Tween::at(0.0),
             hide_notice: None,
+            releases,
+        };
+        // Development builds are never behind a release.
+        if !cfg!(debug_assertions) {
+            toolbox.check_for_update(cx);
         }
+        toolbox
     }
 
     fn show(&mut self, section: Section, cx: &mut Context<Self>) {
@@ -169,15 +179,108 @@ impl Toolbox {
         self.store.update(cx, |store, cx| store.reload(cx));
     }
 
+    /// Asks for the osu! folder with the system's folder picker.
+    fn choose_osu_folder(&mut self, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            let paths = match picked.await {
+                Ok(Ok(Some(paths))) => paths,
+                Ok(Ok(None)) | Err(_) => return,
+                Ok(Err(_)) => {
+                    this.update(cx, |this, cx| {
+                        this.store.update(cx, |store, cx| {
+                            store.show_error("The folder picker didn't open.", None, cx)
+                        });
+                    })
+                    .ok();
+                    return;
+                }
+            };
+            let Some(dir) = paths.into_iter().next() else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                this.store
+                    .update(cx, |store, cx| store.use_osu_dir(dir, cx));
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Looks for a newer release without holding up the window. Errors are
+    /// silent: being offline is no reason to bother anyone.
+    fn check_for_update(&mut self, cx: &mut Context<Self>) {
+        if platform::update_target().is_none() {
+            return;
+        }
+        let releases = self.releases.clone();
+        cx.spawn(async move |this, cx| {
+            let release = cx
+                .background_spawn(async move { update::newer_release(releases.as_ref()) })
+                .await;
+            let Some(release) = release else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                this.store
+                    .update(cx, |store, cx| store.offer_update(release, cx));
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Downloads and installs the release that was offered, then opens the
+    /// new app and closes this one.
+    fn install_update(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = platform::update_target() else {
+            return;
+        };
+        let Some(release) = self
+            .store
+            .update(cx, |store, _| store.take_pending_update())
+        else {
+            return;
+        };
+        self.store
+            .update(cx, |store, cx| store.show_progress("Updating...", cx));
+        let releases = self.releases.clone();
+        cx.spawn(async move |this, cx| {
+            let release_for_retry = release.clone();
+            let result = cx
+                .background_spawn(async move {
+                    update::install(releases.as_ref(), &release, &target)?;
+                    update::restart(&target)
+                })
+                .await;
+            this.update(cx, |this, cx| match result {
+                Ok(()) => cx.quit(),
+                Err(error) => this.store.update(cx, |store, cx| {
+                    store.show_update_failed(error.to_string(), release_for_retry, cx)
+                }),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn store_changed(&mut self, cx: &mut Context<Self>) {
         let store = self.store.read(cx);
         self.backdrop.set(store.in_view.clone());
-        let notice = store.notice.as_ref().map(|n| (n.id, n.is_error));
+        let notice = store
+            .notice
+            .as_ref()
+            .map(|notice| (notice.id, notice.stays_until_read()));
         match notice {
-            Some((id, is_error)) => {
+            Some((id, stays_until_read)) => {
                 self.notice.go(1.0, motion::SMOOTH);
-                // Problems stay until they are read.
-                self.hide_notice = (!is_error).then(|| {
+                self.hide_notice = (!stays_until_read).then(|| {
                     cx.spawn(async move |this, cx| {
                         cx.background_executor().timer(NOTICE_TIME).await;
                         this.update(cx, |this, cx| {
@@ -400,7 +503,7 @@ impl Toolbox {
         let notice = self.store.read(cx).notice.clone()?;
         let shown = self.notice.animate(window);
         let theme = cx.theme();
-        let (icon_name, color) = if notice.is_error {
+        let (icon_name, color) = if notice.kind == NoticeKind::Error {
             ("triangle-alert", theme.danger)
         } else {
             ("check", theme.primary)
@@ -420,6 +523,26 @@ impl Toolbox {
             .occlude()
             .child(icon(icon_name).size_4().flex_shrink_0().text_color(color))
             .child(div().min_w_0().child(notice.text))
+            .when(notice.action == Some(NoticeAction::ChooseOsuFolder), |el| {
+                el.child(
+                    Button::new("choose-osu-folder")
+                        .primary()
+                        .small()
+                        .label("Choose folder")
+                        .accessibility_label("Choose the osu! folder")
+                        .on_click(cx.listener(|this, _, _, cx| this.choose_osu_folder(cx))),
+                )
+            })
+            .when(notice.action == Some(NoticeAction::InstallUpdate), |el| {
+                el.child(
+                    Button::new("install-update")
+                        .primary()
+                        .small()
+                        .label("Update")
+                        .accessibility_label("Update osu-toolbox")
+                        .on_click(cx.listener(|this, _, _, cx| this.install_update(cx))),
+                )
+            })
             .when(notice.can_undo, |el| {
                 el.child(
                     Button::new("undo")

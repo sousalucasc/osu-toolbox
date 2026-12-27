@@ -7,9 +7,10 @@
 [![Release](https://img.shields.io/github/v/release/sousalucasc/osu-toolbox?style=flat-square&color=ff66ab&label=release)](https://github.com/sousalucasc/osu-toolbox/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/sousalucasc/osu-toolbox/total?style=flat-square&color=66ccff)](https://github.com/sousalucasc/osu-toolbox/releases)
 ![Windows 10 and 11](https://img.shields.io/badge/Windows-10%20%7C%2011-ffcc66?style=flat-square)
+![Linux](https://img.shields.io/badge/Linux-AppImage-66ff99?style=flat-square)
 ![Made with Rust](https://img.shields.io/badge/made%20with-Rust-a366ff?style=flat-square)
 
-[**Download**](https://github.com/sousalucasc/osu-toolbox/releases/latest/download/osu-toolbox.exe) ·
+[**Download**](https://github.com/sousalucasc/osu-toolbox/releases/latest) ·
 [Collections](#collections) ·
 [Downloads](#downloads) ·
 [Trainer](#trainer) ·
@@ -21,13 +22,24 @@
 
 ## Getting started
 
+**Windows**
+
 1. Download [`osu-toolbox.exe`](https://github.com/sousalucasc/osu-toolbox/releases/latest/download/osu-toolbox.exe).
 2. Open it. There is nothing to install, and it finds your osu! folder on its own.
 
 > [!NOTE]
 > The app is not signed, so Windows may say it protected your PC. Click **More info**, then **Run anyway**.
 
-It works with **osu! stable** on 64-bit Windows 10 and 11. osu!lazer is not supported.
+**Linux**
+
+1. Download [`osu-toolbox-x86_64.AppImage`](https://github.com/sousalucasc/osu-toolbox/releases/latest/download/osu-toolbox-x86_64.AppImage).
+2. Make it runnable with `chmod +x osu-toolbox-x86_64.AppImage`, then open it.
+
+It works with **osu! stable** on 64-bit Windows 10 and 11, and on Linux with osu! running under Wine ([osu-winello](https://github.com/NelloKudo/osu-winello) is tested). osu!lazer is not supported.
+
+On Linux, start osu! from its own folder (osu-winello already does), so the app can tell which install is open.
+
+The app updates itself, and the AppImage also works with AppImage update tools.
 
 ## Collections
 
@@ -95,13 +107,13 @@ No, it only works with your beatmaps, collections and skins. To know which beatm
 Set the `OSU_PATH` environment variable to the folder that has `osu!.exe`, then open the app again.
 
 **Where are the backups of my collections?**
-In `%LOCALAPPDATA%\osu-toolbox\collection-backups`. The last 50 are kept.
+On Windows, in `%LOCALAPPDATA%\osu-toolbox\collection-backups`. On Linux, in `~/.local/share/osu-toolbox/collection-backups`. The last 50 are kept.
 
 ## Building
 
-You need [Rust](https://rustup.rs) and the C++ build tools from Visual Studio.
+You need [Rust](https://rustup.rs). On Windows, also the C++ build tools from Visual Studio. On Linux, the development packages for ALSA, xkbcommon, Wayland, XCB and fontconfig (on Debian and Ubuntu: `libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev pkg-config`).
 
-```powershell
+```sh
 git clone https://github.com/sousalucasc/osu-toolbox
 cd osu-toolbox
 cargo run --release

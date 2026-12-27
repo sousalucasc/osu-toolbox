@@ -18,7 +18,7 @@ use crate::download::queue::{self, Job, Queue, State};
 use crate::download::server::Server;
 use crate::links::{self, MapLink};
 use crate::osu::collection_db::{free_name, Collection};
-use crate::osu::install;
+use crate::platform;
 use crate::store::{Store, StoreEvent};
 
 /// Where the beatmaps of pasted links go besides the Songs folder.
@@ -68,7 +68,7 @@ impl DownloadsView {
                 cx.notify();
             }),
             store,
-            finder: Finder::new(&install::data_dir()),
+            finder: Finder::new(&platform::data_dir()),
             queue: Queue::default(),
             destination: Destination::None,
             to_collect: Vec::new(),

@@ -1,0 +1,38 @@
+# Builds the exe and the AppImage on pull requests that touch the packaging, so
+# a release doesn't find the problems first.
+name: Package
+
+on:
+  pull_request:
+    paths:
+      - packaging/**
+      - .github/workflows/**
+      - Cargo.toml
+      - Cargo.lock
+      - crates/**/Cargo.toml
+  workflow_dispatch:
+
+concurrency:
+  group: package-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    uses: ./.github/workflows/build.yml
+
+  check-update-info:
+    needs: build
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux
+      - name: Check the update information
+        run: |
+          expected='gh-releases-zsync|sousalucasc|osu-toolbox|latest|osu-toolbox-x86_64.AppImage.zsync'
+          # Read from the file, since running it needs FUSE and a display.
+          actual="$(objcopy --dump-section .upd_info=/dev/stdout osu-toolbox-x86_64.AppImage /dev/null | tr -d '\0')"
+          test "$actual" = "$expected"

@@ -1,11 +1,22 @@
 # Checks every pull request on Windows and on Linux.
 name: CI
 
+# Main isn't checked again after a merge: the pull request already was. The
+# weekly run on main only keeps a build cache that every pull request can use
+# (a cache saved by a pull request is only usable by that pull request).
 on:
-  push:
-    branches: [main]
   pull_request:
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+  schedule:
+    - cron: "0 6 * * 1"
   workflow_dispatch:
+
+env:
+  # Nobody debugs a CI build, and debug info makes linking and the cache slow.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_TERM_COLOR: always
 
 concurrency:
   group: ci-${{ github.ref }}

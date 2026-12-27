@@ -88,7 +88,10 @@ pub fn send_to_osu(pid: u32, osu_dir: &Path, osz: &Path) -> io::Result<()> {
 /// its environment (so the same prefix) and its Wine.
 fn wine_command(proc_root: &Path, pid: u32, osu_exe: &Path, osz: &Path) -> io::Result<Command> {
     let process = proc_root.join(pid.to_string());
-    let environment = parse_environment(&std::fs::read(process.join("environ"))?);
+    let environment = parse_environment(&std::fs::read(process.join("environ"))?)
+        .into_iter()
+        .filter(|(name, _)| !is_private_to_the_process(name))
+        .collect::<Vec<_>>();
     let wine = wine_program(&environment, &process.join("exe"));
     let mut command = Command::new(wine);
     command
@@ -97,6 +100,13 @@ fn wine_command(proc_root: &Path, pid: u32, osu_exe: &Path, osz: &Path) -> io::R
         .arg(windows_path(osu_exe))
         .arg(windows_path(osz));
     Ok(command)
+}
+
+/// Wine hands each process an open connection to its server through
+/// `WINESERVERSOCKET`. The number only means something inside that process, so
+/// a new Wine given it fails with "Bad server socket" instead of connecting.
+fn is_private_to_the_process(name: &OsStr) -> bool {
+    name == "WINESERVERSOCKET"
 }
 
 /// Splits what `/proc/<pid>/environ` holds: `NAME=value` entries ending in NUL.
@@ -322,6 +332,24 @@ mod tests {
         // Cargo sets this for the tests, so the test itself has it.
         assert!(std::env::var_os("CARGO_PKG_NAME").is_some());
         assert!(!printed.contains("CARGO_PKG_NAME="));
+    }
+
+    #[test]
+    fn wine_command_leaves_out_the_server_socket_of_osu() {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = tempfile::tempdir().unwrap();
+        let script = bin.path().join("fake-wine");
+        std::fs::write(&script, "#!/bin/sh\nexec /usr/bin/env\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let environ = format!(
+            "WINEPREFIX=/p/x\0WINESERVERSOCKET=14\0WINELOADER={}\0",
+            script.display()
+        );
+        let root = fake_proc(environ.as_bytes(), Path::new("/x/wine-preloader"));
+        let output = command_for(root.path()).output().unwrap();
+        let printed = String::from_utf8(output.stdout).unwrap();
+        assert!(printed.lines().any(|line| line == "WINEPREFIX=/p/x"));
+        assert!(!printed.contains("WINESERVERSOCKET="));
     }
 
     #[test]

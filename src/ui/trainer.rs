@@ -4,11 +4,13 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants};
+use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariant, ButtonVariants};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Selectable, Sizable};
+use gpui_kit::component::{
+    h_flex, v_flex, ActiveTheme, Disableable, Selectable, Sizable, WindowExt,
+};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
@@ -19,9 +21,11 @@ use super::{duration, empty, icon, number, panel, star_pill};
 use crate::osu::beatmap_file::{self, ar_at_rate, od_at_rate, Changes, Difficulty, DT};
 use crate::osu::import::{self, Created};
 use crate::osu::live::{Live, Picked, Watcher};
+use crate::osu::made_songs::{self, Leftover, Moved};
 use crate::osu::osu_db::Beatmap;
 use crate::osu::remix::Mirror;
 use crate::store::{Store, StoreEvent};
+use crate::trash::SystemTrash;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Setting {
@@ -119,6 +123,10 @@ pub struct TrainerView {
     /// A beatmap was sent here, so what osu! has now must not replace it.
     keep_chosen: bool,
     open_task: Option<Task<()>>,
+    /// Looking for leftover songs, then moving the chosen ones to the trash.
+    cleanup_task: Option<Task<()>>,
+    /// Whether it is still looking, which is when the button waits.
+    searching: bool,
     _follow: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -202,6 +210,8 @@ impl TrainerView {
             picked: None,
             keep_chosen: false,
             open_task: None,
+            cleanup_task: None,
+            searching: false,
             _follow: Self::follow(window, cx),
             _subscriptions: subscriptions,
         }
@@ -261,6 +271,94 @@ impl TrainerView {
         self.keep_chosen = false;
         self.open_task = None;
         cx.notify();
+    }
+
+    /// Looks for songs no difficulty uses anymore, and asks what to do with them.
+    fn clean_up_songs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.searching = true;
+        self.cleanup_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let found = cx
+                .background_spawn(async { made_songs::search(&made_songs::record_file()) })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                this.searching = false;
+                this.cleanup_task = None;
+                this.ask_to_clean_up(found, window, cx);
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    fn ask_to_clean_up(
+        &mut self,
+        found: Vec<Leftover>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if found.is_empty() {
+            window.open_alert_dialog(cx, |alert, _, _| {
+                alert
+                    .title("No leftover songs")
+                    .description("Every song the toolbox made is still used by a difficulty.")
+            });
+            return;
+        }
+        let view = cx.entity();
+        window.open_alert_dialog(cx, move |alert, _, cx| {
+            let view = view.clone();
+            let chosen = found.clone();
+            let total: u64 = found.iter().map(|song| song.bytes).sum();
+            let ok_text = format!(
+                "Move {} to trash · {}",
+                count_songs(found.len()),
+                megabytes(total)
+            );
+            alert
+                .confirm()
+                .title("Clean up songs")
+                .description(format!(
+                    "{} no difficulty uses anymore.",
+                    count_songs(found.len())
+                ))
+                .child(leftover_list(&found, cx))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("They go to the trash, so you can get them back."),
+                )
+                .cancel_text("Cancel")
+                .ok_text(ok_text)
+                .ok_variant(ButtonVariant::Danger)
+                .on_ok(move |_, _, cx| {
+                    let chosen = chosen.clone();
+                    view.update(cx, |this, cx| this.move_to_trash(chosen, cx));
+                    true
+                })
+        });
+    }
+
+    fn move_to_trash(&mut self, chosen: Vec<Leftover>, cx: &mut Context<Self>) {
+        let store = self.store.clone();
+        let paths = chosen
+            .iter()
+            .map(|song| song.path.clone())
+            .collect::<Vec<_>>();
+        self.cleanup_task = Some(cx.spawn(async move |this, cx| {
+            let moved = cx
+                .background_spawn(async move {
+                    made_songs::move_to_trash(&made_songs::record_file(), &paths, &SystemTrash)
+                })
+                .await;
+            let (text, all_moved) = trashed_message(&moved, &chosen);
+            store.update(cx, |store, cx| match all_moved {
+                true => store.show_info(text, None, cx),
+                false => store.show_error(text, None, cx),
+            });
+            this.update(cx, |this, _| this.cleanup_task = None).ok();
+        }));
     }
 
     fn seen(&mut self, live: Live, window: &mut Window, cx: &mut Context<Self>) {
@@ -507,7 +605,15 @@ impl TrainerView {
             let created = cx
                 .background_spawn(async move {
                     let osu_dir = library.osu_dir.as_deref();
-                    import::create(osu_dir, &library.songs_dir, &original, &changes, &name)
+                    let record = made_songs::record_file();
+                    import::create(
+                        osu_dir,
+                        &library.songs_dir,
+                        &original,
+                        &changes,
+                        &name,
+                        &record,
+                    )
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -537,6 +643,22 @@ impl TrainerView {
             .ok();
         }));
         cx.notify();
+    }
+
+    fn render_clean_up(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let label = if self.searching {
+            "Searching…"
+        } else {
+            "Clean up songs"
+        };
+        Button::new("clean-up-songs")
+            .ghost()
+            .small()
+            .icon(icon("trash"))
+            .label(label)
+            .loading(self.searching)
+            .disabled(self.searching)
+            .on_click(cx.listener(|this, _, window, cx| this.clean_up_songs(window, cx)))
     }
 
     fn render_follow(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -573,7 +695,8 @@ impl TrainerView {
                         .text_xs()
                         .text_color(theme.muted_foreground)
                         .child(note),
-                ),
+                )
+                .child(self.render_clean_up(cx)),
         )
     }
 
@@ -945,6 +1068,89 @@ fn new_value(old: Option<String>, value: String, cx: &App) -> Div {
         )
 }
 
+/// "1 song", "3 songs".
+fn count_songs(count: usize) -> String {
+    match count {
+        1 => "1 song".to_owned(),
+        _ => format!("{count} songs"),
+    }
+}
+
+/// Size in MB with one decimal, such as "0.4 MB".
+fn megabytes(bytes: u64) -> String {
+    format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+}
+
+/// What to tell the player, and whether every song moved.
+fn trashed_message(result: &Moved, chosen: &[Leftover]) -> (String, bool) {
+    let moved_bytes: u64 = chosen
+        .iter()
+        .filter(|song| result.moved.contains(&song.path))
+        .map(|song| song.bytes)
+        .sum();
+    if result.failed.is_empty() {
+        let text = format!(
+            "Moved {} to the trash ({})",
+            count_songs(result.moved.len()),
+            megabytes(moved_bytes)
+        );
+        return (text, true);
+    }
+    let names: Vec<String> = result
+        .failed
+        .iter()
+        .map(|(path, _)| {
+            path.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    let text = format!(
+        "Moved {}. {} couldn't be moved: {}",
+        count_songs(result.moved.len()),
+        result.failed.len(),
+        names.join(", ")
+    );
+    (text, false)
+}
+
+/// The leftover songs: the beatmap title and file name, and the size.
+fn leftover_list(found: &[Leftover], cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
+    let rows = found.iter().enumerate().map(|(ix, song)| {
+        h_flex()
+            .id(("leftover", ix))
+            .gap_3()
+            .py_1()
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().truncate().child(song.title.clone()))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(song.file_name.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child(megabytes(song.bytes)),
+            )
+    });
+    v_flex()
+        .id("leftover-list")
+        .max_h(px(260.))
+        .overflow_y_scroll()
+        .children(rows)
+}
+
 impl Render for TrainerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let editor = self.render_editor(window, cx);
@@ -978,6 +1184,7 @@ mod tests {
 
     use gpui_kit::{AppContext, Entity, TestAppContext, VisualTestContext};
 
+    use super::{count_songs, megabytes, trashed_message, Leftover, Moved};
     use super::{
         Art, Beatmap, Changes, Live, Mirror, Picked, Setting, Status, Store, StoreEvent,
         TrainerView, IDLE, READS,
@@ -1264,5 +1471,37 @@ mod tests {
         }
         let new = std::fs::read_to_string(folder.join("a [(mirror V)].osu")).unwrap();
         assert!(new.contains("100,334,1000,1,0"));
+    }
+
+    fn leftover(name: &str, bytes: u64) -> Leftover {
+        Leftover {
+            path: name.into(),
+            file_name: name.into(),
+            title: "t".into(),
+            bytes,
+        }
+    }
+
+    #[test]
+    fn tells_what_was_moved_and_its_size() {
+        let chosen = [leftover("a", 3 * 1024 * 1024), leftover("b", 1024 * 1024)];
+        let all = Moved {
+            moved: vec!["a".into(), "b".into()],
+            failed: vec![],
+        };
+        assert_eq!(
+            trashed_message(&all, &chosen),
+            ("Moved 2 songs to the trash (4.0 MB)".to_owned(), true)
+        );
+        let partly = Moved {
+            moved: vec!["a".into()],
+            failed: vec![("b".into(), std::io::Error::other("in use"))],
+        };
+        assert_eq!(
+            trashed_message(&partly, &chosen),
+            ("Moved 1 song. 1 couldn't be moved: b".to_owned(), false)
+        );
+        assert_eq!(count_songs(1), "1 song");
+        assert_eq!(megabytes(400 * 1024), "0.4 MB");
     }
 }

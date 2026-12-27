@@ -6,6 +6,7 @@ pub mod collection_db;
 pub mod import;
 pub mod install;
 pub mod live;
+pub mod made_songs;
 pub mod osu_db;
 mod reader;
 pub mod remix;

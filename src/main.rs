@@ -12,6 +12,7 @@ mod platform;
 mod preview;
 mod settings;
 mod store;
+mod trash;
 mod ui;
 mod update;
 

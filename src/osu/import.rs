@@ -10,6 +10,7 @@ use zip::{CompressionMethod, ZipWriter};
 
 use super::beatmap_file::{self, Changes};
 use super::install;
+use super::made_songs;
 use super::reader::invalid;
 use crate::platform;
 
@@ -29,13 +30,15 @@ pub enum Created {
 }
 
 /// Creates the difficulty. If osu! is open it goes in as an `.osz`, the same
-/// as a downloaded beatmap. Otherwise it is written next to the original.
+/// as a downloaded beatmap. Otherwise it is written next to the original. A new
+/// song is recorded in `record`, so it can be cleaned up later.
 pub fn create(
     osu_dir: Option<&Path>,
     songs_dir: &Path,
     original: &Path,
     changes: &Changes,
     version: &str,
+    record: &Path,
 ) -> io::Result<Created> {
     let folder = original
         .parent()
@@ -45,17 +48,28 @@ pub fn create(
         .filter(|_| folder.parent() == Some(songs_dir))
         .and_then(|dir| Some((dir, install::process(dir)?)));
     let Some((osu_dir, pid)) = open else {
-        beatmap_file::create(original, folder, changes, version)?;
+        let made = beatmap_file::create(original, folder, changes, version)?;
+        record_song(record, folder, made.song);
         return Ok(Created::Written);
     };
 
     let work = work_dir(&std::env::temp_dir().join("osu-toolbox-import"))?;
     let sent = send(pid, osu_dir, folder, original, &work, changes, version);
     // If osu! has not added it yet, it may still need the file.
-    if !matches!(sent, Ok(Created::Sent)) {
+    if !matches!(sent, Ok((Created::Sent, _))) {
         let _ = std::fs::remove_dir_all(&work);
     }
-    sent
+    let (created, song) = sent?;
+    record_song(record, folder, song);
+    Ok(created)
+}
+
+/// Remembers the song for the clean up. The difficulty is already made, so a
+/// record that can't be saved only means the song is not cleaned up later.
+fn record_song(record: &Path, folder: &Path, song: Option<String>) {
+    if let Some(song) = song {
+        let _ = made_songs::record(record, &folder.join(song));
+    }
 }
 
 fn send(
@@ -66,18 +80,19 @@ fn send(
     work: &Path,
     changes: &Changes,
     version: &str,
-) -> io::Result<Created> {
+) -> io::Result<(Created, Option<String>)> {
     let new = work.join("new");
     std::fs::create_dir(&new)?;
-    let map = beatmap_file::create(original, &new, changes, version)?;
+    let made = beatmap_file::create(original, &new, changes, version)?;
     let osz = pack(folder, &new, work)?;
     platform::send_to_osu(pid, osu_dir, &osz)?;
-    let added = folder.join(map.file_name().unwrap_or_default());
-    Ok(if wait(&osz, &added, LONGEST_WAIT) {
+    let added = folder.join(made.map.file_name().unwrap_or_default());
+    let created = if wait(&osz, &added, LONGEST_WAIT) {
         Created::Added
     } else {
         Created::Sent
-    })
+    };
+    Ok((created, made.song))
 }
 
 /// A new folder for each difficulty, because osu! may still be reading the
@@ -217,7 +232,8 @@ mod tests {
         for (rate, version) in [(1.2, "Normal 1.2x"), (1.3, "Normal 1.3x")] {
             changes.rate = rate;
             let started = Instant::now();
-            let created = create(Some(&osu), &songs, &original, &changes, version);
+            let record = std::env::temp_dir().join("osu-toolbox-test-made-songs.json");
+            let created = create(Some(&osu), &songs, &original, &changes, version, &record);
             println!("{version}: {created:?} in {:?}", started.elapsed());
             assert_eq!(created.unwrap(), Created::Added);
         }
@@ -233,6 +249,34 @@ mod tests {
         ] {
             assert!(folder.join(name).exists(), "{name} is missing");
         }
+    }
+
+    #[test]
+    fn a_song_written_next_to_the_beatmap_is_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let songs = dir.path().join("Songs");
+        let folder = songs.join("1 A - B");
+        std::fs::create_dir_all(&folder).unwrap();
+        let original = folder.join("A - B (C) [Normal].osu");
+        let map = "osu file format v14\r\n\r\n[General]\r\nAudioFilename: a.ogg\r\n\r\n[Metadata]\r\nTitle:B\r\n\r\n[Difficulty]\r\nHPDrainRate:5\r\nCircleSize:4\r\nOverallDifficulty:8\r\nApproachRate:9\r\nSliderMultiplier:1.8\r\n\r\n[HitObjects]\r\n256,192,1000,1,0\r\n";
+        std::fs::write(&original, map).unwrap();
+        std::fs::write(folder.join("a.ogg"), crate::osu::audio::tests::clicks()).unwrap();
+        let record = dir.path().join("data/made-songs.json");
+        let difficulty = beatmap_file::Difficulty {
+            ar: 9.0,
+            od: 8.0,
+            cs: 4.0,
+            hp: 5.0,
+        };
+        let mut changes = Changes::none(difficulty, 0);
+        changes.rate = 1.2;
+
+        let created = create(None, &songs, &original, &changes, "Normal 1.2x", &record);
+
+        assert_eq!(created.unwrap(), Created::Written);
+        let recorded = made_songs::MadeSongs::load_from(&record).songs;
+        assert_eq!(recorded, [folder.join("a.ogg (1.2x).ogg")]);
+        assert!(recorded[0].exists());
     }
 
     #[test]

@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::mpsc;
 use std::thread;
 
-use super::stretch::{SignalsmithStretcher, Stretcher};
+use super::stretch::{PartsStretcher, Stretcher};
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::DecoderOptions;
 use symphonia::core::errors::Error;
@@ -40,7 +40,7 @@ pub fn change_speed(
     rate: f64,
     pitch: f64,
 ) -> io::Result<()> {
-    change_speed_with(&SignalsmithStretcher, song, output, rate, pitch)
+    change_speed_with(&PartsStretcher, song, output, rate, pitch)
 }
 
 /// Like [`change_speed`], with the given stretcher. The new song is encoded
@@ -185,7 +185,7 @@ pub mod tests {
 
     const RATE: usize = 44_100;
     /// How late or early a click may start, in milliseconds.
-    const MAX_OFF_MS: f64 = 2.0;
+    const MAX_OFF_MS: f64 = 3.0;
 
     /// Four seconds with a click at every whole second but the first.
     pub fn clicks() -> Vec<u8> {

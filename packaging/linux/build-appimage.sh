@@ -6,8 +6,11 @@
 # linked with (ALSA and xkbcommon). The packaging tools are downloaded once into
 # $TOOLS_DIR. Output goes to $OUT_DIR (the current folder by default).
 set -euo pipefail
+shopt -s inherit_errexit
 
-# Pinned tool releases. Fill in the sha256 of each download to have it checked.
+# Pinned tool releases.
+# TODO: fill in both sha256 values. While they are empty, downloads are not
+# verified (a warning is printed).
 LINUXDEPLOY_URL="https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20250213-2/linuxdeploy-x86_64.AppImage"
 LINUXDEPLOY_SHA256=""
 APPIMAGETOOL_URL="https://github.com/AppImage/appimagetool/releases/download/1.9.0/appimagetool-x86_64.AppImage"
@@ -28,10 +31,10 @@ export APPIMAGE_EXTRACT_AND_RUN=1
 download_tool() {
     local url="$1" expected_sha256="$2" file="$tools_dir/$(basename "$url")"
     if [ ! -x "$file" ]; then
-        mkdir -p "$tools_dir"
-        curl --fail --location --silent --show-error --output "$file.part" "$url"
+        mkdir -p "$tools_dir" || return 1
+        curl --fail --location --silent --show-error --output "$file.part" "$url" || return 1
         if [ -n "$expected_sha256" ]; then
-            echo "$expected_sha256  $file.part" | sha256sum --check --status
+            echo "$expected_sha256  $file.part" | sha256sum --check --status || return 1
         else
             echo "warning: no sha256 pinned for $(basename "$url")" >&2
         fi
@@ -56,8 +59,11 @@ for needed in curl zsyncmake; do
 done
 [ -x "$repo_root/target/release/osu-toolbox" ] || { echo "error: run cargo build --release --locked first" >&2; exit 1; }
 
-linuxdeploy="$(download_tool "$LINUXDEPLOY_URL" "$LINUXDEPLOY_SHA256")"
-appimagetool="$(download_tool "$APPIMAGETOOL_URL" "$APPIMAGETOOL_SHA256")"
+linuxdeploy="$(download_tool "$LINUXDEPLOY_URL" "$LINUXDEPLOY_SHA256")" || exit 1
+appimagetool="$(download_tool "$APPIMAGETOOL_URL" "$APPIMAGETOOL_SHA256")" || exit 1
+alsa="$(find_library libasound.so.2)" || exit 1
+xkbcommon="$(find_library libxkbcommon.so.0)" || exit 1
+xkbcommon_x11="$(find_library libxkbcommon-x11.so.0)" || exit 1
 
 # Bundles what the app links to, plus ALSA and xkbcommon, which are loaded when
 # the app starts. The graphics and window system libraries must come from the
@@ -68,11 +74,13 @@ app_dir="$work_dir/AppDir"
     --executable "$repo_root/target/release/osu-toolbox" \
     --desktop-file "$repo_root/packaging/linux/osu-toolbox.desktop" \
     --icon-file "$repo_root/packaging/linux/osu-toolbox.png" \
-    --library "$(find_library libasound.so.2)" \
-    --library "$(find_library libxkbcommon.so.0)" \
-    --library "$(find_library libxkbcommon-x11.so.0)" \
+    --library "$alsa" \
+    --library "$xkbcommon" \
+    --library "$xkbcommon_x11" \
     --exclude-library "libvulkan.so*" \
     --exclude-library "libwayland-*" \
+    --exclude-library "libfontconfig.so*" \
+    --exclude-library "libfreetype.so*" \
     --exclude-library "libX11.so*" \
     --exclude-library "libX11-xcb.so*" \
     --exclude-library "libxcb*" \

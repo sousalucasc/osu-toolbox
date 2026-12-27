@@ -1,0 +1,57 @@
+# Builds the Windows exe and the Linux AppImage. Release and package call it.
+name: Build
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Update Rust
+        shell: bash
+        run: rustup update stable --no-self-update && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: target/release/osu-toolbox.exe
+          if-no-files-found: error
+
+  build-linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libx11-xcb-dev libxcb1-dev libfontconfig-dev pkg-config zsync
+      - name: Update Rust
+        run: rustup update stable --no-self-update && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release --locked
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/osu-toolbox-appimage
+          key: appimage-tools-${{ hashFiles('packaging/linux/build-appimage.sh') }}
+      - name: Build the AppImage
+        run: bash packaging/linux/build-appimage.sh
+      - name: List the licenses
+        run: python3 scripts/licenses.py THIRD-PARTY-LICENSES.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: |
+            osu-toolbox-x86_64.AppImage
+            osu-toolbox-x86_64.AppImage.zsync
+            THIRD-PARTY-LICENSES.txt
+          if-no-files-found: error

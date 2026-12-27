@@ -111,7 +111,7 @@ On Windows, in `%LOCALAPPDATA%\osu-toolbox\collection-backups`. On Linux, in `~/
 
 You need [Rust](https://rustup.rs). On Windows, also the C++ build tools from Visual Studio. On Linux, the development packages for ALSA, xkbcommon, Wayland, XCB and fontconfig (on Debian and Ubuntu: `libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev pkg-config`).
 
-```powershell
+```sh
 git clone https://github.com/sousalucasc/osu-toolbox
 cd osu-toolbox
 cargo run --release

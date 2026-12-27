@@ -78,8 +78,10 @@ pub fn is_alive(pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use std::{
+        io,
         path::Path,
         process::{Child, Command},
+        time::Duration,
     };
 
     use super::*;
@@ -128,11 +130,33 @@ mod tests {
     #[cfg(windows)]
     const SLEEP_ARGS: [&str; 3] = ["-n", "30", "127.0.0.1"];
 
+    /// How often to start a program again when it is "busy": the file was
+    /// just written, and another thread forking at that moment can hold a
+    /// copy of the open file for a short while.
+    const SPAWN_ATTEMPTS: u32 = 20;
+
+    fn spawn_retrying_when_busy(command: &mut Command) -> Child {
+        for _ in 1..SPAWN_ATTEMPTS {
+            match command.spawn() {
+                Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                other => return other.unwrap(),
+            }
+        }
+        command.spawn().unwrap()
+    }
+
     /// A copy of a long-running program under the name `osu!.exe`.
     fn spawn_fake_osu(directory: &Path) -> Child {
         let fake_osu = directory.join(OSU_EXE);
         std::fs::copy(SLEEP_EXE, &fake_osu).unwrap();
-        Command::new(&fake_osu).args(SLEEP_ARGS).spawn().unwrap()
+        spawn_retrying_when_busy(Command::new(&fake_osu).args(SLEEP_ARGS))
+    }
+
+    fn kill_and_wait(child: &mut Child) {
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 
     fn listed_as_osu(pid: u32) -> bool {
@@ -147,13 +171,21 @@ mod tests {
         let mut child = spawn_fake_osu(directory.path());
         let pid = child.id();
 
-        let listed_while_running = listed_as_osu(pid);
-        let alive_while_running = is_alive(pid);
-        child.kill().unwrap();
-        child.wait().unwrap();
+        let listed = listed_as_osu(pid);
+        let alive = is_alive(pid);
+        kill_and_wait(&mut child);
 
-        assert!(listed_while_running);
-        assert!(alive_while_running);
+        assert!(listed);
+        assert!(alive);
+    }
+
+    #[test]
+    fn a_killed_program_is_no_longer_listed() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut child = spawn_fake_osu(directory.path());
+        let pid = child.id();
+        kill_and_wait(&mut child);
+
         assert!(!listed_as_osu(pid));
         assert!(!is_alive(pid));
     }

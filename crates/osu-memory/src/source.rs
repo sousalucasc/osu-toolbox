@@ -3,7 +3,7 @@
 use std::{io, path::PathBuf};
 
 /// The longest .NET string we are willing to read, in UTF-16 units.
-const LONGEST_TEXT: u32 = 512;
+const MAX_TEXT_LEN: u32 = 512;
 
 /// Where a .NET string keeps its length and its characters, relative to
 /// the object's address.
@@ -69,7 +69,7 @@ pub fn read_string(source: &impl MemSource, addr: u64) -> io::Result<String> {
         return Err(invalid_data("string pointer is null"));
     }
     let length = read_u32(source, text + STRING_LENGTH_OFFSET)?;
-    if length > LONGEST_TEXT {
+    if length > MAX_TEXT_LEN {
         return Err(invalid_data("string is too long"));
     }
 
@@ -104,23 +104,18 @@ mod tests {
         assert_eq!(read_i32(&memory, 0x20).unwrap(), -15);
         assert_eq!(read_f32(&memory, 0x30).unwrap(), 8.5);
         assert_eq!(read_f64(&memory, 0x40).unwrap(), -7.4);
-        assert!(read_i32(&memory, 0x99).is_err());
     }
 
-    /// Lay out a .NET string object at `object`, pointed to from `field`.
-    fn put_string(memory: &mut FakeMemory, field: u64, object: u64, text: &str) {
-        let units: Vec<u16> = text.encode_utf16().collect();
-        memory.write(field, &(object as u32).to_le_bytes());
-        memory.write(object + 4, &(units.len() as u32).to_le_bytes());
-        for (index, unit) in units.iter().enumerate() {
-            memory.write(object + 8 + index as u64 * 2, &unit.to_le_bytes());
-        }
+    #[test]
+    fn reading_unmapped_memory_is_an_error() {
+        let memory = FakeMemory::default();
+        assert!(read_i32(&memory, 0x99).is_err());
     }
 
     #[test]
     fn reads_a_dotnet_string_through_its_pointer() {
         let mut memory = FakeMemory::default();
-        put_string(&mut memory, 0x100, 0x2000, "Songs/map ♪.osu");
+        memory.write_dotnet_string(0x100, 0x2000, "Songs/map ♪.osu");
         assert_eq!(read_string(&memory, 0x100).unwrap(), "Songs/map ♪.osu");
     }
 

@@ -5,19 +5,15 @@
 
 use std::io;
 
-use crate::{read_f64, read_i32, read_ptr, read_string, scan_patterns_below, MemSource, Pattern};
+use crate::signatures::{scan_osu_code, CURRENT_BEATMAP_CODE, MAX_MATCHES};
+use crate::{read_f64, read_i32, read_ptr, read_string, MemSource, Pattern};
 
-/// Code that uses the current beatmap; the match is a base to read from.
-const BASE_CODE: &str = "F8 01 74 04 83 65";
 /// Code that uses the config manager. Its address is written 6 bytes in.
 const CONFIG_CODE: &str =
     "8D 45 EC 50 8B 0D ?? ?? ?? ?? 8B D7 39 09 E8 ?? ?? ?? ?? 85 C0 74 ?? 8B 4D EC";
 const CONFIG_ADDRESS_AFTER: u64 = 6;
-/// The base code can match more than once: each match is tried until one
-/// leads to a beatmap.
-const MOST_BASE_MATCHES: usize = 24;
-/// osu! is a 32-bit program, so all of its code is below 4 GB.
-const ADDRESS_LIMIT: u64 = 1 << 32;
+// The current beatmap code can match more than once: each match is a base to
+// read from, tried until one leads to a beatmap.
 
 // Inside the base: the pointer to the object that holds the beatmap.
 const BEATMAP_HOLDER_BEFORE_BASE: u64 = 0xC;
@@ -26,16 +22,16 @@ const LOCAL_OFFSET: u64 = 0x108;
 // Inside the config manager (a dictionary of settings).
 const CONFIG_TABLE: u64 = 0x8;
 const CONFIG_COUNT: u64 = 0x1C;
-const MOST_CONFIG_ENTRIES: i32 = 512;
-/// Entries are 16 bytes from the table start + 8: the key text, then the
-/// bindable that holds the value.
+const MAX_CONFIG_ENTRIES: i32 = 512;
+/// Entries start 8 bytes into the table and are 16 bytes each: the key text,
+/// then the bindable that holds the value.
 const CONFIG_ENTRIES: u64 = 0x8;
 const CONFIG_ENTRY_SIZE: u64 = 0x10;
 const CONFIG_ENTRY_VALUE: u64 = 0x4;
 const BINDABLE_VALUE: u64 = 0x4;
 const OFFSET_KEY: &str = "Offset";
 /// Offsets are a few milliseconds; anything wilder is a wrong read.
-const MOST_OFFSET_MS: f64 = 10_000.0;
+const MAX_OFFSET_MS: f64 = 10_000.0;
 
 /// Where the offsets can be reached from. They stay the same while osu! is open.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,13 +43,10 @@ pub struct OffsetAddresses {
 impl OffsetAddresses {
     /// Searches osu!'s code. Slow, so once per launch.
     pub fn find(source: &impl MemSource) -> io::Result<Self> {
-        let base_code = Pattern::parse(BASE_CODE)?;
+        let base_code = Pattern::parse(CURRENT_BEATMAP_CODE)?;
         let config_code = Pattern::parse(CONFIG_CODE)?;
-        let searches = [(&base_code, MOST_BASE_MATCHES), (&config_code, 1)];
-        let [bases, config]: [io::Result<Vec<u64>>; 2] =
-            scan_patterns_below(source, &searches, ADDRESS_LIMIT)?
-                .try_into()
-                .expect("one result per pattern");
+        let [bases, config] =
+            scan_osu_code(source, [(&base_code, MAX_MATCHES), (&config_code, 1)])?;
 
         let bases = bases?;
         let config = config?.first().copied();
@@ -90,7 +83,7 @@ pub fn global_offset(source: &impl MemSource, addresses: &OffsetAddresses) -> io
     let manager = non_null_ptr(source, non_null_ptr(source, addresses.config)?)?;
     let table = read_ptr(source, manager + CONFIG_TABLE)?;
     let count = read_i32(source, manager + CONFIG_COUNT)?;
-    if !(0..=MOST_CONFIG_ENTRIES).contains(&count) {
+    if !(0..=MAX_CONFIG_ENTRIES).contains(&count) {
         return Err(invalid_data("implausible config size"));
     }
     for index in 0..count {
@@ -105,7 +98,7 @@ pub fn global_offset(source: &impl MemSource, addresses: &OffsetAddresses) -> io
 fn offset_value(source: &impl MemSource, entry: u64) -> io::Result<i32> {
     let bindable = non_null_ptr(source, entry + CONFIG_ENTRY_VALUE)?;
     let value = read_f64(source, bindable + BINDABLE_VALUE)?;
-    if !value.is_finite() || value.abs() >= MOST_OFFSET_MS {
+    if !value.is_finite() || value.abs() >= MAX_OFFSET_MS {
         return Err(invalid_data("implausible offset"));
     }
     Ok(value.round() as i32)
@@ -147,14 +140,6 @@ mod tests {
         memory.write(address, &value.to_le_bytes());
     }
 
-    fn put_string(memory: &mut FakeMemory, field: u64, object: u64, text: &str) {
-        let units: Vec<u16> = text.encode_utf16().collect();
-        put_u32(memory, field, object as u32);
-        put_u32(memory, object + 4, units.len() as u32);
-        let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
-        memory.write(object + 8, &bytes);
-    }
-
     /// A beatmap reachable from `base`, with only its local offset.
     fn beatmap_behind(memory: &mut FakeMemory, base: u64, object: u32, offset: i32) {
         put_u32(memory, base - 0xC, object - 0x100);
@@ -169,8 +154,8 @@ mod tests {
         put_u32(memory, u64::from(manager_ptr), manager);
         put_u32(memory, u64::from(manager) + 0x8, table);
         put_u32(memory, u64::from(manager) + 0x1C, 2);
-        put_string(memory, u64::from(table) + 0x8, 0x90_0000, "Volume");
-        put_string(memory, u64::from(table) + 0x18, 0x90_0200, "Offset");
+        memory.write_dotnet_string(u64::from(table) + 0x8, 0x90_0000, "Volume");
+        memory.write_dotnet_string(u64::from(table) + 0x18, 0x90_0200, "Offset");
         put_u32(memory, u64::from(table) + 0x18 + 0x4, binding);
         memory.write(u64::from(binding) + 0x4, &value.to_le_bytes());
     }
@@ -212,18 +197,26 @@ mod tests {
     }
 
     #[test]
-    fn global_offset_rejects_what_cannot_be_an_offset() {
+    fn rejects_an_implausible_value() {
         let mut memory = FakeMemory::default();
         config_with_offset(&mut memory, 1.0e9);
         let error = global_offset(&memory, &addresses(vec![BASE])).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
 
+    #[test]
+    fn reports_a_missing_offset_key() {
         let mut memory = FakeMemory::default();
         config_with_offset(&mut memory, 5.0);
-        put_string(&mut memory, 0x42_0000 + 0x18, 0x90_0200, "Other");
+        memory.write_dotnet_string(0x42_0000 + 0x18, 0x90_0200, "Other");
         let error = global_offset(&memory, &addresses(vec![BASE])).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    }
 
+    #[test]
+    fn rejects_an_implausible_config_size() {
+        let mut memory = FakeMemory::default();
+        config_with_offset(&mut memory, 5.0);
         put_u32(&mut memory, 0x41_0000 + 0x1C, 100_000);
         let error = global_offset(&memory, &addresses(vec![BASE])).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
@@ -237,7 +230,7 @@ mod tests {
                 code[at + i] = u8::from_str_radix(token, 16).unwrap_or(0x11);
             }
         };
-        put_code(&mut code, 8, BASE_CODE);
+        put_code(&mut code, 8, CURRENT_BEATMAP_CODE);
         put_code(&mut code, 256, CONFIG_CODE);
         let memory = FakeMemory::default()
             .with_region(Region {

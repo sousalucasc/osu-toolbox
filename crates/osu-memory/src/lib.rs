@@ -10,6 +10,7 @@ mod offsets;
 mod process;
 mod process_memory;
 mod scan;
+mod signatures;
 mod song_select;
 mod source;
 

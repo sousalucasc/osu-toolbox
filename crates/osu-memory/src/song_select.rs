@@ -7,7 +7,8 @@ use std::io;
 use std::thread::sleep;
 use std::time::Duration;
 
-use crate::{read_ptr, read_string, read_u32, scan_patterns_below, MemSource, Pattern};
+use crate::signatures::{scan_osu_code, CURRENT_BEATMAP_CODE, MAX_MATCHES};
+use crate::{read_ptr, read_string, read_u32, MemSource, Pattern};
 
 /// The beatmap highlighted in song select.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,24 +30,20 @@ pub enum Screen {
 const SONG_SELECTS: [u32; 4] = [4, 5, 12, 13];
 const LAST_SCREEN: u32 = 30;
 
-/// Code that uses the current beatmap. Its address is 12 bytes before.
-const BEATMAP_CODE: &str = "F8 01 74 04 83 65";
+/// The address of the beatmap pointer is written 12 bytes before the
+/// current beatmap code.
 const BEATMAP_ADDRESS_BEFORE: u64 = 12;
 /// Code that compares the current screen. Its address is 4 bytes before.
-const SCREEN_CODE: &str = "48 83 F8 04 73 1E";
+pub(crate) const SCREEN_CODE: &str = "48 83 F8 04 73 1E";
 const SCREEN_ADDRESS_BEFORE: u64 = 4;
-/// How many matches of each code to try: a pattern can match more than once.
-const MOST_MATCHES: usize = 24;
-/// osu! is a 32-bit program, so all of its code is below 4 GB.
-const ADDRESS_LIMIT: u64 = 1 << 32;
 
 // Inside a beatmap.
-const MD5: u64 = 0x6C;
-const FOLDER: u64 = 0x78;
-const FILE: u64 = 0x90;
+pub(crate) const MD5: u64 = 0x6C;
+pub(crate) const FOLDER: u64 = 0x78;
+pub(crate) const FILE: u64 = 0x90;
 
 /// Looks in a row without a beatmap before asking to search again.
-const MOST_BLANKS: u32 = 20;
+const MAX_BLANKS: u32 = 20;
 /// Between the two reads that have to agree.
 const SETTLE: Duration = Duration::from_millis(40);
 
@@ -65,10 +62,12 @@ pub struct SongSelect<M: MemSource> {
 
 impl<M: MemSource> SongSelect<M> {
     /// Searches osu!'s code for the addresses. Slow, so once per launch.
-    /// None if they are not there, for example while osu! is still starting.
-    pub fn find(memory: M) -> Option<Self> {
-        let (beatmap, screen) = find_addresses(&memory).ok()?;
-        Some(Self {
+    /// `NotFound` if they are not there, for example while osu! is still
+    /// starting. Any other error is the memory itself refusing to be read
+    /// (`PermissionDenied` when the system does not allow it).
+    pub fn find(memory: M) -> io::Result<Self> {
+        let (beatmap, screen) = find_addresses(&memory)?;
+        Ok(Self {
             memory,
             beatmap,
             screen,
@@ -95,7 +94,7 @@ impl<M: MemSource> SongSelect<M> {
             self.last.clone_from(&picked);
         } else {
             self.blanks += 1;
-            if self.blanks >= MOST_BLANKS {
+            if self.blanks >= MAX_BLANKS {
                 self.blanks = 0;
                 return None;
             }
@@ -106,33 +105,30 @@ impl<M: MemSource> SongSelect<M> {
     /// A new beatmap has to be there twice, because osu! may be moving
     /// things around during a read.
     fn settled_beatmap(&self, pause: impl FnOnce()) -> Option<Picked> {
-        let picked = picked(&self.memory, self.beatmap)?;
-        if self.last.as_ref() == Some(&picked) {
-            return Some(picked);
+        let first_read = read_picked(&self.memory, self.beatmap)?;
+        if self.last.as_ref() == Some(&first_read) {
+            return Some(first_read);
         }
         pause();
-        (self::picked(&self.memory, self.beatmap).as_ref() == Some(&picked)).then_some(picked)
+        let second_read = read_picked(&self.memory, self.beatmap);
+        (second_read.as_ref() == Some(&first_read)).then_some(first_read)
     }
 }
 
 fn find_addresses(memory: &impl MemSource) -> io::Result<(u64, u64)> {
-    let beatmap_code = Pattern::parse(BEATMAP_CODE)?;
+    let beatmap_code = Pattern::parse(CURRENT_BEATMAP_CODE)?;
     let screen_code = Pattern::parse(SCREEN_CODE)?;
-    let searches = [(&beatmap_code, MOST_MATCHES), (&screen_code, MOST_MATCHES)];
-    let [beatmap_matches, screen_matches]: [io::Result<Vec<u64>>; 2] =
-        scan_patterns_below(memory, &searches, ADDRESS_LIMIT)?
-            .try_into()
-            .expect("one result per pattern");
+    let [beatmap_matches, screen_matches] = scan_osu_code(
+        memory,
+        [(&beatmap_code, MAX_MATCHES), (&screen_code, MAX_MATCHES)],
+    )?;
 
-    let beatmap = first_valid(beatmap_matches?, |code| {
-        let address = address_written_before(memory, code, BEATMAP_ADDRESS_BEFORE)?;
-        read_u32(memory, address).ok().map(|_| address)
-    });
-    let screen = first_valid(screen_matches?, |code| {
-        let address = address_written_before(memory, code, SCREEN_ADDRESS_BEFORE)?;
-        let screen = read_u32(memory, address).ok()?;
-        (screen <= LAST_SCREEN).then_some(address)
-    });
+    let beatmap = beatmap_matches?
+        .into_iter()
+        .find_map(|code| beatmap_pointer_address(memory, code));
+    let screen = screen_matches?
+        .into_iter()
+        .find_map(|code| screen_number_address(memory, code));
     match (beatmap, screen) {
         (Some(beatmap), Some(screen)) => Ok((beatmap, screen)),
         _ => Err(io::Error::new(
@@ -142,8 +138,24 @@ fn find_addresses(memory: &impl MemSource) -> io::Result<(u64, u64)> {
     }
 }
 
-fn first_valid(matches: Vec<u64>, address_of: impl Fn(u64) -> Option<u64>) -> Option<u64> {
-    matches.into_iter().find_map(address_of)
+/// Where the code at `code` keeps the beatmap pointer, if that can be read.
+fn beatmap_pointer_address(memory: &impl MemSource, code: u64) -> Option<u64> {
+    let address = address_written_before(memory, code, BEATMAP_ADDRESS_BEFORE)?;
+    if read_u32(memory, address).is_err() {
+        return None;
+    }
+    Some(address)
+}
+
+/// Where the code at `code` keeps the screen number, if it holds a number
+/// that is a screen.
+fn screen_number_address(memory: &impl MemSource, code: u64) -> Option<u64> {
+    let address = address_written_before(memory, code, SCREEN_ADDRESS_BEFORE)?;
+    let screen = read_u32(memory, address).ok()?;
+    if screen > LAST_SCREEN {
+        return None;
+    }
+    Some(address)
 }
 
 /// The address written in the code, `before` bytes ahead of where it starts.
@@ -151,7 +163,7 @@ fn address_written_before(memory: &impl MemSource, code: u64, before: u64) -> Op
     read_ptr(memory, code.checked_sub(before)?).ok()
 }
 
-fn picked(memory: &impl MemSource, address: u64) -> Option<Picked> {
+fn read_picked(memory: &impl MemSource, address: u64) -> Option<Picked> {
     let beatmap = read_ptr(memory, address).ok().filter(|map| *map != 0)?;
     let field = |offset| read_string(memory, beatmap + offset).ok();
     let picked = Picked {
@@ -193,6 +205,10 @@ mod tests {
 
     use super::*;
     use crate::fake::FakeMemory;
+    use crate::fake::{
+        song_select_osu, BEATMAP_CODE_AT as CODE, BEATMAP_POINTER as BEATMAP, CODE_START as BASE,
+        MAP_OBJECT as MAP, SCREEN_NUMBER as SCREEN,
+    };
     use crate::Region;
 
     /// A fake that stays editable while a `SongSelect` owns a handle to it.
@@ -209,14 +225,9 @@ mod tests {
         }
     }
 
-    const BASE: u64 = 0x10_0000;
-    const SIZE: usize = 0x2_0000;
-    const SCREEN: u64 = BASE + 0x100;
-    const BEATMAP: u64 = BASE + 0x104;
-    const MAP: u64 = BASE + 0x200;
-    /// Right where two scan chunks meet.
-    const CODE: u64 = BASE + 0x1_0000 - 3;
     const HASH: &str = "da8aae79c8f3306b5d65ec951874a7fb";
+    const FOLDER_NAME: &str = "1 Artist - Título ";
+    const FILE_NAME: &str = "Artist - Título (me) [夜].osu";
 
     fn code_bytes(code: &str) -> Vec<u8> {
         code.split_whitespace()
@@ -226,25 +237,8 @@ mod tests {
 
     impl Shared {
         fn new() -> Self {
-            let fake = Self(Rc::new(RefCell::new(FakeMemory::default())));
-            fake.0.borrow_mut().add_region(Region {
-                start: BASE,
-                end: BASE + SIZE as u64,
-                readable: true,
-                executable: true,
-                name: None,
-            });
-            fake.put(BASE, &vec![0; SIZE]);
-            fake.put(CODE, &code_bytes(BEATMAP_CODE));
-            fake.put_u32(CODE - 12, BEATMAP as u32);
-            fake.put(CODE + 0x1000, &code_bytes(SCREEN_CODE));
-            fake.put_u32(CODE + 0x1000 - 4, SCREEN as u32);
-            fake.put_u32(SCREEN, 5);
-            fake.put_u32(BEATMAP, MAP as u32);
-            fake.put_text(MAP + MD5, 0x1000, HASH);
-            fake.put_text(MAP + FOLDER, 0x2000, "1 Artist - Título ");
-            fake.put_text(MAP + FILE, 0x3000, "Artist - Título (me) [夜].osu");
-            fake
+            let osu = song_select_osu(HASH, FOLDER_NAME, FILE_NAME);
+            Self(Rc::new(RefCell::new(osu)))
         }
 
         fn put(&self, address: u64, bytes: &[u8]) {
@@ -255,12 +249,11 @@ mod tests {
             self.put(address, &value.to_le_bytes());
         }
 
+        /// A .NET string at `BASE + at`, pointed to from `pointer`.
         fn put_text(&self, pointer: u64, at: u64, text: &str) {
-            let units: Vec<u16> = text.encode_utf16().collect();
-            self.put_u32(pointer, (BASE + at) as u32);
-            self.put_u32(BASE + at + 4, units.len() as u32);
-            let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
-            self.put(BASE + at + 8, &bytes);
+            self.0
+                .borrow_mut()
+                .write_dotnet_string(pointer, BASE + at, text);
         }
 
         fn song_select(&self) -> SongSelect<Shared> {
@@ -270,6 +263,26 @@ mod tests {
         fn screen(&self) -> Option<Screen> {
             self.song_select().screen_after_pause(|| {})
         }
+    }
+
+    /// Code regions that can be listed but whose bytes the system refuses.
+    struct Denied(FakeMemory);
+
+    impl MemSource for Denied {
+        fn read(&self, _addr: u64, _buf: &mut [u8]) -> io::Result<()> {
+            Err(io::ErrorKind::PermissionDenied.into())
+        }
+
+        fn regions(&self) -> io::Result<Vec<Region>> {
+            self.0.regions()
+        }
+    }
+
+    #[test]
+    fn finding_reports_memory_the_system_does_not_allow_reading() {
+        let denied = Denied(song_select_osu(HASH, FOLDER_NAME, FILE_NAME));
+        let error = SongSelect::find(denied).err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
     }
 
     #[test]
@@ -306,7 +319,7 @@ mod tests {
     fn code_that_leads_nowhere_is_skipped() {
         let fake = Shared::new();
         // Matches that come first in memory but point at nothing useful.
-        fake.put(BASE + 0x8000, &code_bytes(BEATMAP_CODE));
+        fake.put(BASE + 0x8000, &code_bytes(CURRENT_BEATMAP_CODE));
         fake.put_u32(BASE + 0x8000 - 12, 7);
         fake.put(BASE + 0x9000, &code_bytes(SCREEN_CODE));
         fake.put_u32(BASE + 0x9000 - 4, MAP as u32 + MD5 as u32);
@@ -314,35 +327,57 @@ mod tests {
         assert_eq!((select.beatmap, select.screen), (BEATMAP, SCREEN));
 
         fake.put(CODE, &[0; 6]);
-        assert!(SongSelect::find(fake.clone()).is_none());
+        assert_eq!(
+            SongSelect::find(fake.clone())
+                .err()
+                .map(|error| error.kind()),
+            Some(io::ErrorKind::NotFound)
+        );
     }
+
+    /// Replaces the text of one beatmap field.
+    fn put_field(fake: &Shared, field: u64, text: &str) {
+        fake.put_text(MAP + field, 0x4000, text);
+    }
+
+    /// Puts something odd in the fake osu!.
+    type Spoil = fn(&Shared);
 
     #[test]
     fn strange_data_is_never_a_beatmap() {
         let nothing = Some(Screen::SongSelect(None));
-        let fake = Shared::new();
-        fake.put_u32(BEATMAP, 0);
-        assert_eq!(fake.screen(), nothing);
-
-        let fake = Shared::new();
-        fake.put_u32(BASE + 0x3000 + 4, u32::MAX);
-        assert_eq!(fake.screen(), nothing);
-
-        for (field, text) in [
-            (FOLDER, ".."),
-            (FOLDER, r"C:\Windows"),
-            (FOLDER, r"\\server\share"),
-            (FOLDER, " "),
-            (FOLDER, ""),
-            (FILE, r"..\other.osu"),
-            (FILE, "song.mp3"),
-            (FILE, ""),
-            (MD5, "not a hash"),
-            (MD5, ""),
-        ] {
+        let strange: [(&str, Spoil); 12] = [
+            ("a null beatmap pointer", |fake| fake.put_u32(BEATMAP, 0)),
+            ("an endless file name", |fake| {
+                fake.put_u32(BASE + 0x3000 + 4, u32::MAX)
+            }),
+            ("a folder that climbs out", |fake| {
+                put_field(fake, FOLDER, "..")
+            }),
+            ("a drive path", |fake| {
+                put_field(fake, FOLDER, r"C:\Windows")
+            }),
+            ("a network path", |fake| {
+                put_field(fake, FOLDER, r"\\server\share")
+            }),
+            ("a blank folder", |fake| put_field(fake, FOLDER, " ")),
+            ("an empty folder", |fake| put_field(fake, FOLDER, "")),
+            ("a file that climbs out", |fake| {
+                put_field(fake, FILE, r"..\other.osu")
+            }),
+            ("a file that is no beatmap", |fake| {
+                put_field(fake, FILE, "song.mp3")
+            }),
+            ("an empty file", |fake| put_field(fake, FILE, "")),
+            ("a hash that is no hash", |fake| {
+                put_field(fake, MD5, "not a hash")
+            }),
+            ("an empty hash", |fake| put_field(fake, MD5, "")),
+        ];
+        for (what, spoil) in strange {
             let fake = Shared::new();
-            fake.put_text(MAP + field, 0x4000, text);
-            assert_eq!(fake.screen(), nothing, "accepted {text:?}");
+            spoil(&fake);
+            assert_eq!(fake.screen(), nothing, "accepted {what}");
         }
     }
 
@@ -366,7 +401,7 @@ mod tests {
         let fake = Shared::new();
         let mut select = fake.song_select();
         fake.put_u32(BEATMAP, 0);
-        for _ in 1..MOST_BLANKS {
+        for _ in 1..MAX_BLANKS {
             assert_eq!(
                 select.screen_after_pause(|| {}),
                 Some(Screen::SongSelect(None))
@@ -389,7 +424,7 @@ mod tests {
         let fake = Shared::new();
         let mut select = fake.song_select();
         fake.put_u32(BEATMAP, 0);
-        for _ in 1..MOST_BLANKS {
+        for _ in 1..MAX_BLANKS {
             select.screen_after_pause(|| {});
         }
         fake.put_u32(SCREEN, 0);

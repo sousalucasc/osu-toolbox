@@ -122,3 +122,7 @@ Following osu! is possible thanks to
 [rosu-pp](https://github.com/MaxOhn/rosu-pp).
 
 This is a fan project, not affiliated with osu! or ppy Pty Ltd.
+
+## License
+
+[MIT](LICENSE)

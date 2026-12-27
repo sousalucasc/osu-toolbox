@@ -11,11 +11,21 @@ const OSU_EXE: &str = "osu!.exe";
 /// Under Wine a few helper processes can also be called `osu!.exe` (e.g. the
 /// launcher), so the one using the most memory is the game itself.
 pub fn find_osu() -> Option<u32> {
-    find_process_named(OSU_EXE)
+    pick_osu(running_processes())
 }
 
-fn find_process_named(name: &str) -> Option<u32> {
-    let mut system = System::new().ok()?;
+/// What the choice of the osu! process needs to know about a process.
+struct Candidate {
+    pid: u32,
+    name: String,
+    is_thread: bool,
+    memory: u64,
+}
+
+fn running_processes() -> Vec<Candidate> {
+    let Ok(mut system) = System::new() else {
+        return Vec::new();
+    };
     system.refresh_processes_specifics(
         ProcessesToUpdate::All,
         true,
@@ -24,12 +34,24 @@ fn find_process_named(name: &str) -> Option<u32> {
     system
         .processes()
         .values()
+        .map(|process| Candidate {
+            pid: process.pid().as_u32(),
+            name: process.name().to_string_lossy().into_owned(),
+            is_thread: process.thread_kind().is_some(),
+            memory: process.memory(),
+        })
+        .collect()
+}
+
+fn pick_osu(processes: impl IntoIterator<Item = Candidate>) -> Option<u32> {
+    processes
+        .into_iter()
         // On Linux sysinfo also lists threads, and osu!'s threads share its
         // name; keep only real processes.
-        .filter(|process| process.thread_kind().is_none())
-        .filter(|process| process.name().eq_ignore_ascii_case(name))
-        .max_by_key(|process| process.memory())
-        .map(|process| process.pid().as_u32())
+        .filter(|process| !process.is_thread)
+        .filter(|process| process.name.eq_ignore_ascii_case(OSU_EXE))
+        .max_by_key(|process| process.memory)
+        .map(|process| process.pid)
 }
 
 /// Whether the process with this pid still exists.
@@ -46,7 +68,7 @@ pub fn is_alive(pid: u32) -> bool {
     system.process(pid).is_some()
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use std::{
         path::Path,
@@ -55,46 +77,77 @@ mod tests {
 
     use super::*;
 
-    /// A copy of `sleep` under another name, running for 30 seconds.
-    fn spawn_renamed_sleep(directory: &Path, name: &str) -> Child {
-        let renamed = directory.join(name);
-        std::fs::copy("/bin/sleep", &renamed).unwrap();
-        Command::new(&renamed).arg("30").spawn().unwrap()
+    fn candidate(pid: u32, name: &str, is_thread: bool, memory: u64) -> Candidate {
+        Candidate {
+            pid,
+            name: name.to_string(),
+            is_thread,
+            memory,
+        }
     }
 
-    fn stop(mut child: Child) {
+    #[test]
+    fn pick_osu_takes_the_biggest_process_named_osu_ignoring_case() {
+        let processes = vec![
+            candidate(1, "OSU!.EXE", false, 100),
+            candidate(2, "osu!.exe", false, 900),
+            candidate(3, "osu!.exe", false, 300),
+            candidate(4, "firefox", false, 5000),
+        ];
+        assert_eq!(pick_osu(processes), Some(2));
+    }
+
+    #[test]
+    fn pick_osu_skips_threads() {
+        let processes = vec![
+            candidate(1, "osu!.exe", true, 9000),
+            candidate(2, "osu!.exe", false, 10),
+        ];
+        assert_eq!(pick_osu(processes), Some(2));
+    }
+
+    #[test]
+    fn pick_osu_finds_nothing_without_a_match() {
+        assert_eq!(pick_osu(vec![candidate(1, "osu", false, 10)]), None);
+        assert_eq!(pick_osu(Vec::new()), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    const SLEEP_EXE: &str = "/bin/sleep";
+    #[cfg(target_os = "linux")]
+    const SLEEP_ARGS: [&str; 1] = ["30"];
+    #[cfg(windows)]
+    const SLEEP_EXE: &str = r"C:\Windows\System32\PING.EXE";
+    #[cfg(windows)]
+    const SLEEP_ARGS: [&str; 3] = ["-n", "30", "127.0.0.1"];
+
+    /// A copy of a long-running program under the name `osu!.exe`.
+    fn spawn_fake_osu(directory: &Path) -> Child {
+        let fake_osu = directory.join(OSU_EXE);
+        std::fs::copy(SLEEP_EXE, &fake_osu).unwrap();
+        Command::new(&fake_osu).args(SLEEP_ARGS).spawn().unwrap()
+    }
+
+    fn listed_as_osu(pid: u32) -> bool {
+        running_processes()
+            .iter()
+            .any(|process| process.pid == pid && process.name == OSU_EXE && !process.is_thread)
+    }
+
+    #[test]
+    fn a_renamed_program_is_listed_as_osu_while_it_runs() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut child = spawn_fake_osu(directory.path());
+        let pid = child.id();
+
+        let listed_while_running = listed_as_osu(pid);
+        let alive_while_running = is_alive(pid);
         child.kill().unwrap();
         child.wait().unwrap();
-    }
 
-    #[test]
-    fn find_process_named_matches_the_name_ignoring_case() {
-        let directory = tempfile::tempdir().unwrap();
-        let child = spawn_renamed_sleep(directory.path(), "osutest-7.exe");
-        let pid = child.id();
-
-        assert_eq!(find_process_named("OSUTEST-7.EXE"), Some(pid));
-        assert_eq!(find_process_named("osutest-8.exe"), None);
-        assert!(is_alive(pid));
-
-        stop(child);
-        assert_eq!(find_process_named("osutest-7.exe"), None);
+        assert!(listed_while_running);
+        assert!(alive_while_running);
+        assert!(!listed_as_osu(pid));
         assert!(!is_alive(pid));
-    }
-
-    #[test]
-    fn find_osu_finds_renamed_process() {
-        if find_osu().is_some() {
-            eprintln!("skipped: a real osu! is running and would be found instead");
-            return;
-        }
-        let directory = tempfile::tempdir().unwrap();
-        let child = spawn_renamed_sleep(directory.path(), OSU_EXE);
-        let pid = child.id();
-
-        assert_eq!(find_osu(), Some(pid));
-
-        stop(child);
-        assert_eq!(find_osu(), None);
     }
 }

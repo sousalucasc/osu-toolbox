@@ -51,3 +51,23 @@ impl MemSource for ProcessMemory {
             .collect())
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::read_u32;
+
+    static KNOWN_VALUE: u32 = 0x1234_5678;
+
+    #[test]
+    fn reads_its_own_memory_and_lists_the_region_holding_it() {
+        let memory = ProcessMemory::open(std::process::id()).unwrap();
+        let address = std::ptr::addr_of!(KNOWN_VALUE) as u64;
+
+        assert_eq!(read_u32(&memory, address).unwrap(), KNOWN_VALUE);
+        let regions = memory.regions().unwrap();
+        assert!(regions
+            .iter()
+            .any(|region| region.readable && region.start <= address && address < region.end));
+    }
+}

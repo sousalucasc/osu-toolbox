@@ -140,6 +140,33 @@ fn windows_path(path: &Path) -> String {
     format!("Z:{}", path.to_string_lossy().replace('/', "\\"))
 }
 
+/// The file of a release that is this app, as a Linux AppImage.
+pub const UPDATE_ASSET: &str = "osu-toolbox-x86_64.AppImage";
+
+/// The file an update replaces: the AppImage that runs, or nothing when the
+/// app was started some other way.
+pub fn update_target() -> Option<PathBuf> {
+    std::env::var_os("APPIMAGE")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Puts `bytes` in place of the app at `target`, ready to run. The new file is
+/// written beside it first, so a failure leaves the old app as it was.
+pub fn replace_file(target: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut staged = target.as_os_str().to_owned();
+    staged.push(".new");
+    let staged = PathBuf::from(staged);
+    let result = std::fs::write(&staged, bytes)
+        .and_then(|()| std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)))
+        .and_then(|()| std::fs::rename(&staged, target));
+    if result.is_err() {
+        std::fs::remove_file(&staged).ok();
+    }
+    result
+}
+
 /// Hides the system's pointer while it lives. On Linux the window system
 /// leaves the pointer alone, so this does nothing.
 pub struct HiddenPointer;

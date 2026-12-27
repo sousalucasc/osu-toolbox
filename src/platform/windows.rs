@@ -72,6 +72,25 @@ pub fn is_this_install(pid: u32, osu_dir: &Path) -> bool {
         })
 }
 
+/// The file of a release that is this app, as a Windows program.
+pub const UPDATE_ASSET: &str = "osu-toolbox.exe";
+
+/// The file an update replaces: the program that runs.
+pub fn update_target() -> Option<PathBuf> {
+    std::env::current_exe().ok()
+}
+
+/// Puts `bytes` in place of the running program at `target`. Windows won't
+/// overwrite a program that runs, so `self_replace` swaps it.
+pub fn replace_file(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut staged = target.as_os_str().to_owned();
+    staged.push(".new");
+    let staged = PathBuf::from(staged);
+    let result = std::fs::write(&staged, bytes).and_then(|()| self_replace::self_replace(&staged));
+    std::fs::remove_file(&staged).ok();
+    result
+}
+
 /// Hides the system's pointer while it lives, as the skin's cursor takes its
 /// place. Windows only applies this over this app's window.
 pub struct HiddenPointer;

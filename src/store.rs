@@ -161,8 +161,6 @@ pub struct Notice {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoticeAction {
     ChooseOsuFolder,
-    // Shown by the updater, which comes later.
-    #[allow(dead_code)]
     InstallUpdate,
 }
 
@@ -263,6 +261,25 @@ impl Store {
         }
         self.dismiss_notice(None, cx);
         self.load_library(Some(dir), cx);
+    }
+
+    /// A message that is not a problem, with a button if it has an `action`.
+    pub fn show_info(
+        &mut self,
+        text: impl Into<String>,
+        action: Option<NoticeAction>,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.notices;
+        self.notices += 1;
+        self.notice = Some(Notice {
+            id,
+            text: text.into(),
+            is_error: false,
+            can_undo: false,
+            action,
+        });
+        cx.notify();
     }
 
     pub fn show_error(

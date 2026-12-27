@@ -13,6 +13,7 @@ mod preview;
 mod settings;
 mod store;
 mod ui;
+mod update;
 
 use gpui_kit::*;
 

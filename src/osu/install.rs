@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use super::live;
 use crate::platform;
 use crate::settings::Settings;
 
@@ -11,11 +12,12 @@ use crate::settings::Settings;
 pub fn find() -> Option<PathBuf> {
     let from_env = std::env::var_os("OSU_PATH").map(PathBuf::from);
     let saved = Settings::load().osu_dir;
+    let running_osu = live::osu_processes().into_iter().next();
     first_osu_dir(
         from_env
             .into_iter()
             .chain(saved)
-            .chain(platform::osu_dir_candidates()),
+            .chain(platform::osu_dir_candidates(running_osu)),
     )
 }
 
@@ -36,7 +38,7 @@ pub fn is_running(osu_dir: &Path) -> bool {
 
 /// The id of this osu!'s process, if it is open.
 pub fn process(osu_dir: &Path) -> Option<u32> {
-    first_of_this_install(osu_memory::osu_processes(), |pid| {
+    first_of_this_install(live::osu_processes(), |pid| {
         platform::is_this_install(pid, osu_dir)
     })
 }
@@ -45,11 +47,6 @@ pub fn process(osu_dir: &Path) -> Option<u32> {
 /// helper that is also called `osu!.exe`, may be bigger and come first.
 fn first_of_this_install(pids: Vec<u32>, is_this: impl Fn(u32) -> bool) -> Option<u32> {
     pids.into_iter().find(|pid| is_this(*pid))
-}
-
-/// Where the app keeps its own files, such as backups.
-pub fn data_dir() -> PathBuf {
-    platform::data_dir()
 }
 
 /// The beatmap folder. Players can change it, and the choice is stored in

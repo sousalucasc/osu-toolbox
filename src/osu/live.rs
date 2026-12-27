@@ -8,11 +8,25 @@ use std::io;
 use std::path::Path;
 use std::time::Duration;
 
-use osu_memory::{ProcessMemory, Screen, SongSelect};
-
-pub use osu_memory::Picked;
+use osu_memory::{MemSource, ProcessMemory, SongSelect};
 
 use super::install;
+
+/// The beatmap highlighted in osu!'s song select.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Picked {
+    pub md5: String,
+    pub folder: String,
+    pub file: String,
+}
+
+/// What osu! is showing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Screen {
+    Elsewhere,
+    /// Song select, with the beatmap once it has settled.
+    SongSelect(Option<Picked>),
+}
 
 /// What osu! is doing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,8 +47,10 @@ pub enum Attach {
     Ready,
     /// The system did not let the app read the process.
     Blocked,
-    /// Could not open it, or its memory does not look like a known osu!.
-    NotFound,
+    /// The process could not be opened, or its memory does not look like a
+    /// known osu!. It may work later, for example once osu! has finished
+    /// starting.
+    Unavailable,
 }
 
 /// What the watcher needs from the game's memory.
@@ -45,42 +61,92 @@ pub trait GameMemory {
     fn screen(&mut self) -> Option<Screen>;
 }
 
-/// The real osu!, read through the `osu-memory` crate.
-#[derive(Default)]
-pub struct OsuMemory {
-    song_select: Option<SongSelect<ProcessMemory>>,
+/// The ids of the running osu! processes, the biggest in memory first.
+pub fn osu_processes() -> Vec<u32> {
+    osu_memory::osu_processes()
 }
 
-impl GameMemory for OsuMemory {
+/// The real osu!, read through the `osu-memory` crate.
+pub struct OsuMemory<M: MemSource = ProcessMemory> {
+    open: Box<dyn Fn(u32) -> io::Result<M> + Send>,
+    song_select: Option<SongSelect<M>>,
+}
+
+impl OsuMemory {
+    pub fn new() -> Self {
+        Self::opening_with(ProcessMemory::open)
+    }
+}
+
+impl<M: MemSource> OsuMemory<M> {
+    /// Reads the memory that `open` gives for a process id.
+    pub fn opening_with(open: impl Fn(u32) -> io::Result<M> + Send + 'static) -> Self {
+        Self {
+            open: Box::new(open),
+            song_select: None,
+        }
+    }
+}
+
+impl<M: MemSource> GameMemory for OsuMemory<M> {
     fn attach(&mut self, pid: u32) -> Attach {
         self.song_select = None;
-        let memory = match ProcessMemory::open(pid) {
+        let memory = match (self.open)(pid) {
             Ok(memory) => memory,
-            Err(error) => return attach_after_open_error(&error),
+            Err(error) => return attach_after_error(&error),
         };
-        self.song_select = SongSelect::find(memory);
-        if self.song_select.is_some() {
-            Attach::Ready
-        } else {
-            Attach::NotFound
+        match SongSelect::find(memory) {
+            Ok(song_select) => {
+                self.song_select = Some(song_select);
+                Attach::Ready
+            }
+            Err(error) => attach_after_error(&error),
         }
     }
 
     fn screen(&mut self) -> Option<Screen> {
-        self.song_select.as_mut()?.screen()
+        let screen = self.song_select.as_mut()?.screen()?;
+        Some(Screen::from(screen))
     }
 }
 
-fn attach_after_open_error(error: &io::Error) -> Attach {
+impl From<osu_memory::Screen> for Screen {
+    fn from(screen: osu_memory::Screen) -> Self {
+        match screen {
+            osu_memory::Screen::Elsewhere => Screen::Elsewhere,
+            osu_memory::Screen::SongSelect(picked) => Screen::SongSelect(picked.map(Picked::from)),
+        }
+    }
+}
+
+impl From<osu_memory::Picked> for Picked {
+    fn from(picked: osu_memory::Picked) -> Self {
+        Self {
+            md5: picked.md5,
+            folder: picked.folder,
+            file: picked.file,
+        }
+    }
+}
+
+fn attach_after_error(error: &io::Error) -> Attach {
     if error.kind() == io::ErrorKind::PermissionDenied {
         Attach::Blocked
     } else {
-        Attach::NotFound
+        Attach::Unavailable
     }
 }
 
 /// Searches in a row that found nothing, before it slows down.
 const MISSES_PER_STEP: u32 = 5;
+/// Each search reads a lot, so the wait grows with the steps, up to the last.
+const SEARCH_DELAYS: [Duration; 3] = [
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+];
+/// How often to look at the screen once attached.
+const ATTACHED_POLL: Duration = Duration::from_millis(200);
 
 /// Follows osu! as it opens, closes and changes beatmaps.
 pub struct Watcher {
@@ -92,7 +158,7 @@ pub struct Watcher {
 
 impl Watcher {
     pub fn new() -> Self {
-        Self::with_memory(OsuMemory::default())
+        Self::with_memory(OsuMemory::new())
     }
 
     /// For tests, with a game that is not really there.
@@ -122,7 +188,7 @@ impl Watcher {
         };
         match self.memory.attach(pid) {
             Attach::Blocked => Live::Blocked,
-            Attach::NotFound => {
+            Attach::Unavailable => {
                 self.misses += 1;
                 Live::Searching
             }
@@ -149,10 +215,11 @@ impl Watcher {
     /// How long to wait before the next look.
     pub fn delay(&self) -> Duration {
         if self.attached {
-            return Duration::from_millis(200);
+            return ATTACHED_POLL;
         }
-        // Each search reads a lot, so it slows down if it never works.
-        Duration::from_secs(2 << (self.misses / MISSES_PER_STEP).min(2))
+        let step = (self.misses / MISSES_PER_STEP) as usize;
+        let last_step = SEARCH_DELAYS.len() - 1;
+        SEARCH_DELAYS[step.min(last_step)]
     }
 }
 
@@ -160,6 +227,8 @@ impl Watcher {
 mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Arc;
+
+    use osu_memory::fake::{song_select_osu, FakeMemory};
 
     use super::*;
 
@@ -207,7 +276,7 @@ mod tests {
 
     #[test]
     fn poll_keeps_searching_when_patterns_are_missing() {
-        let (game, attaches) = FakeGame::new(Attach::NotFound, vec![]);
+        let (game, attaches) = FakeGame::new(Attach::Unavailable, vec![]);
         let mut watcher = Watcher::with_memory(game);
         assert_eq!(watcher.poll_process(Some(1)), Live::Searching);
         assert_eq!(watcher.poll_process(Some(1)), Live::Searching);
@@ -246,7 +315,7 @@ mod tests {
 
     #[test]
     fn searches_slow_down_but_never_stop() {
-        let (game, _) = FakeGame::new(Attach::NotFound, vec![]);
+        let (game, _) = FakeGame::new(Attach::Unavailable, vec![]);
         let mut watcher = Watcher::with_memory(game);
         assert_eq!(watcher.delay(), Duration::from_secs(2));
         for _ in 0..1000 {
@@ -262,8 +331,55 @@ mod tests {
     fn only_a_denied_open_is_blocked() {
         let denied = io::Error::from(io::ErrorKind::PermissionDenied);
         let gone = io::Error::from(io::ErrorKind::NotFound);
-        assert_eq!(attach_after_open_error(&denied), Attach::Blocked);
-        assert_eq!(attach_after_open_error(&gone), Attach::NotFound);
+        assert_eq!(attach_after_error(&denied), Attach::Blocked);
+        assert_eq!(attach_after_error(&gone), Attach::Unavailable);
+    }
+
+    const HASH: &str = "da8aae79c8f3306b5d65ec951874a7fb";
+
+    #[test]
+    fn the_crates_screen_is_mapped_to_the_apps_own() {
+        let mut game = OsuMemory::opening_with(|_pid| {
+            Ok(song_select_osu(
+                HASH,
+                "1 Artist - Title",
+                "Artist - Title [Hard].osu",
+            ))
+        });
+        assert_eq!(game.attach(1), Attach::Ready);
+        let expected = Picked {
+            md5: HASH.into(),
+            folder: "1 Artist - Title".into(),
+            file: "Artist - Title [Hard].osu".into(),
+        };
+        assert_eq!(game.screen(), Some(Screen::SongSelect(Some(expected))));
+    }
+
+    /// An osu! whose memory the system refuses to read.
+    struct Denied(FakeMemory);
+
+    impl MemSource for Denied {
+        fn read(&self, _addr: u64, _buf: &mut [u8]) -> io::Result<()> {
+            Err(io::ErrorKind::PermissionDenied.into())
+        }
+
+        fn regions(&self) -> io::Result<Vec<osu_memory::Region>> {
+            self.0.regions()
+        }
+    }
+
+    #[test]
+    fn memory_the_system_refuses_to_read_is_blocked() {
+        let mut game =
+            OsuMemory::opening_with(|_pid| Ok(Denied(song_select_osu(HASH, "folder", "map.osu"))));
+        assert_eq!(game.attach(1), Attach::Blocked);
+        assert_eq!(game.screen(), None);
+    }
+
+    #[test]
+    fn memory_without_osus_code_is_unavailable() {
+        let mut game = OsuMemory::opening_with(|_pid| Ok(FakeMemory::default()));
+        assert_eq!(game.attach(1), Attach::Unavailable);
     }
 
     #[test]

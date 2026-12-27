@@ -7,7 +7,8 @@ use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use crate::store::{NoticeAction, Store, StoreEvent};
+use crate::platform;
+use crate::store::{NoticeAction, NoticeKind, Store, StoreEvent};
 use crate::ui::art::{Art, Size};
 use crate::ui::collections::CollectionsView;
 use crate::ui::details::Cover;
@@ -17,7 +18,7 @@ use crate::ui::motion::{self, Tween};
 use crate::ui::skins::SkinsView;
 use crate::ui::trainer::TrainerView;
 use crate::ui::{self, icon, slant, thousands};
-use crate::update;
+use crate::update::{self, SharedReleases};
 
 const TAB_WIDTH: f32 = 150.0;
 /// How long good news stays on screen.
@@ -110,11 +111,13 @@ pub struct Toolbox {
     enter: Tween,
     notice: Tween,
     hide_notice: Option<Task<()>>,
+    /// Where new releases come from, for checking and for installing.
+    releases: SharedReleases,
     _subscriptions: Vec<Subscription>,
 }
 
 impl Toolbox {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(releases: SharedReleases, window: &mut Window, cx: &mut Context<Self>) -> Self {
         motion::init(cx);
         let store = cx.new(Store::new);
         let art = cx.new(|_| Art::default());
@@ -148,6 +151,7 @@ impl Toolbox {
             enter: Tween::between(0.0, 1.0, motion::SMOOTH),
             notice: Tween::at(0.0),
             hide_notice: None,
+            releases,
         };
         // Development builds are never behind a release.
         if !cfg!(debug_assertions) {
@@ -212,12 +216,13 @@ impl Toolbox {
     /// Looks for a newer release without holding up the window. Errors are
     /// silent: being offline is no reason to bother anyone.
     fn check_for_update(&mut self, cx: &mut Context<Self>) {
-        if update::target_file().is_none() {
+        if platform::update_target().is_none() {
             return;
         }
+        let releases = self.releases.clone();
         cx.spawn(async move |this, cx| {
             let release = cx
-                .background_spawn(async { update::newer_release(&update::GitHubReleases::new()) })
+                .background_spawn(async move { update::newer_release(releases.as_ref()) })
                 .await;
             let Some(release) = release else {
                 return;
@@ -234,7 +239,7 @@ impl Toolbox {
     /// Downloads and installs the release that was offered, then opens the
     /// new app and closes this one.
     fn install_update(&mut self, cx: &mut Context<Self>) {
-        let Some(target) = update::target_file() else {
+        let Some(target) = platform::update_target() else {
             return;
         };
         let Some(release) = self
@@ -245,17 +250,19 @@ impl Toolbox {
         };
         self.store
             .update(cx, |store, cx| store.show_progress("Updating...", cx));
+        let releases = self.releases.clone();
         cx.spawn(async move |this, cx| {
+            let release_for_retry = release.clone();
             let result = cx
                 .background_spawn(async move {
-                    update::install(&update::GitHubReleases::new(), &release, &target)?;
+                    update::install(releases.as_ref(), &release, &target)?;
                     update::restart(&target)
                 })
                 .await;
             this.update(cx, |this, cx| match result {
                 Ok(()) => cx.quit(),
                 Err(error) => this.store.update(cx, |store, cx| {
-                    store.show_error(error.to_string(), None, cx)
+                    store.show_update_failed(error.to_string(), release_for_retry, cx)
                 }),
             })
             .ok();
@@ -266,12 +273,14 @@ impl Toolbox {
     fn store_changed(&mut self, cx: &mut Context<Self>) {
         let store = self.store.read(cx);
         self.backdrop.set(store.in_view.clone());
-        let notice = store.notice.as_ref().map(|n| (n.id, n.keep));
+        let notice = store
+            .notice
+            .as_ref()
+            .map(|notice| (notice.id, notice.stays_until_read()));
         match notice {
-            Some((id, stays)) => {
+            Some((id, stays_until_read)) => {
                 self.notice.go(1.0, motion::SMOOTH);
-                // Problems, offers and progress stay until they are read or replaced.
-                self.hide_notice = (!stays).then(|| {
+                self.hide_notice = (!stays_until_read).then(|| {
                     cx.spawn(async move |this, cx| {
                         cx.background_executor().timer(NOTICE_TIME).await;
                         this.update(cx, |this, cx| {
@@ -494,7 +503,7 @@ impl Toolbox {
         let notice = self.store.read(cx).notice.clone()?;
         let shown = self.notice.animate(window);
         let theme = cx.theme();
-        let (icon_name, color) = if notice.is_error {
+        let (icon_name, color) = if notice.kind == NoticeKind::Error {
             ("triangle-alert", theme.danger)
         } else {
             ("check", theme.primary)

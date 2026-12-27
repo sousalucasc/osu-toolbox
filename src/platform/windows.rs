@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use winreg::enums::HKEY_CLASSES_ROOT;
 use winreg::RegKey;
 
+use super::staged_path;
+
 /// Keys that osu! stable registers when it associates with .osz/.osk files.
 /// lazer uses other names, so the two can't be confused.
 const REGISTRY_KEYS: [&str; 2] = [
@@ -14,7 +16,7 @@ const REGISTRY_KEYS: [&str; 2] = [
 
 /// Places osu! may be installed, best guess first: the Windows registry,
 /// then the default `%LOCALAPPDATA%\osu!`.
-pub fn osu_dir_candidates() -> Vec<PathBuf> {
+pub fn osu_dir_candidates(_running_osu: Option<u32>) -> Vec<PathBuf> {
     let from_registry = REGISTRY_KEYS.iter().filter_map(|key| registry_dir(key));
     let default = std::env::var_os("LOCALAPPDATA").map(|dir| Path::new(&dir).join("osu!"));
     from_registry.chain(default).collect()
@@ -36,8 +38,8 @@ fn dir_from_command(command: &str) -> Option<PathBuf> {
 }
 
 /// Starts `osu!.exe` with the `.osz`. The osu! that is open receives the file
-/// from this one, which closes.
-pub fn send_to_osu(osu_dir: &Path, osz: &Path) -> std::io::Result<()> {
+/// from this one, which closes. Any osu! does, so the process is not needed.
+pub fn send_to_osu(_pid: u32, osu_dir: &Path, osz: &Path) -> std::io::Result<()> {
     std::process::Command::new(osu_dir.join("osu!.exe"))
         .arg(osz)
         .spawn()?;
@@ -83,9 +85,7 @@ pub fn update_target() -> Option<PathBuf> {
 /// Puts `bytes` in place of the running program at `target`. Windows won't
 /// overwrite a program that runs, so `self_replace` swaps it.
 pub fn replace_file(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut staged = target.as_os_str().to_owned();
-    staged.push(".new");
-    let staged = PathBuf::from(staged);
+    let staged = staged_path(target);
     let result = std::fs::write(&staged, bytes).and_then(|()| self_replace::self_replace(&staged));
     std::fs::remove_file(&staged).ok();
     result

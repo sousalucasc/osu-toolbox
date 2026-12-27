@@ -1,7 +1,7 @@
 //! Everything that differs between operating systems. The rest of the app
 //! calls these functions and never asks which system it is on.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -27,4 +27,24 @@ pub fn data_dir() -> PathBuf {
     dirs::data_local_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join("osu-toolbox")
+}
+
+/// Where a new file is written beside `target` before it takes its place.
+pub fn staged_path(target: &Path) -> PathBuf {
+    let mut staged = target.as_os_str().to_owned();
+    staged.push(".new");
+    PathBuf::from(staged)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn staged_path_sits_beside_the_target() {
+        assert_eq!(
+            staged_path(Path::new("/apps/osu-toolbox.AppImage")),
+            Path::new("/apps/osu-toolbox.AppImage.new")
+        );
+    }
 }

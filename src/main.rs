@@ -15,6 +15,8 @@ mod store;
 mod ui;
 mod update;
 
+use std::sync::Arc;
+
 use gpui_kit::*;
 
 fn main() {
@@ -33,8 +35,9 @@ fn main() {
                 }),
                 ..Default::default()
             };
+            let releases: update::SharedReleases = Arc::new(update::GitHubReleases::new());
             gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| app::Toolbox::new(window, cx))
+                cx.new(|cx| app::Toolbox::new(releases, window, cx))
             })
             .detach_and_log_err(cx);
         });

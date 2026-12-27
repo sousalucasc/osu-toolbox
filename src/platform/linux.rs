@@ -7,12 +7,16 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
 
+use super::staged_path;
+
 const PROC: &str = "/proc";
 
 /// Places osu! may be installed, best guess first: the folder of the osu!
 /// that is open, osu-winello's default, then the default Wine prefix.
-pub fn osu_dir_candidates() -> Vec<PathBuf> {
-    let from_running_osu = osu_memory::find_osu().and_then(|pid| cwd_of(Path::new(PROC), pid));
+///
+/// `running_osu` is the process id of the osu! that is open, if any.
+pub fn osu_dir_candidates(running_osu: Option<u32>) -> Vec<PathBuf> {
+    let from_running_osu = running_osu.and_then(|pid| cwd_of(Path::new(PROC), pid));
     let from_winello = dirs::data_local_dir().map(|dir| dir.join("osu-wine/osu!"));
     from_running_osu
         .into_iter()
@@ -44,12 +48,8 @@ fn cwd_of(proc_root: &Path, pid: u32) -> Option<PathBuf> {
 /// The player's options file: the newest `osu!.<user>.cfg`. Wine does not
 /// always tell us the user name, so the file itself says who played last.
 pub fn user_cfg(osu_dir: &Path) -> Option<PathBuf> {
-    newest_user_cfg(osu_dir)
-}
-
-fn newest_user_cfg(dir: &Path) -> Option<PathBuf> {
     let modified = |path: &Path| -> Option<SystemTime> { path.metadata().ok()?.modified().ok() };
-    std::fs::read_dir(dir)
+    std::fs::read_dir(osu_dir)
         .ok()?
         .filter_map(Result::ok)
         .map(|entry| entry.path())
@@ -76,13 +76,10 @@ pub fn is_this_install(pid: u32, osu_dir: &Path) -> bool {
     }
 }
 
-/// Hands the `.osz` to the osu! that is open, which imports it. A new osu!
-/// would not do: it has to start inside the same Wine as the open one.
-pub fn send_to_osu(osu_dir: &Path, osz: &Path) -> io::Result<()> {
-    let pid = osu_memory::osu_processes()
-        .into_iter()
-        .find(|pid| is_this_install(*pid, osu_dir))
-        .ok_or_else(|| io::Error::other("Open osu! first."))?;
+/// Hands the `.osz` to the osu! that is open as process `pid`, which imports
+/// it. A new osu! would not do: it has to start inside the same Wine as the
+/// open one.
+pub fn send_to_osu(pid: u32, osu_dir: &Path, osz: &Path) -> io::Result<()> {
     wine_command(Path::new(PROC), pid, &osu_dir.join("osu!.exe"), osz)?.spawn()?;
     Ok(())
 }
@@ -155,9 +152,7 @@ pub fn update_target() -> Option<PathBuf> {
 /// written beside it first, so a failure leaves the old app as it was.
 pub fn replace_file(target: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    let mut staged = target.as_os_str().to_owned();
-    staged.push(".new");
-    let staged = PathBuf::from(staged);
+    let staged = staged_path(target);
     let result = write_to_disk(&staged, bytes)
         .and_then(|()| std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)))
         .and_then(|()| std::fs::rename(&staged, target));
@@ -194,6 +189,8 @@ mod tests {
 
     use super::*;
 
+    const SPAWN_ATTEMPTS: u32 = 20;
+
     fn touch(dir: &Path, name: &str, age: Duration) {
         let file = File::create(dir.join(name)).unwrap();
         let modified = SystemTime::now() - age;
@@ -202,37 +199,45 @@ mod tests {
     }
 
     #[test]
-    fn newest_user_cfg_ignores_plain_osu_cfg() {
+    fn user_cfg_ignores_plain_osu_cfg() {
         let dir = tempfile::tempdir().unwrap();
         touch(dir.path(), "osu!.cfg", Duration::ZERO);
         touch(dir.path(), "osu!.a.cfg", Duration::from_secs(100));
         touch(dir.path(), "osu!.b.cfg", Duration::from_secs(10));
-        assert_eq!(
-            newest_user_cfg(dir.path()),
-            Some(dir.path().join("osu!.b.cfg"))
-        );
+        assert_eq!(user_cfg(dir.path()), Some(dir.path().join("osu!.b.cfg")));
     }
 
     #[test]
-    fn newest_user_cfg_is_none_without_a_user_file() {
+    fn user_cfg_is_none_without_a_user_file() {
         let dir = tempfile::tempdir().unwrap();
         touch(dir.path(), "osu!.cfg", Duration::ZERO);
-        assert_eq!(newest_user_cfg(dir.path()), None);
+        assert_eq!(user_cfg(dir.path()), None);
     }
 
     /// A copy of `sleep` named `osu!.exe`, running inside `cwd`.
     fn spawn_fake_osu(copy_to: &Path, cwd: &Path) -> Child {
         let fake_osu = copy_to.join("osu!.exe");
         std::fs::copy("/bin/sleep", &fake_osu).unwrap();
-        Command::new(&fake_osu)
-            .arg("30")
-            .current_dir(cwd)
-            .spawn()
-            .unwrap()
+        spawn_retrying_when_busy(Command::new(&fake_osu).arg("30").current_dir(cwd))
+    }
+
+    /// Starts the program again if it is "busy": the file was just written,
+    /// and another thread forking at that moment can keep it busy for a
+    /// short while.
+    fn spawn_retrying_when_busy(command: &mut Command) -> Child {
+        for _ in 1..SPAWN_ATTEMPTS {
+            match command.spawn() {
+                Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                other => return other.unwrap(),
+            }
+        }
+        command.spawn().unwrap()
     }
 
     #[test]
-    fn is_this_install_rejects_other_folder() {
+    fn is_this_install_only_for_the_folder_it_runs_in() {
         let (a, b, bin) = (
             tempfile::tempdir().unwrap(),
             tempfile::tempdir().unwrap(),

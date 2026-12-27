@@ -11,6 +11,7 @@ use crate::osu::collection_db::{self, Collection, Database, SaveError};
 use crate::osu::install;
 use crate::osu::osu_db::{self, Beatmap};
 use crate::osu::skin::{self, Skin};
+use crate::platform;
 use crate::settings::{self, Settings};
 use crate::update::Release;
 
@@ -37,7 +38,7 @@ impl Library {
     /// Loads `dir`, or the osu! folder found on this system.
     fn load(dir: Option<PathBuf>) -> Self {
         match dir.or_else(install::find) {
-            Some(dir) => Self::load_from(dir, install::data_dir()),
+            Some(dir) => Self::load_from(dir, platform::data_dir()),
             None => Self::default(),
         }
     }
@@ -153,12 +154,30 @@ pub struct Notice {
     /// Different for each notice.
     pub id: usize,
     pub text: String,
-    pub is_error: bool,
+    pub kind: NoticeKind,
     pub can_undo: bool,
     /// A button next to the text.
     pub action: Option<NoticeAction>,
-    /// Stays until dismissed instead of hiding by itself.
-    pub keep: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeKind {
+    /// Something that worked, or news.
+    Info,
+    /// Something that takes a while.
+    Progress,
+    Error,
+}
+
+impl Notice {
+    /// Whether it stays until read or replaced, instead of hiding by itself.
+    /// Problems and progress do, and so does anything with a button to press.
+    pub fn stays_until_read(&self) -> bool {
+        match self.kind {
+            NoticeKind::Info => self.action.is_some(),
+            NoticeKind::Progress | NoticeKind::Error => true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -307,25 +326,12 @@ impl Store {
         action: Option<NoticeAction>,
         cx: &mut Context<Self>,
     ) {
-        let id = self.notices;
-        self.notices += 1;
-        self.notice = Some(Notice {
-            id,
-            text: text.into(),
-            is_error: false,
-            can_undo: false,
-            action,
-            keep: action.is_some(),
-        });
-        cx.notify();
+        self.push_notice(NoticeKind::Info, text.into(), action, cx);
     }
 
     /// A message for something that takes a while. It stays until replaced.
     pub fn show_progress(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
-        self.show_info(text, None, cx);
-        if let Some(notice) = &mut self.notice {
-            notice.keep = true;
-        }
+        self.push_notice(NoticeKind::Progress, text.into(), None, cx);
     }
 
     pub fn show_error(
@@ -334,15 +340,37 @@ impl Store {
         action: Option<NoticeAction>,
         cx: &mut Context<Self>,
     ) {
+        self.push_notice(NoticeKind::Error, text.into(), action, cx);
+    }
+
+    /// Shows what went wrong with installing `release`, and keeps the release
+    /// to be offered again once the error is read.
+    pub fn show_update_failed(
+        &mut self,
+        text: impl Into<String>,
+        release: Release,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_error(text, None, cx);
+        self.offer_update(release, cx);
+    }
+
+    /// Replaces the notice. Every notice gets its own id.
+    fn push_notice(
+        &mut self,
+        kind: NoticeKind,
+        text: String,
+        action: Option<NoticeAction>,
+        cx: &mut Context<Self>,
+    ) {
         let id = self.notices;
         self.notices += 1;
         self.notice = Some(Notice {
             id,
-            text: text.into(),
-            is_error: true,
+            text,
+            kind,
             can_undo: false,
             action,
-            keep: true,
         });
         cx.notify();
     }
@@ -384,32 +412,27 @@ impl Store {
         cx: &mut Context<Self>,
     ) -> bool {
         let ok = result.is_ok();
-        let id = self.notices;
-        self.notices += 1;
-        self.notice = Some(match result {
-            Ok(changed) => Notice {
-                id,
-                text: if changed {
+        match result {
+            Ok(changed) => {
+                let text = if changed {
                     done
                 } else {
                     "Nothing to change".into()
-                },
-                is_error: false,
-                can_undo: changed && can_undo,
-                action: None,
-                keep: false,
-            },
-            Err(text) => Notice {
-                id,
-                text,
-                is_error: true,
-                can_undo: false,
-                action: None,
-                keep: true,
-            },
-        });
-        cx.notify();
+                };
+                self.push_notice(NoticeKind::Info, text, None, cx);
+                if changed && can_undo {
+                    self.allow_undo_of_notice();
+                }
+            }
+            Err(text) => self.push_notice(NoticeKind::Error, text, None, cx),
+        }
         ok
+    }
+
+    fn allow_undo_of_notice(&mut self) {
+        if let Some(notice) = &mut self.notice {
+            notice.can_undo = true;
+        }
     }
 
     /// Writes `collection.db`. `Ok(false)` means it already was like that.
@@ -459,7 +482,7 @@ pub mod tests {
 
     use gpui_kit::{AppContext, TestAppContext};
 
-    use super::{Collection, Database, Library, NoticeAction, Settings, Store};
+    use super::{Collection, Database, Library, NoticeAction, NoticeKind, Settings, Store};
     use crate::update::Release;
 
     /// A folder with only a `collection.db`, removed at the end of the test.
@@ -535,7 +558,7 @@ pub mod tests {
         store.update(cx, |store, cx| {
             assert!(!store.library.errors.is_empty());
             assert!(!store.edit_collections("done", |c| c.clear(), cx));
-            assert!(store.notice.as_ref().unwrap().is_error);
+            assert_eq!(store.notice.as_ref().unwrap().kind, NoticeKind::Error);
         });
         assert_eq!(
             std::fs::read(osu.0.join("collection.db")).unwrap(),
@@ -550,7 +573,7 @@ pub mod tests {
         store.update(cx, |store, cx| {
             store.use_osu_dir(osu.0.clone(), cx);
             let notice = store.notice.as_ref().unwrap();
-            assert!(notice.is_error);
+            assert_eq!(notice.kind, NoticeKind::Error);
             assert_eq!(notice.action, Some(NoticeAction::ChooseOsuFolder));
         });
         assert!(!osu.0.join("settings.json").exists());
@@ -568,7 +591,11 @@ pub mod tests {
         let osu = FakeOsu::new("offer");
         let store = cx.new(|_| osu.store());
         store.update(cx, |store, cx| {
-            store.use_osu_dir(osu.0.clone(), cx);
+            store.show_error(
+                "osu! stable wasn't found.",
+                Some(NoticeAction::ChooseOsuFolder),
+                cx,
+            );
             let error_id = store.notice.as_ref().unwrap().id;
 
             store.offer_update(newer_release(), cx);
@@ -588,11 +615,46 @@ pub mod tests {
         let osu = FakeOsu::new("offer-dismissed");
         let store = cx.new(|_| osu.store());
         store.update(cx, |store, cx| {
-            store.notice = None;
             store.offer_update(newer_release(), cx);
             store.dismiss_notice(None, cx);
             assert!(store.notice.is_none());
             assert!(store.pending_update.is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_failed_install_offers_the_update_again_after_the_error(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("offer-retry");
+        let store = cx.new(|_| osu.store());
+        store.update(cx, |store, cx| {
+            store.offer_update(newer_release(), cx);
+            let release = store.take_pending_update().unwrap();
+            store.show_progress("Updating...", cx);
+
+            store.show_update_failed("The update failed.", release, cx);
+            let error = store.notice.as_ref().unwrap();
+            assert_eq!(error.kind, NoticeKind::Error);
+
+            let error_id = error.id;
+            store.dismiss_notice(Some(error_id), cx);
+            let notice = store.notice.as_ref().unwrap();
+            assert_eq!(notice.action, Some(NoticeAction::InstallUpdate));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn only_problems_progress_and_buttons_stay_until_read(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("stays");
+        let store = cx.new(|_| osu.store());
+        store.update(cx, |store, cx| {
+            store.show_info("Done", None, cx);
+            assert!(!store.notice.as_ref().unwrap().stays_until_read());
+            store.show_info("Out now", Some(NoticeAction::InstallUpdate), cx);
+            assert!(store.notice.as_ref().unwrap().stays_until_read());
+            store.show_progress("Working", cx);
+            assert!(store.notice.as_ref().unwrap().stays_until_read());
+            store.show_error("Broke", None, cx);
+            assert!(store.notice.as_ref().unwrap().stays_until_read());
         });
     }
 

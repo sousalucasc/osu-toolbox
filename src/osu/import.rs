@@ -43,14 +43,14 @@ pub fn create(
     // osu! would extract folders inside other folders somewhere else.
     let open = osu_dir
         .filter(|_| folder.parent() == Some(songs_dir))
-        .filter(|dir| install::is_running(dir));
-    let Some(osu_dir) = open else {
+        .and_then(|dir| Some((dir, install::process(dir)?)));
+    let Some((osu_dir, pid)) = open else {
         beatmap_file::create(original, folder, changes, version)?;
         return Ok(Created::Written);
     };
 
     let work = work_dir(&std::env::temp_dir().join("osu-toolbox-import"))?;
-    let sent = send(osu_dir, folder, original, &work, changes, version);
+    let sent = send(pid, osu_dir, folder, original, &work, changes, version);
     // If osu! has not added it yet, it may still need the file.
     if !matches!(sent, Ok(Created::Sent)) {
         let _ = std::fs::remove_dir_all(&work);
@@ -59,6 +59,7 @@ pub fn create(
 }
 
 fn send(
+    pid: u32,
     osu_dir: &Path,
     folder: &Path,
     original: &Path,
@@ -70,7 +71,7 @@ fn send(
     std::fs::create_dir(&new)?;
     let map = beatmap_file::create(original, &new, changes, version)?;
     let osz = pack(folder, &new, work)?;
-    platform::send_to_osu(osu_dir, &osz)?;
+    platform::send_to_osu(pid, osu_dir, &osz)?;
     let added = folder.join(map.file_name().unwrap_or_default());
     Ok(if wait(&osz, &added, LONGEST_WAIT) {
         Created::Added

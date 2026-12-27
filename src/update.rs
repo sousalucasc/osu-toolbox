@@ -2,8 +2,9 @@
 
 use std::fmt;
 use std::io::{self, Read};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -14,7 +15,11 @@ use crate::platform;
 const LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/sousalucasc/osu-toolbox/releases/latest";
 const CHECKSUMS_NAME: &str = "SHA256SUMS";
+const MAX_RELEASE_JSON_BYTES: u64 = 4 << 20;
 const MAX_DOWNLOAD_BYTES: u64 = 512 << 20;
+/// A stalled connection must not hang an update forever.
+const RELEASE_JSON_TIMEOUT: Duration = Duration::from_secs(60);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Release {
@@ -40,26 +45,39 @@ pub trait Releases {
     fn download(&self, url: &str) -> io::Result<Vec<u8>>;
 }
 
+/// The one source the app shares between checking and installing.
+pub type SharedReleases = Arc<dyn Releases + Send + Sync>;
+
 pub struct GitHubReleases {
-    agent: ureq::Agent,
+    /// For the small JSON about a release: gives up soon.
+    json_agent: ureq::Agent,
+    /// For the files, which take longer.
+    download_agent: ureq::Agent,
 }
 
 impl GitHubReleases {
     pub fn new() -> Self {
-        let agent = ureq::Agent::config_builder()
-            .user_agent("osu-toolbox")
-            .https_only(true)
-            .timeout_connect(Some(Duration::from_secs(10)))
-            .timeout_recv_response(Some(Duration::from_secs(30)))
-            .build()
-            .into();
-        Self { agent }
+        Self {
+            json_agent: agent_giving_up_after(RELEASE_JSON_TIMEOUT),
+            download_agent: agent_giving_up_after(DOWNLOAD_TIMEOUT),
+        }
     }
+}
 
-    fn get(&self, url: &str) -> io::Result<ureq::Body> {
-        let response = self.agent.get(url).call().map_err(io::Error::other)?;
-        Ok(response.into_body())
-    }
+fn agent_giving_up_after(whole_request: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .user_agent("osu-toolbox")
+        .https_only(true)
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_recv_response(Some(Duration::from_secs(30)))
+        .timeout_global(Some(whole_request))
+        .build()
+        .into()
+}
+
+fn get(agent: &ureq::Agent, url: &str) -> io::Result<ureq::Body> {
+    let response = agent.get(url).call().map_err(io::Error::other)?;
+    Ok(response.into_body())
 }
 
 #[derive(Deserialize)]
@@ -92,16 +110,16 @@ fn parse_release(json: &str) -> io::Result<Release> {
 impl Releases for GitHubReleases {
     fn latest(&self) -> io::Result<Release> {
         let mut json = String::new();
-        self.get(LATEST_RELEASE_URL)?
+        get(&self.json_agent, LATEST_RELEASE_URL)?
             .into_reader()
-            .take(4 << 20)
+            .take(MAX_RELEASE_JSON_BYTES)
             .read_to_string(&mut json)?;
         parse_release(&json)
     }
 
     fn download(&self, url: &str) -> io::Result<Vec<u8>> {
         let mut bytes = Vec::new();
-        self.get(url)?
+        get(&self.download_agent, url)?
             .into_reader()
             .take(MAX_DOWNLOAD_BYTES)
             .read_to_end(&mut bytes)?;
@@ -159,21 +177,16 @@ fn parse_version(text: &str) -> Option<(u64, u64, u64)> {
 }
 
 /// The latest release, if it is newer than this app.
-pub fn newer_release(releases: &impl Releases) -> Option<Release> {
+pub fn newer_release(releases: &dyn Releases) -> Option<Release> {
     let release = releases.latest().ok()?;
     is_newer(env!("CARGO_PKG_VERSION"), &release.version).then_some(release)
-}
-
-/// The file an update would replace, if this app can update itself.
-pub fn target_file() -> Option<PathBuf> {
-    platform::update_target()
 }
 
 /// Downloads this system's file of `release`, checks it against the release's
 /// `SHA256SUMS` and puts it in place of `target`. Nothing changes unless the
 /// check passes.
 pub fn install(
-    releases: &impl Releases,
+    releases: &dyn Releases,
     release: &Release,
     target: &Path,
 ) -> Result<(), UpdateError> {
@@ -222,16 +235,21 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
-    /// Serves files from memory, by url.
+    /// Serves files from memory, by url, and a latest release if it has one.
     struct FakeReleases {
+        latest: Option<Release>,
         files: Vec<(String, Vec<u8>)>,
     }
 
     impl Releases for FakeReleases {
         fn latest(&self) -> io::Result<Release> {
-            Err(io::Error::other("not needed"))
+            self.latest
+                .clone()
+                .ok_or_else(|| io::Error::other("no release published"))
         }
 
         fn download(&self, url: &str) -> io::Result<Vec<u8>> {
@@ -251,6 +269,7 @@ mod tests {
         let name = platform::UPDATE_ASSET;
         let sums = format!("{}  {name}\n", sha256_hex(published_hash_of));
         let releases = FakeReleases {
+            latest: None,
             files: vec![
                 ("app-url".into(), NEW_APP.to_vec()),
                 ("sums-url".into(), sums.into_bytes()),
@@ -294,6 +313,42 @@ mod tests {
         assert!(!is_newer("0.1.0", "not a version"));
     }
 
+    fn release_with_version(version: &str) -> Release {
+        Release {
+            version: version.into(),
+            assets: Vec::new(),
+        }
+    }
+
+    fn releases_with_latest(latest: Option<Release>) -> FakeReleases {
+        FakeReleases {
+            latest,
+            files: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_newer_release_is_offered() {
+        let releases = releases_with_latest(Some(release_with_version("v9999.0.0")));
+        let offered = newer_release(&releases);
+        assert_eq!(
+            offered.map(|release| release.version).as_deref(),
+            Some("v9999.0.0")
+        );
+    }
+
+    #[test]
+    fn the_same_version_is_not_offered() {
+        let current = format!("v{}", env!("CARGO_PKG_VERSION"));
+        let releases = releases_with_latest(Some(release_with_version(&current)));
+        assert_eq!(newer_release(&releases), None);
+    }
+
+    #[test]
+    fn no_answer_from_the_source_offers_nothing() {
+        assert_eq!(newer_release(&releases_with_latest(None)), None);
+    }
+
     #[test]
     fn install_refuses_on_hash_mismatch() {
         let dir = tempfile::tempdir().unwrap();
@@ -305,7 +360,7 @@ mod tests {
     }
 
     #[test]
-    fn install_errors_when_asset_missing() {
+    fn install_refuses_when_the_release_has_no_file_for_this_system() {
         let dir = tempfile::tempdir().unwrap();
         let target = installed_app(dir.path());
         let (releases, mut release) = release_publishing(NEW_APP);
@@ -329,7 +384,7 @@ mod tests {
     }
 
     #[test]
-    fn install_errors_when_checksums_missing() {
+    fn install_refuses_when_the_release_has_no_checksums() {
         let dir = tempfile::tempdir().unwrap();
         let target = installed_app(dir.path());
         let (releases, mut release) = release_publishing(NEW_APP);

@@ -17,7 +17,7 @@ mod source;
 pub mod fake;
 
 pub use offsets::{global_offset, local_offset, OffsetAddresses};
-pub use process::{find_osu, is_alive};
+pub use process::{find_osu, is_alive, osu_processes};
 pub use process_memory::ProcessMemory;
 pub use scan::{scan_patterns, scan_patterns_below, Pattern};
 pub use song_select::{Picked, Screen, SongSelect};

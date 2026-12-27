@@ -11,7 +11,13 @@ const OSU_EXE: &str = "osu!.exe";
 /// Under Wine a few helper processes can also be called `osu!.exe` (e.g. the
 /// launcher), so the one using the most memory is the game itself.
 pub fn find_osu() -> Option<u32> {
-    pick_osu(running_processes())
+    osu_processes().into_iter().next()
+}
+
+/// The pids of every running osu! stable, the biggest in memory first.
+/// For telling several installs apart: the first one is what [`find_osu`] picks.
+pub fn osu_processes() -> Vec<u32> {
+    osu_pids_by_memory(running_processes())
 }
 
 /// What the choice of the osu! process needs to know about a process.
@@ -43,15 +49,16 @@ fn running_processes() -> Vec<Candidate> {
         .collect()
 }
 
-fn pick_osu(processes: impl IntoIterator<Item = Candidate>) -> Option<u32> {
-    processes
+fn osu_pids_by_memory(processes: impl IntoIterator<Item = Candidate>) -> Vec<u32> {
+    let mut osus: Vec<Candidate> = processes
         .into_iter()
         // On Linux sysinfo also lists threads, and osu!'s threads share its
         // name; keep only real processes.
         .filter(|process| !process.is_thread)
         .filter(|process| process.name.eq_ignore_ascii_case(OSU_EXE))
-        .max_by_key(|process| process.memory)
-        .map(|process| process.pid)
+        .collect();
+    osus.sort_by_key(|process| std::cmp::Reverse(process.memory));
+    osus.into_iter().map(|process| process.pid).collect()
 }
 
 /// Whether the process with this pid still exists.
@@ -87,29 +94,29 @@ mod tests {
     }
 
     #[test]
-    fn pick_osu_takes_the_biggest_process_named_osu_ignoring_case() {
+    fn osu_pids_come_biggest_first_ignoring_case() {
         let processes = vec![
             candidate(1, "OSU!.EXE", false, 100),
             candidate(2, "osu!.exe", false, 900),
             candidate(3, "osu!.exe", false, 300),
             candidate(4, "firefox", false, 5000),
         ];
-        assert_eq!(pick_osu(processes), Some(2));
+        assert_eq!(osu_pids_by_memory(processes), vec![2, 3, 1]);
     }
 
     #[test]
-    fn pick_osu_skips_threads() {
+    fn osu_pids_skip_threads() {
         let processes = vec![
             candidate(1, "osu!.exe", true, 9000),
             candidate(2, "osu!.exe", false, 10),
         ];
-        assert_eq!(pick_osu(processes), Some(2));
+        assert_eq!(osu_pids_by_memory(processes), vec![2]);
     }
 
     #[test]
-    fn pick_osu_finds_nothing_without_a_match() {
-        assert_eq!(pick_osu(vec![candidate(1, "osu", false, 10)]), None);
-        assert_eq!(pick_osu(Vec::new()), None);
+    fn osu_pids_find_nothing_without_a_match() {
+        assert!(osu_pids_by_memory(vec![candidate(1, "osu", false, 10)]).is_empty());
+        assert!(osu_pids_by_memory(Vec::new()).is_empty());
     }
 
     #[cfg(target_os = "linux")]

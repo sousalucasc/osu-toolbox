@@ -36,7 +36,15 @@ pub fn is_running(osu_dir: &Path) -> bool {
 
 /// The id of this osu!'s process, if it is open.
 pub fn process(osu_dir: &Path) -> Option<u32> {
-    osu_memory::find_osu().filter(|pid| platform::is_this_install(*pid, osu_dir))
+    first_of_this_install(osu_memory::osu_processes(), |pid| {
+        platform::is_this_install(pid, osu_dir)
+    })
+}
+
+/// The first process that belongs to this install: another install, or a
+/// helper that is also called `osu!.exe`, may be bigger and come first.
+fn first_of_this_install(pids: Vec<u32>, is_this: impl Fn(u32) -> bool) -> Option<u32> {
+    pids.into_iter().find(|pid| is_this(*pid))
 }
 
 /// Where the app keeps its own files, such as backups.
@@ -100,6 +108,15 @@ mod tests {
             candidate.path().to_path_buf(),
         ]);
         assert_eq!(found.as_deref(), Some(from_env.path()));
+    }
+
+    #[test]
+    fn first_of_this_install_skips_other_installs() {
+        assert_eq!(
+            first_of_this_install(vec![10, 20], |pid| pid == 20),
+            Some(20)
+        );
+        assert_eq!(first_of_this_install(vec![10, 20], |_| false), None);
     }
 
     #[test]

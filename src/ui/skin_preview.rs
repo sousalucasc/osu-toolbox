@@ -182,6 +182,15 @@ impl SkinPreview {
         }
     }
 
+    /// Stops drawing while another window has the focus, like osu! while you
+    /// play, so the game picks up where it was and costs nothing meanwhile.
+    fn hold_still(&mut self) {
+        self.last = Instant::now();
+        if let Some(speakers) = &mut self.speakers {
+            speakers.stop_slide();
+        }
+    }
+
     /// Brings the game to this moment.
     fn catch_up(&mut self) {
         let Some(assets) = self.assets.clone() else {
@@ -551,10 +560,15 @@ fn is_letter(key: &str) -> bool {
 impl Render for SkinPreview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.fit_stage(cx);
-        self.draw(cx);
-        if self.assets.is_some() {
-            // Only happens while this is on screen.
-            window.request_animation_frame();
+        if window.is_window_active() {
+            self.draw(cx);
+            if self.assets.is_some() {
+                // Only happens while this is on screen.
+                window.request_animation_frame();
+            }
+        } else {
+            // Focusing the window again draws it all, which wakes this up.
+            self.hold_still();
         }
         let picture = self.render_picture(cx).into_any_element();
         let controls = self.render_controls(cx).into_any_element();
@@ -583,6 +597,8 @@ mod tests {
         TestAppContext, Window,
     };
 
+    use std::time::{Duration, Instant};
+
     use super::{is_letter, SkinPreview, KINDS};
 
     /// The inside of the result panel at its narrowest: 360 less its padding.
@@ -594,6 +610,30 @@ mod tests {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             div().w(px(NARROWEST)).child(self.0.clone())
         }
+    }
+
+    #[gpui_kit::test]
+    fn holds_still_while_the_window_is_in_the_background(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let mut preview = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(SkinPreview::new);
+            preview = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let preview = preview.unwrap();
+        cx.run_until_parked();
+        let long_ago = Instant::now() - Duration::from_secs(5);
+        preview.update(cx, |preview, _| preview.last = long_ago);
+
+        cx.deactivate_window();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+
+        // Coming back carries on from where it stopped, not 5 seconds later.
+        preview.update(cx, |preview, _| {
+            assert!(preview.last.elapsed() < Duration::from_secs(1));
+        });
     }
 
     #[gpui_kit::test]

@@ -12,6 +12,7 @@ use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
+use super::confirm::{self, Question, Request};
 use super::split::{self, SidePanel};
 use super::{clipped, count, empty, icon, panel, panel_header, thousands};
 use crate::download::finder::Finder;
@@ -89,6 +90,59 @@ impl DownloadsView {
             .filter_map(|md5| found.get(md5).copied())
             .filter(|set| !library.has(MapLink::Set(*set)))
             .collect()
+    }
+
+    /// The missing beatmaps that the last search found on no server.
+    fn nobody_has(&self, cx: &App) -> HashSet<String> {
+        let progress = self.finder.progress();
+        if progress.running || !progress.done {
+            return HashSet::new();
+        }
+        let missing = self.store.read(cx).library.all_missing().into_iter();
+        let nowhere = missing.filter(|md5| progress.absent.contains(*md5));
+        nowhere.cloned().collect()
+    }
+
+    fn ask_to_remove_nobody_has(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let doomed = self.nobody_has(cx);
+        if doomed.is_empty() {
+            return;
+        }
+        let pronoun = if doomed.len() == 1 { "it" } else { "them" };
+        let view = cx.entity();
+        let request = Request {
+            question: Question {
+                title: format!(
+                    "Remove {} from every collection?",
+                    count(doomed.len(), "beatmap", "beatmaps")
+                ),
+                message: format!("No download server has {pronoun}. You can undo this."),
+                rows: Vec::new(),
+                action: "remove".to_owned(),
+            },
+            extra: None,
+            run: Box::new(move |_, _, cx| {
+                view.update(cx, |this, cx| {
+                    this.remove_from_every_collection(&doomed, cx)
+                });
+            }),
+        };
+        confirm::ask(request, window, cx);
+    }
+
+    fn remove_from_every_collection(&mut self, md5s: &HashSet<String>, cx: &mut Context<Self>) {
+        self.store.update(cx, |store, cx| {
+            let done = format!(
+                "Removed {} from every collection",
+                count(md5s.len(), "missing beatmap", "missing beatmaps")
+            );
+            let change = |collections: &mut Vec<Collection>| {
+                for c in collections {
+                    c.beatmap_md5s.retain(|md5| !md5s.contains(md5));
+                }
+            };
+            store.edit_collections(done, change, cx);
+        });
     }
 
     /// For the sidebar.
@@ -389,10 +443,33 @@ impl DownloadsView {
                 .loading(progress.running)
                 .on_click(cx.listener(|this, _, _, cx| this.find(cx)))
         };
+        let nobody_has = self.nobody_has(cx).len();
+        let remove = (nobody_has > 0).then(|| {
+            Button::new("remove-nobody-has")
+                .debug_selector(|| "remove-nobody-has".into())
+                .outline()
+                .small()
+                .label(format!("Remove {} nobody has", thousands(nobody_has)))
+                .on_click(
+                    cx.listener(|this, _, window, cx| this.ask_to_remove_nobody_has(window, cx)),
+                )
+        });
+        let actions = h_flex()
+            .ml_auto()
+            .gap_2()
+            .children(remove)
+            .child(action.debug_selector(|| "finder-action".into()).small());
+        // In a narrow panel the actions go under the title.
+        let header = panel_header("Missing from collections", note, cx)
+            .h_auto()
+            .min_h(px(48.))
+            .py_1()
+            .flex_wrap()
+            .child(actions);
         let warning = cx.theme().warning;
         v_flex()
             .flex_shrink_0()
-            .child(panel_header("Missing from collections", note, cx).child(action.small()))
+            .child(header)
             .children(progress.error.map(|error| {
                 div()
                     .px_4()
@@ -705,11 +782,19 @@ impl Render for DownloadsView {
 mod tests {
     // Not `super::*`: it would replace #[test] with GPUI's own.
     use gpui_kit::base::Root;
-    use gpui_kit::{px, size, AppContext, ClipboardItem, TestAppContext};
+    use gpui_kit::{
+        div, px, size, AppContext, ClipboardItem, Context, Entity, IntoElement, Modifiers,
+        MouseButton, ParentElement, Render, Styled, TestAppContext, VisualTestContext,
+    };
+
+    use std::time::Duration;
 
     use super::Server;
-    use super::{Destination, DownloadsView, MapLink};
+    use super::{Collection, Destination, DownloadsView, Finder, MapLink, Store};
+    use crate::settings::Settings;
     use crate::store::tests::FakeOsu;
+    use crate::ui::confirm::{Confirm, HOLD_TIME};
+    use crate::ui::split;
 
     #[gpui_kit::test]
     fn pasted_links_go_to_the_chosen_collection(cx: &mut TestAppContext) {
@@ -785,5 +870,128 @@ mod tests {
         assert!(button.right() <= panel.right(), "{button:?} {panel:?}");
         let name = cx.debug_bounds("destination").unwrap();
         assert!(name.right() <= button.left(), "{name:?} {button:?}");
+    }
+
+    struct Window {
+        view: Entity<DownloadsView>,
+        confirm: Entity<Confirm>,
+    }
+
+    impl Render for Window {
+        fn render(&mut self, _: &mut gpui_kit::Window, _: &mut Context<Self>) -> impl IntoElement {
+            let content = div().size_full().relative();
+            content.child(self.view.clone()).child(self.confirm.clone())
+        }
+    }
+
+    /// Nothing is installed. "Farm" has "aa" and "bb", "Jumps" has "bb" and
+    /// "cc", and the server only has "cc".
+    fn searched<'a>(
+        osu: &FakeOsu,
+        cx: &'a mut TestAppContext,
+    ) -> (
+        Entity<DownloadsView>,
+        Entity<Store>,
+        &'a mut VisualTestContext,
+    ) {
+        std::fs::create_dir_all(osu.0.join("data")).unwrap();
+        std::fs::write(osu.0.join("data/bbd-index.json"), r#"{"cc":[12,1]}"#).unwrap();
+        cx.update(gpui_kit::init);
+        let store = cx.new(|_| osu.store());
+        store.update(cx, |store, cx| {
+            let change = |c: &mut Vec<Collection>| {
+                c[0].beatmap_md5s.push("bb".into());
+                c.push(Collection {
+                    name: "Jumps".into(),
+                    beatmap_md5s: vec!["bb".into(), "cc".into()],
+                });
+            };
+            assert!(store.edit_collections("Added", change, cx));
+        });
+        let mut made = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let confirm = Confirm::shared(store.clone(), window, cx);
+            let view = cx.new(|cx| DownloadsView::new(store.clone(), cx));
+            made = Some(view.clone());
+            let screen = cx.new(|_| Window { view, confirm });
+            Root::new(screen, window, cx)
+        });
+        let view = made.unwrap();
+        let data = osu.0.join("data");
+        view.update(cx, |view, cx| {
+            view.finder = Finder::new(&data);
+            view.find(cx);
+        });
+        // The search is on its own thread, not on the test's clock.
+        while view.read_with(cx, |view, _| view.finder.progress().running) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        (view, store, cx)
+    }
+
+    #[gpui_kit::test]
+    fn what_no_server_has_is_removed_from_every_collection_after_asking(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("nobody-has");
+        let (view, store, cx) = searched(&osu, cx);
+        let before = osu.saved();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.nobody_has(cx), ["aa".into(), "bb".into()].into());
+        });
+
+        let remove = cx.debug_bounds("remove-nobody-has").unwrap().center();
+        cx.simulate_click(remove, Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(osu.saved(), before, "it asks first");
+
+        let button = cx.debug_bounds("hold-to-delete").unwrap().center();
+        cx.simulate_mouse_down(button, MouseButton::Left, Modifiers::default());
+        cx.executor().advance_clock(HOLD_TIME);
+        cx.run_until_parked();
+        assert!(osu.saved()[0].1.is_empty());
+        assert_eq!(osu.saved()[1].1, ["cc"]);
+        assert!(cx.debug_bounds("remove-nobody-has").is_none());
+
+        store.update(cx, |store, cx| store.undo(cx));
+        assert_eq!(osu.saved(), before);
+    }
+
+    #[gpui_kit::test]
+    fn what_was_not_looked_up_is_not_said_to_be_nowhere(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("added-after-search");
+        let (view, store, cx) = searched(&osu, cx);
+        store.update(cx, |store, cx| {
+            let change = |c: &mut Vec<Collection>| c[0].beatmap_md5s.push("dd".into());
+            assert!(store.edit_collections("Added", change, cx));
+        });
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.nobody_has(cx), ["aa".into(), "bb".into()].into());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn both_actions_fit_in_the_narrowest_missing_panel(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("narrow-actions");
+        cx.update(|cx| {
+            let settings = Settings {
+                osu_dir: None,
+                panel_widths: [("missing-beatmaps".to_owned(), 360.0)].into(),
+            };
+            let file = osu.0.join("settings.json");
+            settings.save_to(&file).unwrap();
+            split::init(file, cx);
+        });
+        let (_, _, cx) = searched(&osu, cx);
+        cx.simulate_resize(size(px(1080.), px(620.)));
+        cx.run_until_parked();
+
+        let panel = cx.debug_bounds("split-left").unwrap();
+        assert_eq!(panel.size.width, px(360.));
+        for action in ["remove-nobody-has", "finder-action"] {
+            let button = cx.debug_bounds(action).unwrap();
+            assert!(button.left() >= panel.left(), "{action} {button:?}");
+            assert!(button.right() <= panel.right(), "{action} {button:?}");
+        }
     }
 }

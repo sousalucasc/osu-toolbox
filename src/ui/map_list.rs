@@ -946,7 +946,9 @@ mod tests {
     use std::sync::Arc;
 
     use gpui_kit::base::Root;
-    use gpui_kit::{px, size, App, AppContext, Entity, Modifiers, TestAppContext, VisualTestContext};
+    use gpui_kit::{
+        px, size, App, AppContext, Entity, Modifiers, TestAppContext, VisualTestContext,
+    };
 
     use super::{columns_that_fit, header_label, Art, Column, Item, MapList, Scope};
     use crate::osu::collection_db::Collection;

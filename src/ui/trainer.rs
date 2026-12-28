@@ -1285,7 +1285,7 @@ impl Render for TrainerView {
             .child(div().flex_1().min_h_0().child(editor));
         split::row(ROW)
             .left(SidePanel::TrainerBeatmaps, "Beatmaps", self.list.clone())
-            .main(360.0, "Editor", workspace)
+            .main(440.0, "Editor", workspace)
     }
 }
 
@@ -1944,8 +1944,10 @@ mod tests {
         assert!(cx.debug_bounds("long-AR").is_some());
         assert_eq!(cx.debug_bounds("name-AR").unwrap().size.width, px(168.));
 
-        cx.simulate_resize(size(px(760.), px(700.)));
+        // Still side by side, with the editor at its narrowest.
+        cx.simulate_resize(size(px(820.), px(700.)));
         cx.run_until_parked();
+        assert!(cx.debug_bounds("switch-Editor").is_none());
         assert!(cx.debug_bounds("long-AR").is_none());
         assert_eq!(cx.debug_bounds("name-AR").unwrap().size.width, px(112.));
     }

@@ -872,9 +872,9 @@ mod tests {
         assert_eq!(collections(688.0), Layout::DetailsSwitched);
         assert_eq!(collections(687.0), Layout::OneAtATime);
         // Without a right panel there are no details to put on a switch.
-        let trainer = |row_width| layout_for(row_width, 360.0, Some(320.0), None);
-        assert_eq!(trainer(688.0), Layout::SideBySide);
-        assert_eq!(trainer(687.0), Layout::OneAtATime);
+        let trainer = |row_width| layout_for(row_width, 440.0, Some(320.0), None);
+        assert_eq!(trainer(768.0), Layout::SideBySide);
+        assert_eq!(trainer(767.0), Layout::OneAtATime);
     }
 
     #[gpui_kit::test]

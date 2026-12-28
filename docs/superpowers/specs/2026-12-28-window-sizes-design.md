@@ -23,7 +23,7 @@ A row has a main part and up to two side panels. The row picks one of three layo
 
 ## Trainer details (item 3)
 
-- Editor main part minimum drops from 520 to 360.
+- Editor main part minimum drops from 520 to 440.
 - When the editor is narrower than 520: slider label column goes from 168 to 112 px and the long description under each label hides (the short name stays; put the long one in a tooltip on the name).
 - The summary and presets wrap instead of overflowing. Nothing may be cut off without an ellipsis plus the hover that shows the full text (the app already has `clipped`).
 - Height under 620: the editor already scrolls; the footer with the create button stays visible at the bottom.

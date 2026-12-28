@@ -17,6 +17,7 @@ use super::confirm::{self, Request};
 use super::details::Details;
 use super::map_list::{menu_item, DraggedMaps, MapList, MapListEvent};
 use super::motion::{self, Tween};
+use super::split::{self, SidePanel};
 use super::{count, empty, icon, panel, panel_header, thousands};
 use crate::links::MapLink;
 use crate::osu::collection_db::{combine, free_name, Collection, Combine};
@@ -699,9 +700,7 @@ impl CollectionsView {
             );
         let muted = cx.theme().muted_foreground;
         panel(cx)
-            .w(px(248.))
-            .flex_shrink_0()
-            .h_full()
+            .size_full()
             .child(header)
             .child(
                 div()
@@ -733,7 +732,7 @@ impl CollectionsView {
     }
 
     fn render_details(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let card = panel(cx).w(px(304.)).flex_shrink_0().h_full();
+        let card = panel(cx).size_full();
         if self.details.is_empty() {
             return card.child(empty(
                 "mouse-pointer-2",
@@ -906,14 +905,69 @@ impl Render for CollectionsView {
         let collections = self.render_collections(cx).into_any_element();
         let details = self.render_details(window, cx).into_any_element();
         let naming = self.render_naming(dim, cx);
-        h_flex()
-            .relative()
-            .size_full()
-            .items_start()
-            .gap_2()
-            .child(collections)
-            .child(div().flex_1().min_w_0().h_full().child(self.list.clone()))
-            .child(details)
-            .children(naming)
+        let row = split::row("collections")
+            .left(SidePanel::Collections, collections)
+            .main(480.0, self.list.clone())
+            .right(SidePanel::BeatmapDetails, details);
+        div().relative().size_full().child(row).children(naming)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: it would replace #[test] with GPUI's own.
+    use gpui_kit::base::Root;
+    use gpui_kit::{
+        div, px, size, AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled,
+        TestAppContext, Window,
+    };
+
+    use super::{Art, CollectionsView};
+    use crate::settings::Settings;
+    use crate::store::tests::FakeOsu;
+    use crate::ui::split;
+
+    /// The view, padded like a screen in the app.
+    struct Screen(Entity<CollectionsView>);
+
+    impl Render for Screen {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .px(px(split::SCREEN_PADDING))
+                .child(self.0.clone())
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_list_keeps_room_in_the_smallest_window(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("smallest-window");
+        let settings_file = osu.0.join("settings.json");
+        let widths = [("collections", 420.0), ("beatmap-details", 480.0)];
+        let settings = Settings {
+            osu_dir: None,
+            panel_widths: widths
+                .map(|(panel, width)| (panel.to_owned(), width))
+                .into(),
+        };
+        settings.save_to(&settings_file).unwrap();
+        cx.update(gpui_kit::init);
+        cx.update(|cx| split::init(settings_file, cx));
+        let store = cx.new(|_| osu.store());
+        let art = cx.new(|_| Art::default());
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let home = cx.focus_handle();
+            let view = cx.new(|cx| CollectionsView::new(store, art, home, window, cx));
+            let screen = cx.new(|_| Screen(view));
+            Root::new(screen, window, cx)
+        });
+        cx.simulate_resize(size(px(1080.), px(620.)));
+        cx.run_until_parked();
+
+        let list = cx.debug_bounds("split-main").unwrap().size.width;
+        assert!(list >= px(480.), "{list:?}");
+        // The stored widths were used: the panels are wider than by default.
+        let collections = cx.debug_bounds("split-left").unwrap().size.width;
+        assert!(collections > px(248.), "{collections:?}");
     }
 }

@@ -18,6 +18,7 @@ use super::art::{Art, Size};
 use super::confirm::{self, Request};
 use super::details::Cover;
 use super::map_list::{MapList, MapListEvent};
+use super::split::{self, SidePanel};
 use super::{duration, empty, icon, number, panel, star_pill};
 use crate::osu::beatmap_file::{self, ar_at_rate, od_at_rate, Changes, Difficulty, DT};
 use crate::osu::import::{self, Created};
@@ -1110,26 +1111,14 @@ impl Render for TrainerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let editor = self.render_editor(window, cx);
         let follow = self.render_follow(cx).into_any_element();
-        h_flex()
+        let workspace = v_flex()
             .size_full()
-            .items_start()
             .gap_2()
-            .child(
-                div()
-                    .w(px(420.))
-                    .flex_shrink_0()
-                    .h_full()
-                    .child(self.list.clone()),
-            )
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .gap_2()
-                    .child(follow)
-                    .child(div().flex_1().min_h_0().child(editor)),
-            )
+            .child(follow)
+            .child(div().flex_1().min_h_0().child(editor));
+        split::row("trainer")
+            .left(SidePanel::TrainerBeatmaps, self.list.clone())
+            .main(520.0, workspace)
     }
 }
 

@@ -192,7 +192,7 @@ struct Resize {
 }
 
 impl Resize {
-    fn to(self, width: f32, window: &mut Window, cx: &mut App) {
+    fn set_shown_width(self, width: f32, window: &mut Window, cx: &mut App) {
         let widest = self.room.min(self.limits.max).max(self.limits.min);
         let width = width.clamp(self.limits.min, widest);
         // Pushing against the end of a small window keeps the chosen width.
@@ -217,10 +217,10 @@ impl Resize {
             Side::Right => -KEY_STEP,
         };
         match key {
-            "left" => self.to(self.shown - wider_by, window, cx),
-            "right" => self.to(self.shown + wider_by, window, cx),
-            "home" => self.to(self.limits.min, window, cx),
-            "end" => self.to(self.limits.max, window, cx),
+            "left" => self.set_shown_width(self.shown - wider_by, window, cx),
+            "right" => self.set_shown_width(self.shown + wider_by, window, cx),
+            "home" => self.set_shown_width(self.limits.min, window, cx),
+            "end" => self.set_shown_width(self.limits.max, window, cx),
             "enter" => self.reset(window, cx),
             _ => return,
         }
@@ -458,7 +458,7 @@ impl RenderOnce for Row {
                     Side::Left => pointer - event.bounds.left(),
                     Side::Right => event.bounds.right() - pointer,
                 };
-                resize.to(f32::from(from_edge) - GAP / 2.0, window, cx);
+                resize.set_shown_width(f32::from(from_edge) - GAP / 2.0, window, cx);
             })
     }
 }

@@ -17,6 +17,7 @@ use gpui_kit::*;
 use super::art::Art;
 use super::confirm::{self, Request};
 use super::map_list::{MapList, MapListEvent, Scope};
+use super::split::{self, SidePanel};
 use super::{count, empty, file_size, icon, panel, panel_header, thousands};
 use crate::osu::cleaner::{self, Deleted, Kind, SetFiles};
 use crate::osu::install;
@@ -918,19 +919,10 @@ impl Render for CleanerView {
                 self.list.clone().into_any_element(),
             ),
         };
-        h_flex()
-            .size_full()
-            .items_start()
-            .gap_2()
-            .child(
-                panel(cx)
-                    .w(px(320.))
-                    .flex_shrink_0()
-                    .h_full()
-                    .child(tabs)
-                    .child(choices),
-            )
-            .child(div().flex_1().min_w_0().h_full().child(content))
+        let choices = panel(cx).size_full().child(tabs).child(choices);
+        split::row("cleaner")
+            .left(SidePanel::CleanerChoices, choices)
+            .main(480.0, content)
     }
 }
 

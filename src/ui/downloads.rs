@@ -12,6 +12,7 @@ use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
+use super::split::{self, SidePanel};
 use super::{count, empty, icon, panel, panel_header, thousands};
 use crate::download::finder::Finder;
 use crate::download::queue::{self, Job, Queue, State};
@@ -674,28 +675,19 @@ impl Render for DownloadsView {
                 )))
         });
 
-        h_flex()
+        let missing_panel = panel(cx)
             .size_full()
-            .items_start()
-            .gap_2()
-            .child(
-                panel(cx)
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .child(finder)
-                    .child(div().flex_1().min_h_0().child(missing_list)),
-            )
-            .child(
-                panel(cx)
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .child(queue_header)
-                    .children(import)
-                    .child(div().flex_1().min_h_0().child(queue))
-                    .child(destination),
-            )
+            .child(finder)
+            .child(div().flex_1().min_h_0().child(missing_list));
+        let queue_panel = panel(cx)
+            .size_full()
+            .child(queue_header)
+            .children(import)
+            .child(div().flex_1().min_h_0().child(queue))
+            .child(destination);
+        split::row("downloads")
+            .left(SidePanel::MissingBeatmaps, missing_panel)
+            .main(440.0, queue_panel)
     }
 }
 

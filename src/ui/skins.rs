@@ -12,6 +12,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::skin_preview::SkinPreview;
+use super::split::{self, SidePanel};
 use super::{count, empty, icon, panel, panel_header};
 use crate::osu::install;
 use crate::osu::skin::{self, Part, Skin};
@@ -375,9 +376,7 @@ impl SkinsView {
         panel(cx)
             .id("result")
             .overflow_y_scroll()
-            .w(relative(0.44))
-            .flex_shrink_0()
-            .h_full()
+            .size_full()
             .p_4()
             .gap_4()
             .child(preview)
@@ -499,47 +498,38 @@ impl Render for SkinsView {
             .size_full()
             .into_any_element()
         };
-        h_flex()
+        let mix = panel(cx)
             .size_full()
-            .items_start()
-            .gap_2()
+            .child(panel_header("Mix", "", cx).child(reset.small()))
             .child(
-                panel(cx)
-                    .w(px(256.))
-                    .flex_shrink_0()
-                    .h_full()
-                    .child(panel_header("Mix", "", cx).child(reset.small()))
-                    .child(
-                        v_flex()
-                            .id("slots")
-                            .flex_1()
-                            .min_h_0()
-                            .px_2()
-                            .pb_2()
-                            .gap(px(2.))
-                            .overflow_y_scroll()
-                            .children(slots),
-                    ),
-            )
-            .child(
-                panel(cx)
+                v_flex()
+                    .id("slots")
                     .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .child(panel_header(
-                        format!("Choose: {}", slot_label(self.slot).0),
-                        count(total, "skin", "skins"),
-                        cx,
-                    ))
-                    .child(
-                        div()
-                            .relative()
-                            .flex_1()
-                            .min_h_0()
-                            .child(list)
-                            .vertical_scrollbar(&self.scroll),
-                    ),
-            )
-            .child(result)
+                    .min_h_0()
+                    .px_2()
+                    .pb_2()
+                    .gap(px(2.))
+                    .overflow_y_scroll()
+                    .children(slots),
+            );
+        let choices = panel(cx)
+            .size_full()
+            .child(panel_header(
+                format!("Choose: {}", slot_label(self.slot).0),
+                count(total, "skin", "skins"),
+                cx,
+            ))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(list)
+                    .vertical_scrollbar(&self.scroll),
+            );
+        split::row("skins")
+            .left(SidePanel::SkinMix, mix)
+            .main(240.0, choices)
+            .right(SidePanel::SkinResult, result)
     }
 }

@@ -121,7 +121,11 @@ impl Library {
         }
         let recipe = made_difficulty::recipe(&map.difficulty)?;
         let is_original = |other: &&Beatmap| {
-            other.difficulty == recipe.original && other.folder.trim() == map.folder.trim()
+            other.difficulty == recipe.original
+                && other.folder.trim() == map.folder.trim()
+                // A pack can have the same difficulty name for many songs.
+                && other.title == map.title
+                && other.creator == map.creator
         };
         let original = self.maps.iter().find(is_original)?;
         Some((original, recipe))
@@ -582,6 +586,23 @@ pub mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn the_original_is_of_the_same_song_in_a_pack() {
+        let map = |title: &str, difficulty: &str| Beatmap {
+            title: title.into(),
+            difficulty: difficulty.into(),
+            folder: "1 Pack".into(),
+            made_here: difficulty.contains('('),
+            ..Default::default()
+        };
+        let osu = FakeOsu::new("pack");
+        let mut library = Library::load_from(osu.0.clone(), osu.0.join("data"));
+        library.maps = Arc::new(vec![map("One", "Hard"), map("Two", "Hard")]);
+        let original = |made: Beatmap| library.original_of(&made).map(|(m, _)| m.title.clone());
+        assert_eq!(original(map("Two", "Hard (0.9x)")), Some("Two".into()));
+        assert_eq!(original(map("Three", "Hard (0.9x)")), None);
     }
 
     #[gpui_kit::test]

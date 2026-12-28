@@ -67,8 +67,8 @@ struct Chosen {
 impl Chosen {
     /// The folder matters because the same beatmap can be in two of them.
     fn is_picked(&self, map: &Beatmap) -> bool {
-        let identity = |m: &Beatmap| (m.md5.clone(), m.folder.clone(), m.file.clone());
-        identity(&self.picked) == identity(map)
+        let picked = &self.picked;
+        picked.md5 == map.md5 && picked.folder == map.folder && picked.file == map.file
     }
 }
 
@@ -1641,6 +1641,7 @@ mod tests {
                       [Difficulty]\nOverallDifficulty:8\n\n[HitObjects]\n100,50,1000,1,0\n";
         std::fs::write(folder.join("hard.osu"), source).unwrap();
         let hard = Beatmap {
+            title: "a".into(),
             difficulty: "Hard".into(),
             ar: 8.0,
             od: 8.0,

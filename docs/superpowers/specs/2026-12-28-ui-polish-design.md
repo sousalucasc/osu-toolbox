@@ -56,8 +56,8 @@ Not goals: new features, new colours, a light theme, changing what gets deleted,
 | Collections | left | 248 | 200 | 420 | 480 |
 | Beatmap details | right | 304 | 260 | 480 | 480 |
 | Trainer beatmaps | left | 420 | 320 | 640 | 520 |
-| Skin mix | left | 256 | 200 | 400 | 240 |
-| Skin result | right | 44% | 360 | 900 | 240 |
+| Skin mix | left | 256 | 200 | 400 | 360 |
+| Skin result | right | 44% | 360 | 900 | 360 |
 | Cleaner choices | left | 320 | 300 | 480 | 480 |
 | Missing beatmaps (Downloads) | left | 50% | 360 | 1200 | 440 |
 

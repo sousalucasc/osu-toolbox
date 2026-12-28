@@ -13,7 +13,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::art::Art;
-use super::confirm::{self, Request};
+use super::confirm::{self, Question, Request};
 use super::details::Details;
 use super::map_list::{menu_item, DraggedMaps, MapList, MapListEvent};
 use super::motion::{self, Tween};
@@ -329,16 +329,19 @@ impl CollectionsView {
             n => format!("Delete {n} collections?"),
         };
         let request = Request {
-            title,
-            message: format!(
-                "Only the {what} will be deleted. The files of {whose} beatmaps stay."
-            ),
-            rows,
-            action: match doomed.len() {
-                1 => "delete".to_owned(),
-                n => format!("delete {n} collections"),
+            question: Question {
+                title,
+                message: format!(
+                    "Only the {what} will be deleted. The files of {whose} beatmaps stay."
+                ),
+                rows,
+                action: match doomed.len() {
+                    1 => "delete".to_owned(),
+                    n => format!("delete {n} collections"),
+                },
             },
-            run: Box::new(move |_, cx| {
+            extra: None,
+            run: Box::new(move |_, _, cx| {
                 view.update(cx, |this, cx| {
                     // They may have changed while the question was open.
                     let library = this.store.read(cx).library.clone();

@@ -3,8 +3,9 @@
 
 use std::time::{Duration, Instant};
 
-use gpui_kit::base::FocusTrapElement;
+use gpui_kit::base::{A11yDisabledExt, FocusTrapElement};
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -20,10 +21,10 @@ pub const HOLD_TIME: Duration = Duration::from_millis(1500);
 /// How long the speakers stay open for the last sound.
 const LAST_SOUND: Duration = Duration::from_millis(400);
 
-type Run = Box<dyn FnOnce(&mut Window, &mut App)>;
+type Run = Box<dyn FnOnce(bool, &mut Window, &mut App)>;
 
-/// What is about to be deleted.
-pub struct Request {
+/// What the question says.
+pub struct Question {
     /// The question at the top.
     pub title: String,
     pub message: String,
@@ -31,8 +32,40 @@ pub struct Request {
     pub rows: Vec<(String, String)>,
     /// What the button says after "Hold to".
     pub action: String,
-    /// Runs once the button was held long enough.
+}
+
+/// Something that only goes if the player also ticks it.
+#[allow(dead_code)] // Until the Cleaner asks with one.
+pub struct Extra {
+    pub label: String,
+    /// What is asked while it is ticked.
+    pub question: Question,
+    /// Nothing is left to delete without it, so the button waits for the tick.
+    pub is_everything: bool,
+}
+
+/// What is about to be deleted.
+pub struct Request {
+    pub question: Question,
+    pub extra: Option<Extra>,
+    /// Runs once the button was held long enough, with whether the extra was
+    /// ticked.
     pub run: Run,
+}
+
+impl Request {
+    /// What is asked, with the extra ticked or not.
+    fn asked(&self, ticked: bool) -> &Question {
+        match &self.extra {
+            Some(extra) if ticked => &extra.question,
+            _ => &self.question,
+        }
+    }
+
+    fn waits_for_the_tick(&self, ticked: bool) -> bool {
+        let is_everything = self.extra.as_ref().is_some_and(|extra| extra.is_everything);
+        is_everything && !ticked
+    }
 }
 
 /// So that any screen can ask.
@@ -66,6 +99,8 @@ pub struct Confirm {
     store: Entity<Store>,
     request: Option<Request>,
     holding: Option<Holding>,
+    /// Whether the extra of the question was ticked.
+    ticked: bool,
     /// The bar going back after the button is let go.
     letting_go: Tween,
     dim: Tween,
@@ -90,6 +125,7 @@ impl Confirm {
                 store,
                 request: None,
                 holding: None,
+                ticked: false,
                 letting_go: Tween::at(0.0),
                 dim: Tween::at(0.0),
                 speakers: None,
@@ -119,6 +155,7 @@ impl Confirm {
             self.previous_focus = window.focused(cx);
         }
         self.request = Some(request);
+        self.ticked = false;
         self.holding = None;
         self.letting_go = Tween::at(0.0);
         self.dim.go(1.0, motion::FAST);
@@ -158,7 +195,10 @@ impl Confirm {
     }
 
     fn hold(&mut self, by: HeldBy, window: &mut Window, cx: &mut Context<Self>) {
-        if self.holding.is_some() || !self.is_open() {
+        let Some(request) = &self.request else {
+            return;
+        };
+        if self.holding.is_some() || request.waits_for_the_tick(self.ticked) {
             return;
         }
         let sound = self.speakers.as_ref().map(|speakers| {
@@ -203,10 +243,18 @@ impl Confirm {
         if let Some(speakers) = &self.speakers {
             speakers.mix(hold_sound::done());
         }
+        let ticked = self.ticked;
         if let Some(request) = self.close(window, cx) {
             // Later, because it may ask something else.
-            window.defer(cx, move |window, cx| (request.run)(window, cx));
+            window.defer(cx, move |window, cx| (request.run)(ticked, window, cx));
         }
+    }
+
+    fn tick_extra(&mut self, on: bool, cx: &mut Context<Self>) {
+        // What the button would delete changes, so the hold starts over.
+        self.let_go(cx);
+        self.ticked = on;
+        cx.notify();
     }
 
     /// How far the button is, from 0 to 1.
@@ -234,7 +282,20 @@ impl Confirm {
         cx.stop_propagation();
     }
 
-    fn render_button(&self, action: &str, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_tick(&self, extra: &Extra, cx: &mut Context<Self>) -> impl IntoElement {
+        let tick = Checkbox::new("confirm-extra-box")
+            .label(extra.label.clone())
+            .checked(self.ticked)
+            .on_click(cx.listener(|this, on: &bool, _, cx| this.tick_extra(*on, cx)));
+        div().debug_selector(|| "confirm-extra".into()).child(tick)
+    }
+
+    fn render_button(
+        &self,
+        action: &str,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let progress = self.progress();
         let held = self.holding.is_some();
         let theme = cx.theme();
@@ -260,8 +321,9 @@ impl Confirm {
             .border_color(theme.input)
             .bg(theme.secondary)
             .focus_visible(move |s| s.border_color(ring))
-            .cursor_pointer()
-            .when(!held, |el| el.hover(move |s| s.bg(hover)))
+            .when(!enabled, |el| el.opacity(0.5).cursor_default())
+            .when(enabled, |el| el.cursor_pointer())
+            .when(enabled && !held, |el| el.hover(move |s| s.bg(hover)))
             .child(
                 div()
                     .absolute()
@@ -301,13 +363,20 @@ impl Confirm {
                     this.let_go_of(HeldBy::Mouse, cx);
                 }
             }))
+            .a11y_disabled(!enabled)
     }
 
     fn render_card(&self, request: &Request, dim: f32, cx: &mut Context<Self>) -> impl IntoElement {
-        let button = self.render_button(&request.action, cx).into_any_element();
+        let question = request.asked(self.ticked);
+        let enabled = !request.waits_for_the_tick(self.ticked);
+        let button = self
+            .render_button(&question.action, enabled, cx)
+            .into_any_element();
+        let extra = request.extra.as_ref();
+        let tick = extra.map(|extra| self.render_tick(extra, cx).into_any_element());
         let theme = cx.theme();
         let muted = theme.muted_foreground;
-        let rows = request
+        let rows = question
             .rows
             .iter()
             .enumerate()
@@ -326,7 +395,7 @@ impl Confirm {
         v_flex()
             .id("confirm")
             .role(Role::AlertDialog)
-            .aria_label(request.title.clone())
+            .aria_label(question.title.clone())
             .occlude()
             .w(px(480.))
             .p_6()
@@ -352,11 +421,11 @@ impl Confirm {
                             .min_w_0()
                             .text_lg()
                             .font_weight(FontWeight::BOLD)
-                            .child(request.title.clone()),
+                            .child(question.title.clone()),
                     ),
             )
-            .child(div().child(request.message.clone()))
-            .when(!request.rows.is_empty(), |el| {
+            .child(div().child(question.message.clone()))
+            .when(!question.rows.is_empty(), |el| {
                 el.child(
                     v_flex()
                         .id("confirm-rows")
@@ -369,6 +438,7 @@ impl Confirm {
                         .children(rows),
                 )
             })
+            .children(tick)
             .child(
                 h_flex()
                     .gap_3()
@@ -422,7 +492,7 @@ impl Render for Confirm {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: it would replace #[test] with GPUI's own.
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::rc::Rc;
     use std::time::Duration;
 
@@ -433,7 +503,7 @@ mod tests {
         TestAppContext, VisualTestContext,
     };
 
-    use super::{ask, Confirm, Request, HOLD_TIME};
+    use super::{ask, Confirm, Extra, Question, Request, HOLD_TIME};
     use crate::store::tests::FakeOsu;
 
     /// The question open in a window, and how many times it was carried out.
@@ -459,11 +529,9 @@ mod tests {
         let ran = runs.clone();
         cx.update(|window, cx| {
             let request = Request {
-                title: "Delete 2 files forever?".into(),
-                message: "Gone".into(),
-                rows: vec![("Videos".into(), "2 GB".into())],
-                action: "delete".into(),
-                run: Box::new(move |_, _| ran.set(ran.get() + 1)),
+                question: question(),
+                extra: None,
+                run: Box::new(move |_, _, _| ran.set(ran.get() + 1)),
             };
             ask(request, window, cx);
         });
@@ -472,6 +540,143 @@ mod tests {
     }
 
     struct Holder(Entity<Confirm>);
+
+    fn question() -> Question {
+        Question {
+            title: "Delete 2 files forever?".into(),
+            message: "Gone".into(),
+            rows: vec![("Videos".into(), "2 GB".into())],
+            action: "delete".into(),
+        }
+    }
+
+    /// Whether the extra was ticked, each time a question was carried out.
+    type Ticks = Rc<RefCell<Vec<bool>>>;
+
+    fn ask_with_extra(is_everything: bool, ticks: &Ticks, cx: &mut VisualTestContext) {
+        let ticks = ticks.clone();
+        cx.update(|window, cx| {
+            let request = Request {
+                question: question(),
+                extra: Some(Extra {
+                    label: "Also the backgrounds".into(),
+                    question: question(),
+                    is_everything,
+                }),
+                run: Box::new(move |ticked, _, _| ticks.borrow_mut().push(ticked)),
+            };
+            ask(request, window, cx);
+        });
+        cx.run_until_parked();
+    }
+
+    fn hold_with_the_mouse(cx: &mut VisualTestContext) {
+        let button = cx.debug_bounds("hold-to-delete").unwrap().center();
+        cx.simulate_mouse_down(button, MouseButton::Left, Modifiers::default());
+        wait(HOLD_TIME, cx);
+        cx.simulate_mouse_up(button, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+    }
+
+    fn click_the_tick(cx: &mut VisualTestContext) {
+        let tick = cx.debug_bounds("confirm-extra").expect("the tick").center();
+        cx.simulate_click(tick, Modifiers::default());
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn the_extra_is_off_until_ticked(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("confirm-extra");
+        let (_, _, cx) = asked(&osu, cx);
+        let ticks = Ticks::default();
+
+        ask_with_extra(false, &ticks, cx);
+        hold_with_the_mouse(cx);
+        assert_eq!(*ticks.borrow(), [false]);
+
+        ask_with_extra(false, &ticks, cx);
+        click_the_tick(cx);
+        hold_with_the_mouse(cx);
+        assert_eq!(*ticks.borrow(), [false, true]);
+
+        // Ticking it once says nothing about the next question.
+        ask_with_extra(false, &ticks, cx);
+        hold_with_the_mouse(cx);
+        assert_eq!(*ticks.borrow(), [false, true, false]);
+    }
+
+    #[gpui_kit::test]
+    fn nothing_is_deleted_before_the_tick_when_the_extra_is_everything(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("confirm-everything");
+        let (confirm, _, cx) = asked(&osu, cx);
+        let ticks = Ticks::default();
+        ask_with_extra(true, &ticks, cx);
+
+        hold_with_the_mouse(cx);
+        cx.simulate_event(enter_down(false));
+        wait(HOLD_TIME, cx);
+        cx.simulate_event(enter_up());
+        assert!(ticks.borrow().is_empty());
+        assert!(is_open(&confirm, cx));
+
+        click_the_tick(cx);
+        hold_with_the_mouse(cx);
+        assert_eq!(*ticks.borrow(), [true]);
+    }
+
+    #[gpui_kit::test]
+    fn ticking_lets_go_of_the_button(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("confirm-tick-holding");
+        let (confirm, _, cx) = asked(&osu, cx);
+        let ticks = Ticks::default();
+        ask_with_extra(false, &ticks, cx);
+
+        let button = cx.debug_bounds("hold-to-delete").unwrap().center();
+        cx.simulate_mouse_down(button, MouseButton::Left, Modifiers::default());
+        confirm.update(cx, |confirm, cx| confirm.tick_extra(true, cx));
+        wait(HOLD_TIME, cx);
+        assert!(ticks.borrow().is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn tab_reaches_the_tick_and_cancel(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("confirm-extra-tab");
+        let (confirm, _, cx) = asked(&osu, cx);
+        let ticks = Ticks::default();
+        ask_with_extra(false, &ticks, cx);
+
+        cx.simulate_keystrokes("tab");
+        let space = Keystroke::parse("space").unwrap();
+        cx.simulate_event(KeyDownEvent {
+            keystroke: space.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        cx.simulate_event(KeyUpEvent { keystroke: space });
+        cx.run_until_parked();
+        assert!(
+            confirm.read_with(cx, |confirm, _| confirm.ticked),
+            "the tick"
+        );
+
+        cx.simulate_keystrokes("tab");
+        cx.simulate_event(enter_down(false));
+        cx.simulate_event(enter_up());
+        cx.run_until_parked();
+        assert!(!is_open(&confirm, cx), "Cancel");
+        assert!(ticks.borrow().is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn tab_stays_inside_the_question_with_a_tick(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("confirm-extra-trap");
+        let (confirm, _, cx) = asked(&osu, cx);
+        ask_with_extra(false, &Ticks::default(), cx);
+        for press in 1..=5 {
+            cx.simulate_keystrokes("tab");
+            assert!(has_the_focus(&confirm, cx), "Tab number {press}");
+        }
+    }
 
     impl gpui_kit::Render for Holder {
         fn render(

@@ -15,7 +15,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::art::Art;
-use super::confirm::{self, Request};
+use super::confirm::{self, Question, Request};
 use super::map_list::{MapList, MapListEvent, Scope};
 use super::split::{self, SidePanel};
 use super::{clipped, count, empty, file_size, icon, panel, panel_header, thousands};
@@ -335,14 +335,17 @@ impl CleanerView {
         let view = cx.entity();
         let how_many = count(files.len(), "file", "files");
         let request = Request {
-            title: format!("Delete {how_many} forever?"),
-            message: format!(
-                "{how_many} will be deleted from your PC. They don't go to the Recycle Bin and \
-                 can't be brought back. Your songs and difficulties stay."
-            ),
-            rows,
-            action: format!("delete {}", file_size(total.bytes)),
-            run: Box::new(move |_, cx| {
+            question: Question {
+                title: format!("Delete {how_many} forever?"),
+                message: format!(
+                    "{how_many} will be deleted from your PC. They don't go to the Recycle Bin and \
+                     can't be brought back. Your songs and difficulties stay."
+                ),
+                rows,
+                action: format!("delete {}", file_size(total.bytes)),
+            },
+            extra: None,
+            run: Box::new(move |_, _, cx| {
                 view.update(cx, |this, cx| {
                     let songs = this.store.read(cx).library.songs_dir.clone();
                     let run = move || cleaner::delete_files(&songs, &files);
@@ -407,11 +410,14 @@ impl CleanerView {
                 }
                 let view = cx.entity();
                 let request = Request {
-                    title: format!("Delete {how_many} forever?"),
-                    message,
-                    rows,
-                    action: format!("delete {}", file_size(plan.bytes())),
-                    run: Box::new(move |_, cx| {
+                    question: Question {
+                        title: format!("Delete {how_many} forever?"),
+                        message,
+                        rows,
+                        action: format!("delete {}", file_size(plan.bytes())),
+                    },
+                    extra: None,
+                    run: Box::new(move |_, _, cx| {
                         view.update(cx, |this, cx| {
                             let songs = this.store.read(cx).library.songs_dir.clone();
                             let chosen = paths.clone();

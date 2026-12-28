@@ -15,7 +15,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::art::{Art, Size};
-use super::confirm::{self, Request};
+use super::confirm::{self, Question, Request};
 use super::details::Cover;
 use super::map_list::{MapList, MapListEvent};
 use super::split::{self, SidePanel};
@@ -299,15 +299,18 @@ impl TrainerView {
             })
             .collect();
         let request = Request {
-            title: format!("Move {} to the trash?", count_songs(found.len())),
-            message: format!(
-                "{} no difficulty uses anymore. They go to the trash, so the space is free once \
-                 you empty it.",
-                count_songs(found.len())
-            ),
-            rows,
-            action: format!("move {} to the trash", megabytes(total)),
-            run: Box::new(move |_, cx| {
+            question: Question {
+                title: format!("Move {} to the trash?", count_songs(found.len())),
+                message: format!(
+                    "{} no difficulty uses anymore. They go to the trash, so the space is free once \
+                     you empty it.",
+                    count_songs(found.len())
+                ),
+                rows,
+                action: format!("move {} to the trash", megabytes(total)),
+            },
+            extra: None,
+            run: Box::new(move |_, _, cx| {
                 view.update(cx, |this, cx| this.move_to_trash(found, cx));
             }),
         };

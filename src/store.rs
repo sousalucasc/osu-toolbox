@@ -204,10 +204,11 @@ pub enum NoticeKind {
 
 impl Notice {
     /// Whether it stays until read or replaced, instead of hiding by itself.
-    /// Problems and progress do, and so does anything with a button to press.
+    /// Problems and progress do, and so does anything with a button to press,
+    /// Undo included.
     pub fn stays_until_read(&self) -> bool {
         match self.kind {
-            NoticeKind::Info => self.action.is_some(),
+            NoticeKind::Info => self.action.is_some() || self.can_undo,
             NoticeKind::Progress | NoticeKind::Error => true,
         }
     }
@@ -689,6 +690,9 @@ pub mod tests {
             store.show_progress("Working", cx);
             assert!(store.notice.as_ref().unwrap().stays_until_read());
             store.show_error("Broke", None, cx);
+            assert!(store.notice.as_ref().unwrap().stays_until_read());
+            store.show_info("Saved", None, cx);
+            store.allow_undo_of_notice();
             assert!(store.notice.as_ref().unwrap().stays_until_read());
         });
     }

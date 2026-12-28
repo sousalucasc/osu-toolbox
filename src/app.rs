@@ -3,13 +3,14 @@
 use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::live_region::LiveRegion;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use crate::platform;
 use crate::settings;
-use crate::store::{NoticeAction, NoticeKind, Store, StoreEvent};
+use crate::store::{Notice, NoticeAction, NoticeKind, Store, StoreEvent};
 use crate::ui::art::{Art, Size};
 use crate::ui::cleaner::CleanerView;
 use crate::ui::collections::CollectionsView;
@@ -21,7 +22,7 @@ use crate::ui::motion::{self, Tween};
 use crate::ui::skins::SkinsView;
 use crate::ui::split;
 use crate::ui::trainer::TrainerView;
-use crate::ui::{self, icon, slant, thousands};
+use crate::ui::{self, icon, slant, tab_stop, thousands};
 use crate::update::{self, SharedReleases};
 
 const TAB_WIDTH: f32 = 150.0;
@@ -446,8 +447,7 @@ impl Toolbox {
         let active = self.section == section;
         let theme = cx.theme();
         let own_color = hsla(section.hue() / 360.0, 1.0, 0.75, 1.0);
-        h_flex()
-            .id(section.label())
+        tab_stop(h_flex().id(section.label()), cx)
             .role(Role::Tab)
             .aria_label(section.label())
             .aria_selected(active)
@@ -466,10 +466,10 @@ impl Toolbox {
             .child(icon(section.icon()).size_4())
             .child(section.label())
             .when(badge > 0, |el| {
-                el.child(div().text_xs().opacity(0.75).child(thousands(badge)))
+                el.child(div().text_xs().child(thousands(badge)))
             })
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.home.focus(window, cx);
+            .on_click(cx.listener(move |this, click, window, cx| {
+                leave_tab(click, &this.home, window, cx);
                 this.show(section, cx)
             }))
     }
@@ -615,6 +615,34 @@ impl Toolbox {
     }
 }
 
+/// Gives the keyboard back to the screen after a click on a tab. A tab opened
+/// from the keyboard keeps the focus.
+fn leave_tab(click: &ClickEvent, home: &FocusHandle, window: &mut Window, cx: &mut App) {
+    if !click.is_keyboard() {
+        home.focus(window, cx);
+    }
+}
+
+/// What screen readers are told about a notice: what to say at once, for
+/// errors, and what can wait its turn. One of the two is empty.
+fn announcements(notice: Option<&Notice>) -> (SharedString, SharedString) {
+    let nothing = SharedString::default();
+    let Some(notice) = notice else {
+        return (nothing.clone(), nothing);
+    };
+    let text = SharedString::from(notice.text.clone());
+    if notice.kind == NoticeKind::Error {
+        (text, nothing)
+    } else {
+        (nothing, text)
+    }
+}
+
+/// A region that only screen readers get.
+fn unseen(region: LiveRegion) -> LiveRegion {
+    region.absolute().size_0().overflow_hidden()
+}
+
 impl Render for Toolbox {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content: AnyView = match self.section {
@@ -629,6 +657,7 @@ impl Render for Toolbox {
         let backdrop = self.backdrop.render(&art, window, cx).opacity(0.30);
         let bar = self.render_bar(window, cx).into_any_element();
         let notice = self.render_notice(window, cx);
+        let (error_said, rest_said) = announcements(self.store.read(cx).notice.as_ref());
         let enter = self.enter.animate(window);
         let theme = cx.theme();
 
@@ -685,6 +714,126 @@ impl Render for Toolbox {
                     ),
             )
             .children(notice)
+            .child(unseen(
+                LiveRegion::new("announce-error", error_said).assertive(),
+            ))
+            .child(unseen(LiveRegion::new("announce", rest_said)))
             .child(self.confirm.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: it would replace #[test] with GPUI's own.
+    use gpui_kit::base::Root;
+    use gpui_kit::{
+        div, AppContext, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
+        KeyUpEvent, Keystroke, ParentElement, Render, StatefulInteractiveElement, Styled,
+        TestAppContext, VisualTestContext, Window,
+    };
+
+    use super::{announcements, leave_tab};
+    use crate::store::{Notice, NoticeKind};
+    use crate::ui::tab_stop;
+
+    /// One tab over a screen. A whole `Toolbox` would read the real osu! folder.
+    struct Bar {
+        home: FocusHandle,
+        opened: u32,
+    }
+
+    impl Render for Bar {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let tab = tab_stop(div().id("tab"), cx)
+                .debug_selector(|| "tab".into())
+                .w_20()
+                .h_10()
+                .on_click(cx.listener(|this, click, window, cx| {
+                    leave_tab(click, &this.home, window, cx);
+                    this.opened += 1;
+                }));
+            div().track_focus(&self.home).size_full().child(tab)
+        }
+    }
+
+    fn shown(cx: &mut TestAppContext) -> (gpui_kit::Entity<Bar>, &mut VisualTestContext) {
+        cx.update(gpui_kit::init);
+        let mut bar = None;
+        // Under a Root, as in the app: it is what moves the focus on Tab.
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Bar {
+                home: cx.focus_handle(),
+                opened: 0,
+            });
+            view.read(cx).home.clone().focus(window, cx);
+            bar = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        (bar.unwrap(), cx)
+    }
+
+    fn at_home(bar: &gpui_kit::Entity<Bar>, cx: &mut VisualTestContext) -> bool {
+        cx.update(|window, cx| bar.read(cx).home.is_focused(window))
+    }
+
+    /// Down and up: the click comes when the key is let go.
+    fn press(key: &'static str, cx: &mut VisualTestContext) {
+        let keystroke = Keystroke::parse(key).unwrap();
+        cx.simulate_event(KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        cx.simulate_event(KeyUpEvent { keystroke });
+    }
+
+    #[gpui_kit::test]
+    fn a_tab_opened_from_the_keyboard_keeps_the_focus(cx: &mut TestAppContext) {
+        let (bar, cx) = shown(cx);
+        cx.simulate_keystrokes("tab");
+        press("enter", cx);
+        assert_eq!(bar.read_with(cx, |bar, _| bar.opened), 1);
+        assert!(!at_home(&bar, cx));
+        press("space", cx);
+        assert_eq!(bar.read_with(cx, |bar, _| bar.opened), 2);
+    }
+
+    #[gpui_kit::test]
+    fn a_clicked_tab_leaves_the_keyboard_to_the_screen(cx: &mut TestAppContext) {
+        let (bar, cx) = shown(cx);
+        let tab = cx.debug_bounds("tab").unwrap().center();
+        cx.simulate_click(tab, Default::default());
+        assert_eq!(bar.read_with(cx, |bar, _| bar.opened), 1);
+        assert!(at_home(&bar, cx));
+    }
+
+    #[test]
+    fn errors_are_announced_apart_from_the_rest() {
+        let notice = |kind| Notice {
+            id: 0,
+            text: "Saved".into(),
+            kind,
+            can_undo: false,
+            action: None,
+        };
+        let said = |notice: Option<&Notice>| {
+            let (errors, rest) = announcements(notice);
+            (errors.to_string(), rest.to_string())
+        };
+        assert_eq!(said(None), ("".into(), "".into()));
+        assert_eq!(
+            said(Some(&notice(NoticeKind::Error))),
+            ("Saved".into(), "".into())
+        );
+        assert_eq!(
+            said(Some(&notice(NoticeKind::Info))),
+            ("".into(), "Saved".into())
+        );
+        assert_eq!(
+            said(Some(&notice(NoticeKind::Progress))),
+            ("".into(), "Saved".into())
+        );
     }
 }

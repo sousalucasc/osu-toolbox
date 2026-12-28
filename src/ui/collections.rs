@@ -37,6 +37,9 @@ enum Naming {
     New(Vec<String>),
 }
 
+/// The row that holds the screen.
+pub const ROW: &str = "collections";
+
 pub struct CollectionsView {
     store: Entity<Store>,
     art: Entity<Art>,
@@ -83,6 +86,7 @@ impl CollectionsView {
             cx.subscribe(&list, |this: &mut Self, _, event, cx| match event {
                 MapListEvent::Selected => this.show_selection(cx),
                 MapListEvent::Opened => this.open_in_trainer(cx),
+                MapListEvent::Clicked => {}
             }),
             cx.subscribe_in(&name, window, |this: &mut Self, _, event, window, cx| {
                 if let InputEvent::PressEnter { .. } = event {
@@ -1037,7 +1041,7 @@ impl Render for CollectionsView {
         let details = self.render_details(window, cx).into_any_element();
         let naming = self.render_naming(dim, cx);
         let leaving_copy = self.render_leaving_copy(window, cx);
-        let row = split::row("collections")
+        let row = split::row(ROW)
             .left(SidePanel::Collections, "Collections", collections)
             .main(480.0, "Beatmaps", self.list.clone())
             .right(SidePanel::BeatmapDetails, "Details", details);

@@ -12,17 +12,17 @@ use crate::platform;
 use crate::settings;
 use crate::store::{Notice, NoticeAction, NoticeKind, Store, StoreEvent};
 use crate::ui::art::{Art, Size};
-use crate::ui::cleaner::CleanerView;
+use crate::ui::cleaner::{self, CleanerView};
 use crate::ui::collections::cancel_drag_on_escape;
-use crate::ui::collections::CollectionsView;
+use crate::ui::collections::{self, CollectionsView};
 use crate::ui::confirm::Confirm;
 use crate::ui::details::Cover;
 use crate::ui::downloads::DownloadsView;
 use crate::ui::map_list::MapList;
 use crate::ui::motion::{self, Tween};
 use crate::ui::skins::SkinsView;
-use crate::ui::split;
-use crate::ui::trainer::TrainerView;
+use crate::ui::split::{self, Part};
+use crate::ui::trainer::{self, TrainerView};
 use crate::ui::{self, focus_home_after_pointer, icon, slant, tab_stop, thousands};
 use crate::update::{self, SharedReleases};
 
@@ -336,8 +336,20 @@ impl Toolbox {
         }
     }
 
+    /// Brings the list of beatmaps into view, in a window that shows one part
+    /// at a time.
+    fn show_map_list(&self, cx: &mut Context<Self>) {
+        match self.section {
+            Section::Collections => split::show(collections::ROW, Part::Main, cx),
+            Section::Trainer => split::show(trainer::ROW, Part::Left, cx),
+            Section::Cleaner => split::show(cleaner::ROW, Part::Main, cx),
+            Section::Downloads | Section::Skins => {}
+        }
+    }
+
     fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(list) = self.map_list(cx) {
+            self.show_map_list(cx);
             let search = list.read(cx).search.clone();
             search.update(cx, |search, cx| {
                 search.focus(window, cx);
@@ -431,6 +443,7 @@ impl Toolbox {
                 && !text.chars().any(char::is_control)
         });
         if let Some(text) = typed.cloned() {
+            self.show_map_list(cx);
             search.update(cx, |search, cx| {
                 search.focus(window, cx);
                 search.select_all(window, cx);

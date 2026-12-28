@@ -16,7 +16,7 @@ use super::art::{Art, Size};
 use super::motion::{self, Tween};
 use super::{
     clipped, count, duration, empty, focus_home_after_pointer, icon, number, panel, star_pill,
-    tab_stop, RING_WIDTH,
+    tab_stop, watch_width, RING_WIDTH,
 };
 use crate::filter::Filter;
 use crate::osu::collection_db::{combine, Combine};
@@ -186,6 +186,8 @@ impl RowItem {
 pub enum MapListEvent {
     /// Another beatmap, or another group of them, is selected.
     Selected,
+    /// A beatmap was clicked, even if it was already the selected one.
+    Clicked,
     /// Double click or Enter.
     Opened,
 }
@@ -626,6 +628,7 @@ impl MapList {
             None => content.into_any_element(),
         };
         div()
+            .debug_selector(move || format!("map-row-{row}"))
             .w_full()
             .h(px(ROW_HEIGHT))
             .px(px(ROW_MARGIN))
@@ -673,6 +676,7 @@ impl MapList {
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 this.home.focus(window, cx);
                 this.click(row, event.modifiers(), cx);
+                cx.emit(MapListEvent::Clicked);
                 let opens = this
                     .rows
                     .get(row)
@@ -856,25 +860,6 @@ impl MapList {
     }
 }
 
-/// Covers the list to learn how wide it is painted.
-fn watch_width(list: Entity<MapList>) -> impl IntoElement {
-    let measure = move |bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App| {
-        let width = f32::from(bounds.size.width);
-        if list.read(cx).width == width {
-            return;
-        }
-        // A redraw can't be asked for while drawing.
-        window.defer(cx, move |_, cx| {
-            list.update(cx, |list, cx| list.set_width(width, cx));
-        });
-    };
-    canvas(measure, |_, _, _, _| {})
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full()
-}
-
 /// Title on top, difficulty and artist below. `id` tells it apart from the
 /// other names on screen.
 pub fn map_name(id: impl Into<ElementId>, map: &Beatmap, cx: &App) -> Div {
@@ -935,7 +920,11 @@ impl Render for MapList {
         panel(cx)
             .relative()
             .size_full()
-            .child(watch_width(cx.entity()))
+            .child(watch_width(
+                cx.entity(),
+                |list: &MapList| list.width,
+                MapList::set_width,
+            ))
             .child(
                 div().flex_shrink_0().p_2().pb_0().child(
                     Input::new(&self.search)

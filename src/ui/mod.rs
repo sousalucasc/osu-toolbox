@@ -85,6 +85,29 @@ pub fn panel(cx: &App) -> Div {
         .bg(theme.sidebar)
 }
 
+/// Covers its parent to learn how wide `view` is painted there.
+pub fn watch_width<V: 'static>(
+    view: Entity<V>,
+    known: impl Fn(&V) -> f32 + 'static,
+    learn: impl Fn(&mut V, f32, &mut Context<V>) + 'static,
+) -> impl IntoElement {
+    let measure = move |bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App| {
+        let width = f32::from(bounds.size.width);
+        if known(view.read(cx)) == width {
+            return;
+        }
+        // A redraw can't be asked for while drawing.
+        window.defer(cx, move |_, cx| {
+            view.update(cx, |view, cx| learn(view, width, cx));
+        });
+    };
+    canvas(measure, |_, _, _, _| {})
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+}
+
 /// A filled parallelogram, leaning like the panels in osu!.
 pub fn slant(color: Hsla, lean: f32) -> impl IntoElement {
     canvas(

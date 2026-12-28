@@ -112,6 +112,9 @@ struct Total {
     bytes: u64,
 }
 
+/// The row that holds the screen.
+pub const ROW: &str = "cleaner";
+
 pub struct CleanerView {
     store: Entity<Store>,
     pub list: Entity<MapList>,
@@ -1201,7 +1204,7 @@ impl Render for CleanerView {
             ),
         };
         let choices = panel(cx).size_full().child(tabs).child(choices);
-        split::row("cleaner")
+        split::row(ROW)
             .left(SidePanel::CleanerChoices, "Choices", choices)
             .main(480.0, "Beatmaps", content)
     }

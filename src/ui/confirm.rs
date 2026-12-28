@@ -10,8 +10,8 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::hold_sound::{self, Hold};
-use super::icon;
 use super::motion::{self, Tween};
+use super::{clipped, icon};
 use crate::preview::sounds::{effect_volume, Speakers};
 use crate::store::Store;
 
@@ -307,18 +307,22 @@ impl Confirm {
         let button = self.render_button(&request.action, cx).into_any_element();
         let theme = cx.theme();
         let muted = theme.muted_foreground;
-        let rows = request.rows.iter().map(|(what, how_much)| {
-            h_flex()
-                .gap_3()
-                .py_1()
-                .child(div().flex_1().min_w_0().truncate().child(what.clone()))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_color(muted)
-                        .child(how_much.clone()),
-                )
-        });
+        let rows = request
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(row, (what, how_much))| {
+                h_flex()
+                    .gap_3()
+                    .py_1()
+                    .child(clipped(("row", row), what.clone()).flex_1())
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(muted)
+                            .child(how_much.clone()),
+                    )
+            });
         v_flex()
             .id("confirm")
             .role(Role::AlertDialog)

@@ -100,6 +100,8 @@ pub struct CleanerView {
     kept: HashSet<PathBuf>,
     /// What each kind takes, without the kept beatmaps.
     totals: [Total; Kind::ALL.len()],
+    /// Which kinds have files, in the kept beatmaps too.
+    found: [bool; Kind::ALL.len()],
     /// Beatmaps with files of the chosen kinds, the biggest first.
     rows: Vec<(usize, u64)>,
     scroll: UniformListScrollHandle,
@@ -152,6 +154,7 @@ impl CleanerView {
             chosen,
             kept: HashSet::new(),
             totals: Default::default(),
+            found: Default::default(),
             rows: Vec::new(),
             scroll: UniformListScrollHandle::new(),
             scope,
@@ -221,12 +224,14 @@ impl CleanerView {
     fn count_up(&mut self) {
         let sets = self.sets.clone().unwrap_or_default();
         self.totals = Default::default();
+        self.found = Default::default();
         self.rows.clear();
         for (ix, set) in sets.iter().enumerate() {
             let kept = self.kept.contains(&set.folder);
             let mut bytes = 0;
             let mut has_chosen = false;
             for file in &set.files {
+                self.found[file.kind.index()] = true;
                 if !kept {
                     let total = &mut self.totals[file.kind.index()];
                     total.files += 1;
@@ -253,10 +258,10 @@ impl CleanerView {
         })
     }
 
-    /// Whether there is anything of this kind to delete. Until the first look
-    /// is over, there may be.
+    /// Whether any beatmap has files of this kind. Until the first look is over,
+    /// one may.
     fn can_choose(&self, kind: Kind) -> bool {
-        self.sets.is_none() || self.totals[kind.index()].files > 0
+        self.sets.is_none() || self.found[kind.index()]
     }
 
     /// Why the list has no beatmaps: its title and what to do.
@@ -1149,6 +1154,24 @@ mod tests {
             assert_eq!(view.chosen_total().files, 1, "chosen as before");
             view.choose(Kind::Storyboard, false, cx);
             assert_eq!(view.chosen_total().files, 0);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_kind_stays_chosen_while_all_its_beatmaps_are_kept(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("cleaner-all-kept");
+        let (view, _, _, cx) = cleaner(&osu, cx);
+        view.update(cx, |view, _| {
+            view.kept = view
+                .sets
+                .iter()
+                .flat_map(|sets| sets.iter())
+                .map(|set| set.folder.clone())
+                .collect();
+            view.count_up();
+            assert_eq!(view.chosen_total().files, 0);
+            assert!(view.can_choose(Kind::Video));
+            assert!(!view.can_choose(Kind::Storyboard));
         });
     }
 

@@ -148,7 +148,8 @@ impl Scope {
         if self.skip_collected {
             without_folders(rows, &library.collected_folders(), library);
         }
-        if let Some(plays) = self.skip_played {
+        // Without the scores there is no telling, so none is left out.
+        if let Some(plays) = self.skip_played.filter(|_| library.knows_scores()) {
             without_folders(rows, &library.played_folders(plays), library);
         }
     }
@@ -478,7 +479,6 @@ impl MapList {
     }
 
     /// How many beatmaps the list shows.
-    #[allow(dead_code)] // Until the Cleaner uses it.
     pub fn shown(&self) -> usize {
         self.rows.len()
     }

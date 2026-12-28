@@ -235,7 +235,7 @@ struct DraggedHandle {
 }
 
 /// Nothing follows the pointer: the panel itself does.
-struct NoPreview;
+pub(super) struct NoPreview;
 
 impl Render for NoPreview {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {

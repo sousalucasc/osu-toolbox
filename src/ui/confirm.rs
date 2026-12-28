@@ -35,7 +35,6 @@ pub struct Question {
 }
 
 /// Something that only goes if the player also ticks it.
-#[allow(dead_code)] // Until the Cleaner asks with one.
 pub struct Extra {
     pub label: String,
     /// What is asked while it is ticked.

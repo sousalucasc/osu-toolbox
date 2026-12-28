@@ -90,14 +90,16 @@ The result is a new skin. The ones you already have are never changed.
 
 <img src="docs/cleaner.png" alt="The Cleaner tab, showing how much space each kind of file takes" width="900">
 
-- Frees space by deleting videos, hitsounds, storyboards, beatmap skins, junk files and backgrounds. Choose the kinds, see how much each one takes, and keep any beatmap as it is.
-- Deletes whole beatmaps too: by mode, or by anything you can search, such as `stars<3`. The ones in your collections are hidden unless you ask for them.
-- Songs and difficulties are never touched when you clean files.
+- **Clean beatmaps** frees space by deleting beatmap skins, beatmap hitsounds, storyboards, videos, junk files and backgrounds. Choose the kinds, see how much each one takes, and keep any beatmap as it is.
+- **Delete beatmaps** deletes whole beatmaps: by mode, or by anything you can search, such as `stars<3`. The ones in your collections and the ones you play are hidden unless you ask for them.
+- A beatmap you play is hidden whole, every difficulty of it. You choose how many plays it takes.
+- Backgrounds only go if you also tick them in the question.
+- Your own skins, songs and difficulties are never touched when you clean files.
 
 > [!WARNING]
 > What the Cleaner deletes doesn't go to the Recycle Bin and can't be brought back. That is why it always asks first, and you have to hold the button to confirm.
 
-Close osu! before deleting. If it still shows a beatmap that is gone, press `F5` in song select.
+Close osu! before deleting. The app deletes the files itself, and osu! wouldn't notice they're gone. If it still shows a beatmap that is gone, press `F5` in song select.
 
 ## Shortcuts
 

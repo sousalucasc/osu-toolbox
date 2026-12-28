@@ -8,16 +8,17 @@ use std::sync::Arc;
 
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::input::{InputEvent, InputState, NumberInput};
+use gpui_kit::component::scroll::{ScrollableElement, Scrollbar, ScrollbarMode};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Selectable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::art::Art;
-use super::confirm::{self, Question, Request};
+use super::confirm::{self, Extra, Question, Request};
 use super::map_list::{MapList, MapListEvent, Scope};
-use super::split::{self, SidePanel};
+use super::split::{self, NoPreview, SidePanel};
 use super::{clipped, count, empty, file_size, icon, panel, panel_header, thousands};
 use crate::osu::cleaner::{self, Deleted, Kind, SetFiles};
 use crate::osu::install;
@@ -26,40 +27,55 @@ use crate::store::{Library, Store, StoreEvent};
 const MODES: [&str; 4] = ["osu!", "Taiko", "Catch", "Mania"];
 /// More names than this would only slow the question down.
 const MOST_NAMES: usize = 200;
+/// The most that can be asked for in "At least".
+const MOST_PLAYS: u32 = 99;
+/// How far "At least" is dragged for each play.
+const PIXELS_PER_PLAY: f32 = 8.0;
+/// The kinds as they are grouped on the screen.
+const GROUPS: [(&str, &[Kind]); 3] = [
+    ("Your skin takes over", &[Kind::Skin, Kind::Hitsound]),
+    ("Extras", &[Kind::Storyboard, Kind::Video, Kind::Other]),
+    ("Careful", &[Kind::Background]),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
-    Files,
-    Beatmaps,
+    /// Taking files out of beatmaps.
+    Clean,
+    /// Deleting whole beatmaps.
+    Delete,
 }
 
-/// How a kind of file is shown: icon, name, what happens without it, and one
-/// and several of them.
+/// "At least" being dragged sideways.
+struct DraggedPlays;
+
+/// How a kind of file is shown: icon, name, what it is, and one and several of
+/// them.
 fn about(kind: Kind) -> (&'static str, &'static str, &'static str, [&'static str; 2]) {
     match kind {
-        Kind::Video => (
-            "film",
-            "Videos",
-            "The background shows instead",
-            ["video", "videos"],
+        Kind::Skin => (
+            "palette",
+            "Beatmap skins",
+            "Skins that came inside beatmaps",
+            ["beatmap skin file", "beatmap skin files"],
         ),
         Kind::Hitsound => (
             "volume-2",
-            "Hitsounds",
-            "Your skin's sounds play",
-            ["hitsound", "hitsounds"],
+            "Beatmap hitsounds",
+            "Sounds that came inside beatmaps",
+            ["beatmap hitsound", "beatmap hitsounds"],
         ),
         Kind::Storyboard => (
             "images",
             "Storyboards",
-            "Moving pictures and effects",
+            "Moving pictures inside beatmaps",
             ["storyboard file", "storyboard files"],
         ),
-        Kind::Skin => (
-            "palette",
-            "Beatmap skins",
-            "Your own skin shows instead",
-            ["skin file", "skin files"],
+        Kind::Video => (
+            "film",
+            "Videos",
+            "Videos behind the playfield",
+            ["video", "videos"],
         ),
         Kind::Other => (
             "file-question-mark",
@@ -70,10 +86,24 @@ fn about(kind: Kind) -> (&'static str, &'static str, &'static str, [&'static str
         Kind::Background => (
             "image",
             "Backgrounds",
-            "Also the covers in this app",
+            "Pictures behind the playfield, and covers in this app",
             ["background", "backgrounds"],
         ),
     }
+}
+
+/// The number typed in "At least", if it is one. More than the most is the most.
+fn plays_from(text: &str) -> Option<u32> {
+    let plays: u32 = text.trim().parse().ok()?;
+    if plays == 0 {
+        return None;
+    }
+    Some(plays.min(MOST_PLAYS))
+}
+
+/// Zero and other than digits can't even be typed.
+fn can_be_typed(text: &str) -> bool {
+    text.is_empty() || plays_from(text).is_some()
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -105,7 +135,15 @@ pub struct CleanerView {
     /// Beatmaps with files of the chosen kinds, the biggest first.
     rows: Vec<(usize, u64)>,
     scroll: UniformListScrollHandle,
+    kinds_scroll: ScrollHandle,
+    filters_scroll: ScrollHandle,
     scope: Scope,
+    /// The field of "At least".
+    plays: Entity<InputState>,
+    /// The last good number in it.
+    least_plays: u32,
+    /// Where "At least" was pressed, and the number it had then.
+    plays_drag: Option<(Pixels, u32)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -118,11 +156,20 @@ impl CleanerView {
         cx: &mut Context<Self>,
     ) -> Self {
         let list = cx.new(|cx| MapList::new(store.clone(), art, home, false, window, cx));
+        let least_plays = 1;
         let scope = Scope {
             skip_collected: true,
+            skip_played: Some(least_plays),
             ..Default::default()
         };
         list.update(cx, |list, cx| list.set_scope(scope, cx));
+        let plays = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(least_plays.to_string())
+                .min(1.0)
+                .max(f64::from(MOST_PLAYS))
+                .validate(|text, _| can_be_typed(text))
+        });
         let mut chosen = [true; Kind::ALL.len()];
         // This app shows them as covers.
         chosen[Kind::Background.index()] = false;
@@ -141,10 +188,27 @@ impl CleanerView {
                     }
                     cx.notify();
                 }),
+                // The button says how many the list shows, after a search too.
+                cx.observe(&list, |_, _, cx| cx.notify()),
+                cx.subscribe_in(
+                    &plays,
+                    window,
+                    |this, plays, event, window, cx| match event {
+                        InputEvent::Change => {
+                            let text = plays.read(cx).value();
+                            this.set_least_plays(&text, cx);
+                        }
+                        // What was left in the field may not be what is used.
+                        InputEvent::Blur | InputEvent::PressEnter { .. } => {
+                            this.show_least_plays(window, cx)
+                        }
+                        InputEvent::Focus => {}
+                    },
+                ),
             ],
             store,
             list,
-            tab: Tab::Files,
+            tab: Tab::Clean,
             visible: false,
             sets: None,
             names: Vec::new(),
@@ -157,7 +221,12 @@ impl CleanerView {
             found: Default::default(),
             rows: Vec::new(),
             scroll: UniformListScrollHandle::new(),
+            kinds_scroll: ScrollHandle::new(),
+            filters_scroll: ScrollHandle::new(),
             scope,
+            plays,
+            least_plays,
+            plays_drag: None,
         }
     }
 
@@ -167,7 +236,7 @@ impl CleanerView {
     }
 
     pub fn shows_beatmaps(&self) -> bool {
-        self.tab == Tab::Beatmaps
+        self.tab == Tab::Delete
     }
 
     /// Handles a key that nothing else wanted. Returns whether it was used.
@@ -251,8 +320,14 @@ impl CleanerView {
     }
 
     fn chosen_total(&self) -> Total {
-        let chosen = self.totals.iter().zip(self.chosen).filter(|(_, on)| *on);
-        chosen.fold(Total::default(), |sum, (total, _)| Total {
+        let chosen = Kind::ALL.into_iter();
+        let chosen: Vec<_> = chosen.filter(|kind| self.chosen[kind.index()]).collect();
+        self.total_of(&chosen)
+    }
+
+    fn total_of(&self, kinds: &[Kind]) -> Total {
+        let totals = kinds.iter().map(|kind| self.totals[kind.index()]);
+        totals.fold(Total::default(), |sum, total| Total {
             files: sum.files + total.files,
             bytes: sum.bytes + total.bytes,
         })
@@ -294,12 +369,12 @@ impl CleanerView {
         cx.notify();
     }
 
-    /// The chosen files of the beatmaps that are not kept.
-    fn chosen_files(&self) -> Vec<(PathBuf, u64)> {
+    /// The files of these kinds in the beatmaps that are not kept.
+    fn files_of(&self, kinds: &[Kind]) -> Vec<(PathBuf, u64)> {
         let sets = self.sets.clone().unwrap_or_default();
         let sets = sets.iter().filter(|set| !self.kept.contains(&set.folder));
         sets.flat_map(|set| &set.files)
-            .filter(|file| self.chosen[file.kind.index()])
+            .filter(|file| kinds.contains(&file.kind))
             .map(|file| (file.path.clone(), file.bytes))
             .collect()
     }
@@ -311,41 +386,81 @@ impl CleanerView {
         let open = install::is_running(&dir);
         if open {
             self.store.update(cx, |store, cx| {
-                store.show_error("Close osu! first, then delete.", None, cx)
+                store.show_error(
+                    "Close osu! first. The toolbox deletes the files itself, and osu! wouldn't \
+                     notice they're gone.",
+                    None,
+                    cx,
+                )
             });
         }
         !open
     }
 
-    fn ask_about_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let files = self.chosen_files();
-        if files.is_empty() || self.working.is_some() || !self.is_osu_closed(cx) {
-            return;
-        }
-        let total = self.chosen_total();
-        let rows = Kind::ALL
-            .into_iter()
-            .filter(|kind| self.chosen[kind.index()] && self.totals[kind.index()].files > 0)
+    /// The question about deleting the files of these kinds.
+    fn files_question(&self, kinds: &[Kind]) -> Question {
+        let rows = kinds
+            .iter()
             .map(|kind| {
-                let (_, _, _, [one, many]) = about(kind);
+                let (_, _, _, [one, many]) = about(*kind);
                 let total = self.totals[kind.index()];
                 (count(total.files, one, many), file_size(total.bytes))
             })
             .collect();
+        let total = self.total_of(kinds);
+        let how_many = count(total.files, "file", "files");
+        Question {
+            title: format!("Delete {how_many} forever?"),
+            message: format!(
+                "{how_many} inside your beatmaps will be deleted from your PC. They don't go to \
+                 the Recycle Bin and can't be brought back. Your own skins, songs and \
+                 difficulties stay."
+            ),
+            rows,
+            action: format!("delete {}", file_size(total.bytes)),
+        }
+    }
+
+    /// The tick that backgrounds need. `kinds` is everything chosen.
+    fn backgrounds_extra(&self, kinds: &[Kind], is_everything: bool) -> Extra {
+        let total = self.totals[Kind::Background.index()];
+        let how_many = count(total.files, "background", "backgrounds");
+        Extra {
+            label: format!("Also delete {how_many} ({})", file_size(total.bytes)),
+            question: self.files_question(kinds),
+            is_everything,
+        }
+    }
+
+    fn ask_about_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let kinds: Vec<Kind> = Kind::ALL
+            .into_iter()
+            .filter(|kind| self.chosen[kind.index()] && self.totals[kind.index()].files > 0)
+            .collect();
+        if kinds.is_empty() || self.working.is_some() || !self.is_osu_closed(cx) {
+            return;
+        }
+        let (backgrounds, others): (Vec<Kind>, Vec<Kind>) = kinds
+            .iter()
+            .copied()
+            .partition(|kind| *kind == Kind::Background);
+        let is_everything = others.is_empty();
+        let question = match is_everything {
+            true => self.files_question(&kinds),
+            false => self.files_question(&others),
+        };
+        let has_backgrounds = !backgrounds.is_empty();
+        let extra = has_backgrounds.then(|| self.backgrounds_extra(&kinds, is_everything));
+        let mut files = self.files_of(&others);
+        let background_files = self.files_of(&backgrounds);
         let view = cx.entity();
-        let how_many = count(files.len(), "file", "files");
         let request = Request {
-            question: Question {
-                title: format!("Delete {how_many} forever?"),
-                message: format!(
-                    "{how_many} will be deleted from your PC. They don't go to the Recycle Bin and \
-                     can't be brought back. Your songs and difficulties stay."
-                ),
-                rows,
-                action: format!("delete {}", file_size(total.bytes)),
-            },
-            extra: None,
-            run: Box::new(move |_, _, cx| {
+            question,
+            extra,
+            run: Box::new(move |with_backgrounds, _, cx| {
+                if with_backgrounds {
+                    files.extend(background_files);
+                }
                 view.update(cx, |this, cx| {
                     let songs = this.store.read(cx).library.songs_dir.clone();
                     let run = move || cleaner::delete_files(&songs, &files);
@@ -481,6 +596,42 @@ impl CleanerView {
         cx.notify();
     }
 
+    /// Uses the number in "At least". Anything else keeps the last one.
+    fn set_least_plays(&mut self, text: &str, cx: &mut Context<Self>) {
+        let Some(plays) = plays_from(text) else {
+            return;
+        };
+        if plays == self.least_plays {
+            return;
+        }
+        self.least_plays = plays;
+        if self.scope.skip_played.is_some() {
+            let scope = Scope {
+                skip_played: Some(plays),
+                ..self.scope
+            };
+            self.set_scope(scope, cx);
+        }
+    }
+
+    fn show_least_plays(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let plays = self.least_plays.to_string();
+        self.plays
+            .update(cx, |input, cx| input.set_value(plays, window, cx));
+    }
+
+    fn drag_least_plays(&mut self, pointer: Pixels, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((from, plays)) = self.plays_drag else {
+            return;
+        };
+        let steps = (f32::from(pointer - from) / PIXELS_PER_PLAY) as i32;
+        let plays = plays.saturating_add_signed(steps).clamp(1, MOST_PLAYS);
+        if plays != self.least_plays {
+            self.set_least_plays(&plays.to_string(), cx);
+            self.show_least_plays(window, cx);
+        }
+    }
+
     fn set_scope(&mut self, scope: Scope, cx: &mut Context<Self>) {
         self.scope = scope;
         self.list.update(cx, |list, cx| list.set_scope(scope, cx));
@@ -502,8 +653,8 @@ impl CleanerView {
             ButtonGroup::new("cleaner-tabs")
                 .w_full()
                 .outline()
-                .child(tab("tab-files", "Files", Tab::Files))
-                .child(tab("tab-beatmaps", "Beatmaps", Tab::Beatmaps)),
+                .child(tab("tab-clean", "Clean beatmaps", Tab::Clean))
+                .child(tab("tab-delete", "Delete beatmaps", Tab::Delete)),
         )
     }
 
@@ -583,9 +734,18 @@ impl CleanerView {
 
     fn render_file_choices(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let total = self.chosen_total();
-        let kinds: Vec<_> = Kind::ALL
+        let groups: Vec<_> = GROUPS
             .into_iter()
-            .map(|kind| self.render_kind(kind, cx).into_any_element())
+            .map(|(heading, kinds)| {
+                let kinds: Vec<_> = kinds
+                    .iter()
+                    .map(|kind| self.render_kind(*kind, cx).into_any_element())
+                    .collect();
+                v_flex()
+                    .gap_1()
+                    .child(group_heading(heading, cx))
+                    .children(kinds)
+            })
             .collect();
         let label = match total.files {
             0 => "Nothing to delete".to_owned(),
@@ -603,16 +763,10 @@ impl CleanerView {
         v_flex()
             .flex_1()
             .min_h_0()
-            .child(
-                v_flex()
-                    .id("kinds")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .px_2()
-                    .gap_1()
-                    .children(kinds),
-            )
+            .child(scrolling(
+                v_flex().id("kinds").px_2().gap_4().children(groups),
+                &self.kinds_scroll,
+            ))
             .child(
                 v_flex()
                     .flex_shrink_0()
@@ -622,7 +776,7 @@ impl CleanerView {
                         div()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child("Songs and difficulties are never touched."),
+                            .child("Your own skins, songs and difficulties are never touched."),
                     )
                     .child(button),
             )
@@ -789,6 +943,89 @@ impl CleanerView {
             .on_click(cx.listener(move |this, _, _, cx| toggle(this, cx)))
     }
 
+    /// The switches that leave beatmaps out of the list, and "At least".
+    fn render_hide(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let knows_scores = self.store.read(cx).library.knows_scores();
+        let hides_played = knows_scores && self.scope.skip_played.is_some();
+        let collections = Switch::new("skip-collected")
+            .label("Beatmaps in collections")
+            .checked(self.scope.skip_collected)
+            .on_click(cx.listener(|this, on: &bool, _, cx| {
+                let scope = Scope {
+                    skip_collected: *on,
+                    ..this.scope
+                };
+                this.set_scope(scope, cx);
+            }));
+        let played = Switch::new("skip-played")
+            .label("Beatmaps you play")
+            .checked(hides_played)
+            .disabled(!knows_scores)
+            .on_click(cx.listener(|this, on: &bool, _, cx| {
+                let scope = Scope {
+                    skip_played: on.then_some(this.least_plays),
+                    ..this.scope
+                };
+                this.set_scope(scope, cx);
+            }));
+        let least_plays = self.render_least_plays(hides_played, cx).into_any_element();
+        let muted = cx.theme().muted_foreground;
+        v_flex()
+            .gap_1()
+            .child(group_heading("Hide", cx))
+            .child(div().px_3().py_1().child(collections))
+            .child(div().px_3().py_1().child(played))
+            .child(least_plays)
+            .when(!knows_scores, |el| {
+                el.child(
+                    div()
+                        .px_3()
+                        .text_xs()
+                        .text_color(muted)
+                        .child("Your scores can't be read, so played beatmaps can't be hidden"),
+                )
+            })
+    }
+
+    /// "At least [1] plays", under the switch it belongs to.
+    fn render_least_plays(&self, on: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let words = div()
+            .id("at-least")
+            .debug_selector(|| "at-least".into())
+            .child("At least")
+            .when(on, |el| {
+                el.cursor_col_resize()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, window, _| {
+                            // Dragging leaves the keyboard where it is.
+                            window.prevent_default();
+                            this.plays_drag = Some((event.position.x, this.least_plays));
+                        }),
+                    )
+                    .on_drag(DraggedPlays, |_, _, _, cx| cx.new(|_| NoPreview))
+                    .on_drag_move(cx.listener(
+                        |this, event: &DragMoveEvent<DraggedPlays>, window, cx| {
+                            this.drag_least_plays(event.event.position.x, window, cx)
+                        },
+                    ))
+            });
+        let number = NumberInput::new(&self.plays)
+            .small()
+            .disabled(!on)
+            .accessibility_label("Least plays that hide a beatmap");
+        h_flex()
+            // In line with the name of the switch.
+            .pl(px(56.))
+            .pr_3()
+            .py_1()
+            .gap_2()
+            .when(!on, |el| el.text_color(cx.theme().muted_foreground))
+            .child(words)
+            .child(div().w(px(104.)).child(number))
+            .child("plays")
+    }
+
     fn render_beatmap_choices(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut counts = [0; MODES.len()];
         for map in self.store.read(cx).library.maps.iter() {
@@ -801,6 +1038,11 @@ impl CleanerView {
             .enumerate()
             .map(|(mode, maps)| self.render_mode(mode, maps, cx).into_any_element())
             .collect();
+        let modes = v_flex()
+            .gap_1()
+            .child(group_heading("Show only these modes", cx))
+            .children(modes);
+        let hide = self.render_hide(cx).into_any_element();
         let selected = self.list.read(cx).selected().len();
         let label = match selected {
             0 => "Select beatmaps to delete".to_owned(),
@@ -815,42 +1057,31 @@ impl CleanerView {
                 cx,
             )
             .into_any_element();
+        let list = self.list.read(cx);
+        let select_all = Button::new("select-all")
+            .outline()
+            .w_full()
+            .label(format!(
+                "Select all {} in the list",
+                thousands(list.shown())
+            ))
+            .disabled(!list.can_select_all(cx))
+            .on_click(
+                cx.listener(|this, _, _, cx| this.list.update(cx, |list, cx| list.select_all(cx))),
+            );
         let muted = cx.theme().muted_foreground;
         v_flex()
             .flex_1()
             .min_h_0()
-            .child(
+            .child(scrolling(
                 v_flex()
-                    .id("modes")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
+                    .id("filters")
                     .px_2()
-                    .gap_1()
-                    .child(
-                        div()
-                            .px_3()
-                            .pb_1()
-                            .text_xs()
-                            .text_color(muted)
-                            .child("Show only these modes"),
-                    )
-                    .children(modes)
-                    .child(
-                        div().px_3().pt_4().child(
-                            Switch::new("skip-collected")
-                                .label("Hide beatmaps in collections")
-                                .checked(self.scope.skip_collected)
-                                .on_click(cx.listener(|this, on: &bool, _, cx| {
-                                    let scope = Scope {
-                                        skip_collected: *on,
-                                        ..this.scope
-                                    };
-                                    this.set_scope(scope, cx);
-                                })),
-                        ),
-                    ),
-            )
+                    .gap_4()
+                    .child(modes)
+                    .child(hide),
+                &self.filters_scroll,
+            ))
             .child(
                 v_flex()
                     .flex_shrink_0()
@@ -860,18 +1091,32 @@ impl CleanerView {
                         "Click, Ctrl+click and Shift+click select. A beatmap with no difficulty \
                          left is deleted with its song.",
                     ))
-                    .child(
-                        Button::new("select-all")
-                            .outline()
-                            .w_full()
-                            .label("Select all in the list")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.list.update(cx, |list, cx| list.select_all(cx))
-                            })),
-                    )
+                    .child(select_all)
                     .child(button),
             )
     }
+}
+
+/// The small name over a group of choices.
+fn group_heading(label: &'static str, cx: &App) -> Div {
+    div()
+        .px_3()
+        .pb_1()
+        .text_xs()
+        .text_color(cx.theme().muted_foreground)
+        .child(label)
+}
+
+/// Fills the space left and scrolls, with a scrollbar that shows there is more.
+fn scrolling(content: Stateful<Div>, scroll: &ScrollHandle) -> Div {
+    let content = content.size_full().overflow_y_scroll().track_scroll(scroll);
+    let scrollbar = Scrollbar::vertical(scroll).mode(ScrollbarMode::Always);
+    div()
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .child(content)
+        .child(div().absolute().inset_0().child(scrollbar))
 }
 
 /// Artist and title of each beatmap, or the name of its folder if osu! doesn't
@@ -942,11 +1187,11 @@ impl Render for CleanerView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tabs = self.render_tabs(cx).into_any_element();
         let (choices, content) = match self.tab {
-            Tab::Files => (
+            Tab::Clean => (
                 self.render_file_choices(cx).into_any_element(),
                 self.render_sets(cx).into_any_element(),
             ),
-            Tab::Beatmaps => (
+            Tab::Delete => (
                 self.render_beatmap_choices(cx).into_any_element(),
                 self.list.clone().into_any_element(),
             ),
@@ -1108,7 +1353,7 @@ mod tests {
         let osu = FakeOsu::new("cleaner-maps");
         let (view, _, songs, cx) = cleaner(&osu, cx);
         view.update_in(cx, |view, window, cx| {
-            view.tab = Tab::Beatmaps;
+            view.tab = Tab::Delete;
             let scope = Scope {
                 modes: [false, true, false, false],
                 ..view.scope
@@ -1178,6 +1423,73 @@ mod tests {
             assert_eq!(view.chosen_total().files, 0);
             assert!(view.can_choose(Kind::Video));
             assert!(!view.can_choose(Kind::Storyboard));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn backgrounds_need_their_own_tick(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("cleaner-backgrounds");
+        let (view, _, songs, cx) = cleaner(&osu, cx);
+        view.update(cx, |view, cx| {
+            view.choose(Kind::Hitsound, false, cx);
+            view.choose(Kind::Background, true, cx);
+        });
+        let ask = |cx: &mut VisualTestContext| {
+            view.update_in(cx, |view, window, cx| view.ask_about_files(window, cx));
+            cx.run_until_parked();
+        };
+        let tick = |cx: &mut VisualTestContext| {
+            let tick = cx.debug_bounds("confirm-extra").expect("the tick").center();
+            cx.simulate_click(tick, Modifiers::default());
+            cx.run_until_parked();
+        };
+
+        ask(cx);
+        hold(cx);
+        assert!(!songs.join("one").join("v.avi").exists());
+        assert!(songs.join("one").join("bg.jpg").exists());
+
+        // Only the backgrounds are left, so there is nothing without the tick.
+        ask(cx);
+        hold(cx);
+        assert!(songs.join("one").join("bg.jpg").exists());
+        let button = cx.debug_bounds("hold-to-delete").unwrap().center();
+        cx.simulate_mouse_up(button, MouseButton::Left, Modifiers::default());
+        tick(cx);
+        hold(cx);
+        assert!(!songs.join("one").join("bg.jpg").exists());
+        assert!(!songs.join("both").join("bg.jpg").exists());
+    }
+
+    #[gpui_kit::test]
+    fn the_tick_takes_the_backgrounds_along(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("cleaner-backgrounds-ticked");
+        let (view, _, songs, cx) = cleaner(&osu, cx);
+        view.update(cx, |view, cx| view.choose(Kind::Background, true, cx));
+        view.update_in(cx, |view, window, cx| view.ask_about_files(window, cx));
+        cx.run_until_parked();
+        let tick = cx.debug_bounds("confirm-extra").expect("the tick").center();
+        cx.simulate_click(tick, Modifiers::default());
+        cx.run_until_parked();
+        hold(cx);
+        assert_eq!(
+            files(&songs.join("one")),
+            ["a.mp3", "only.osu"],
+            "the backgrounds went with the rest"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_nonsense_number_of_plays_keeps_the_last_one(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("cleaner-plays");
+        let (view, _, _, cx) = cleaner(&osu, cx);
+        view.update(cx, |view, cx| {
+            for text in ["3", "", "0", "abc"] {
+                view.set_least_plays(text, cx);
+            }
+            assert_eq!(view.scope.skip_played, Some(3));
+            view.set_least_plays("250", cx);
+            assert_eq!(view.scope.skip_played, Some(99));
         });
     }
 

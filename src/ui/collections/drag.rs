@@ -44,7 +44,6 @@ pub(super) struct Drag {
     /// The rows that look lifted off, also while they come back.
     lifted: Vec<usize>,
     dim: Tween,
-    grow: Tween,
     /// The copy on its way out, after it was let go.
     leaving: Option<Leaving>,
 }
@@ -58,7 +57,6 @@ impl Default for Drag {
             over: None,
             lifted: Vec::new(),
             dim: Tween::at(0.0),
-            grow: Tween::at(0.0),
             leaving: None,
         }
     }
@@ -113,11 +111,6 @@ impl CollectionsView {
             0.0
         };
         let is_target = drag.over == Some(ix);
-        let grow = if is_target && !motion::reduced() {
-            drag.grow.animate(window)
-        } else {
-            0.0
-        };
         row.on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, event: &MouseDownEvent, _, _| {
@@ -144,18 +137,16 @@ impl CollectionsView {
         .when(dim > 0.0, |row| {
             row.opacity(1.0 - 0.6 * dim).text_color(muted)
         })
+        // Only an outline: a row that grew would push the others.
         .when(is_target, |row| {
-            // GPUI can't scale a box, so it grows by the same amount.
-            row.h(px(ROW_HEIGHT * (1.0 + 0.02 * grow)))
-                .mx(px(-2.0 * grow))
-                .child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .rounded(radius)
-                        .border_2()
-                        .border_color(accent),
-                )
+            row.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(radius)
+                    .border_2()
+                    .border_color(accent),
+            )
         })
     }
 
@@ -239,7 +230,6 @@ impl CollectionsView {
         if onto && ix != carried.grabbed_row {
             if self.drag.over != Some(ix) {
                 self.drag.over = Some(ix);
-                self.drag.grow = Tween::between(0.0, 1.0, motion::FAST);
                 cx.notify();
             }
         } else if self.drag.over == Some(ix) {
@@ -681,6 +671,26 @@ mod tests {
         let_go(to, cx);
 
         assert_eq!(osu.saved(), after_the_change);
+    }
+
+    #[gpui_kit::test]
+    fn a_row_keeps_its_place_and_size_while_it_is_the_target(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("drag-target-bounds");
+        let (view, _, cx) = view_with_three(&osu, cx);
+        let rows = ["collection-1", "collection-2", "collection-3"];
+        let bounds = |cx: &mut VisualTestContext| rows.map(|row| cx.debug_bounds(row).unwrap());
+        let before = bounds(cx);
+        let target = center("collection-2", cx);
+
+        carry(center("collection-1", cx), target, cx);
+        // Long enough for any animation of the row to be over.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        cx.simulate_mouse_move(target, MouseButton::Left, Modifiers::default());
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+
+        assert_eq!(view.read_with(cx, |view, _| view.drag.over), Some(1));
+        assert_eq!(bounds(cx), before);
     }
 
     #[gpui_kit::test]

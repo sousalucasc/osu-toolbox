@@ -1,13 +1,14 @@
-//! Skins: choose a base, swap parts for those of other skins and create the mix.
+//! Skins: choose a base, swap parts for those of other skins, and either
+//! create the mix as a new skin or save it into the base.
 
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Selectable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
@@ -15,10 +16,20 @@ use super::skin_preview::SkinPreview;
 use super::split::{self, SidePanel};
 use super::{clipped, count, empty, icon, panel, panel_header, tab_stop};
 use crate::osu::install;
+use crate::osu::skin::change::save_changes;
 use crate::osu::skin::{self, Part, Skin};
 use crate::preview::assets::{Options, Sources};
 use crate::preview::sounds::effect_volume;
 use crate::store::{Store, StoreEvent};
+
+/// What the chosen parts end up in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// A new skin made from the base.
+    NewSkin,
+    /// The base itself, which is changed.
+    ChangeSkin,
+}
 
 /// What is being chosen: the base (`None`) or a part.
 type Slot = Option<Part>;
@@ -33,8 +44,9 @@ const SLOTS: [Slot; 7] = [
     Some(Part::Sounds),
 ];
 
-fn slot_label(slot: Slot) -> (&'static str, &'static str) {
+fn slot_label(slot: Slot, mode: Mode) -> (&'static str, &'static str) {
     match slot {
+        None if mode == Mode::ChangeSkin => ("Skin to change", "layers"),
         None => ("Base skin", "layers"),
         Some(Part::Cursor) => ("Cursor", "mouse-pointer-2"),
         Some(Part::Circles) => ("Circles and numbers", "circle-dot"),
@@ -63,10 +75,12 @@ pub struct SkinsView {
     options: Option<Options>,
     /// How loud osu! plays effects.
     volume: f32,
+    mode: Mode,
     base: Option<Arc<Skin>>,
     swaps: Vec<(Part, Arc<Skin>)>,
     slot: Slot,
-    creating: bool,
+    /// A skin is being created or saved.
+    writing: bool,
     list_focus: FocusHandle,
     status: Option<Result<String, String>>,
     scroll: UniformListScrollHandle,
@@ -95,10 +109,11 @@ impl SkinsView {
             preview: cx.new(SkinPreview::new),
             volume: 1.0,
             options: None,
+            mode: Mode::NewSkin,
             base: None,
             swaps: Vec::new(),
             slot: None,
-            creating: false,
+            writing: false,
             list_focus: cx.focus_handle().tab_stop(true),
             status: None,
             scroll: UniformListScrollHandle::new(),
@@ -223,6 +238,70 @@ impl SkinsView {
         self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
     }
 
+    /// The swaps that make the result differ from the base.
+    fn changes(&self) -> impl Iterator<Item = &(Part, Arc<Skin>)> {
+        let base = self.base.as_ref().map(|base| &base.dir);
+        let swaps = self.swaps.iter();
+        swaps.filter(move |(_, skin)| Some(&skin.dir) != base)
+    }
+
+    fn can_save(&self, cx: &App) -> bool {
+        !self.writing && !self.store.read(cx).is_restoring_skin() && self.changes().next().is_some()
+    }
+
+    fn save(&mut self, cx: &mut Context<Self>) {
+        let library = self.store.read(cx).library.clone();
+        let (Some(dir), Some(skin)) = (library.osu_dir.clone(), self.base.clone()) else {
+            return;
+        };
+        if !self.can_save(cx) {
+            return;
+        }
+        let swaps: Vec<_> = self.changes().cloned().collect();
+        let backups = library.data_dir.join("skin-backups");
+        let name = skin.name.clone();
+        self.store
+            .update(cx, |store, cx| store.withdraw_skin_undo(cx));
+        self.writing = true;
+        self.status = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    let swaps: Vec<_> = swaps.iter().map(|(part, skin)| (*part, &**skin)).collect();
+                    let backup = save_changes(&skin, &swaps, &backups)?;
+                    Ok::<_, std::io::Error>((backup, install::is_running(&dir)))
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.writing = false;
+                match result {
+                    Ok((backup, osu_is_open)) => {
+                        this.swaps.clear();
+                        let mut done = format!("Saved changes to {name}.");
+                        // osu! only says which skin is in use when it closes,
+                        // so this is said whenever it is open.
+                        if osu_is_open {
+                            done.push_str(
+                                " osu! shows the change after you pick the skin again or restart it.",
+                            );
+                        }
+                        this.store
+                            .update(cx, |store, cx| store.skin_changed(done, backup, cx));
+                    }
+                    Err(e) => {
+                        this.status = Some(Err(format!("Could not save the changes: {e}")));
+                        this.store.update(cx, |store, cx| store.reload_same_folder(cx));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn create(&mut self, cx: &mut Context<Self>) {
         let library = self.store.read(cx).library.clone();
         let (Some(dir), Some(base)) = (library.osu_dir.clone(), self.base.clone()) else {
@@ -230,7 +309,7 @@ impl SkinsView {
         };
         let name = self.name.read(cx).value().trim().to_owned();
         let swaps = self.swaps.clone();
-        self.creating = true;
+        self.writing = true;
         self.status = None;
         cx.notify();
 
@@ -243,10 +322,11 @@ impl SkinsView {
                 })
                 .await;
             this.update(cx, |this, cx| {
-                this.creating = false;
+                this.writing = false;
                 this.status = Some(match result {
                     Ok(_) => {
-                        this.store.update(cx, |store, cx| store.reload(cx));
+                        this.store
+                            .update(cx, |store, cx| store.reload_same_folder(cx));
                         Ok(format!(
                             "Created \"{label}\". Select it in the osu! options."
                         ))
@@ -263,8 +343,31 @@ impl SkinsView {
         .detach();
     }
 
+    fn render_mode_switch(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let option = |id: &'static str, label: &'static str, mode: Mode| {
+            Button::new(id)
+                .debug_selector(move || id.into())
+                .flex_1()
+                .small()
+                .label(label)
+                .selected(self.mode == mode)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.mode = mode;
+                    this.status = None;
+                    cx.notify();
+                }))
+        };
+        div().flex_shrink_0().px_3().pb_2().child(
+            ButtonGroup::new("skin-mode")
+                .w_full()
+                .outline()
+                .child(option("mode-new", "New skin", Mode::NewSkin))
+                .child(option("mode-change", "Change a skin", Mode::ChangeSkin)),
+        )
+    }
+
     fn render_slot(&self, slot: Slot, cx: &mut Context<Self>) -> impl IntoElement {
-        let (label, icon_name) = slot_label(slot);
+        let (label, icon_name) = slot_label(slot, self.mode);
         let active = self.slot == slot;
         let swapped = slot.and_then(|part| self.swap(part));
         let value = match (slot, swapped, &self.base) {
@@ -397,7 +500,10 @@ impl SkinsView {
                         .h(px(300.))
                         .justify_center()
                         .text_color(theme.muted_foreground)
-                        .child("Choose a base skin to see it in action"),
+                        .child(match self.mode {
+                            Mode::NewSkin => "Choose a base skin to see it in action",
+                            Mode::ChangeSkin => "Choose a skin to see it in action",
+                        }),
                 ),
             })
             .child(
@@ -414,16 +520,78 @@ impl SkinsView {
             )
     }
 
-    fn render_result(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let has_name = !self.name.read(cx).value().trim().is_empty();
-        let hint = match (&self.status, &self.base, has_name) {
-            (Some(_), _, _) => None,
-            (None, None, _) => Some("First, choose the base skin from the list.".to_owned()),
-            (None, _, false) => Some("Give the new skin a name.".to_owned()),
-            (None, _, true) => Some(match self.swaps.len() {
+    /// What the button under the preview will do.
+    fn effect_hint(&self) -> Option<String> {
+        let base = self.base.as_ref()?;
+        Some(match self.mode {
+            Mode::NewSkin => "Makes a new skin. Your skins aren't changed.".to_owned(),
+            Mode::ChangeSkin => format!(
+                "Changes are saved into {}. A backup is kept first, and Undo puts it back.",
+                base.name
+            ),
+        })
+    }
+
+    /// What is still missing, or what has been chosen so far.
+    fn next_step_hint(&self, has_name: bool) -> Option<String> {
+        match (self.mode, &self.base) {
+            (Mode::NewSkin, None) => Some("First, choose the base skin from the list.".to_owned()),
+            (Mode::ChangeSkin, None) => {
+                Some("First, choose the skin to change from the list.".to_owned())
+            }
+            (Mode::NewSkin, Some(_)) if !has_name => Some("Give the new skin a name.".to_owned()),
+            (Mode::NewSkin, Some(_)) => Some(match self.swaps.len() {
                 0 => "With no swaps, the new skin will be a copy of the base.".to_owned(),
                 n => format!("Base with {}.", count(n, "part swapped", "parts swapped")),
             }),
+            (Mode::ChangeSkin, Some(_)) => None,
+        }
+    }
+
+    fn render_new_skin_controls(&self, has_name: bool, cx: &mut Context<Self>) -> Div {
+        h_flex()
+            .gap_2()
+            .child(
+                div()
+                    .debug_selector(|| "new-skin-name".into())
+                    .flex_1()
+                    .child(Input::new(&self.name)),
+            )
+            .child(
+                Button::new("create")
+                    .debug_selector(|| "create-skin".into())
+                    .primary()
+                    .label("Create skin")
+                    .loading(self.writing)
+                    .disabled(self.writing || self.base.is_none() || !has_name)
+                    .on_click(cx.listener(|this, _, _, cx| this.create(cx))),
+            )
+    }
+
+    fn render_change_controls(&self, cx: &mut Context<Self>) -> Div {
+        h_flex().justify_end().child(
+            Button::new("save")
+                .debug_selector(|| "save-changes".into())
+                .primary()
+                .label("Save changes")
+                .loading(self.writing)
+                .disabled(!self.can_save(cx))
+                .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
+        )
+    }
+
+    fn render_result(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let has_name = !self.name.read(cx).value().trim().is_empty();
+        let hints = match self.status {
+            Some(_) => Vec::new(),
+            None => [self.next_step_hint(has_name), self.effect_hint()]
+                .into_iter()
+                .flatten()
+                .collect(),
+        };
+        let controls = match self.mode {
+            Mode::NewSkin => self.render_new_skin_controls(has_name, cx),
+            Mode::ChangeSkin => self.render_change_controls(cx),
         };
         let preview = self.render_preview(cx).into_any_element();
         let theme = cx.theme();
@@ -434,21 +602,8 @@ impl SkinsView {
             .p_4()
             .gap_4()
             .child(preview)
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(div().flex_1().child(Input::new(&self.name)))
-                    .child(
-                        Button::new("create")
-                            .debug_selector(|| "create-skin".into())
-                            .primary()
-                            .label("Create skin")
-                            .loading(self.creating)
-                            .disabled(self.creating || self.base.is_none() || !has_name)
-                            .on_click(cx.listener(|this, _, _, cx| this.create(cx))),
-                    ),
-            )
-            .children(hint.map(|hint| {
+            .child(controls)
+            .children(hints.into_iter().map(|hint| {
                 div()
                     .text_xs()
                     .text_color(theme.muted_foreground)
@@ -522,6 +677,7 @@ impl Render for SkinsView {
             .map(|slot| self.render_slot(slot, cx).into_any_element())
             .collect();
         let result = self.render_result(cx).into_any_element();
+        let mode_switch = self.render_mode_switch(cx).into_any_element();
         let reset = Button::new("reset")
             .outline()
             .label("Start over")
@@ -556,6 +712,7 @@ impl Render for SkinsView {
         let mix = panel(cx)
             .size_full()
             .child(panel_header("Mix", "", cx).child(reset.small()))
+            .child(mode_switch)
             .child(
                 v_flex()
                     .id("slots")
@@ -570,7 +727,7 @@ impl Render for SkinsView {
         let choices = panel(cx)
             .size_full()
             .child(panel_header(
-                format!("Choose: {}", slot_label(self.slot).0),
+                format!("Choose: {}", slot_label(self.slot, self.mode).0),
                 count(total, "skin", "skins"),
                 cx,
             ))
@@ -599,7 +756,7 @@ mod tests {
         TestAppContext, VisualTestContext, Window,
     };
 
-    use super::{Part, SkinsView};
+    use super::{Mode, Part, SkinsView};
     use crate::store::tests::FakeOsu;
     use crate::ui::split;
 
@@ -723,15 +880,25 @@ mod tests {
             view.base = Some(view.store.read(cx).library.skins[0].clone());
             cx.notify();
         });
-        for width in [1080., 900., 760., 640.] {
-            // What a window 480 tall leaves under the top bar.
-            cx.simulate_resize(size(px(width), px(412.)));
-            cx.update(|_, cx| split::show(&super::SPLIT, split::Part::Right, cx));
-            cx.run_until_parked();
-            for part in ["skin-picture", "create-skin"] {
-                let bounds = cx.debug_bounds(part).unwrap();
-                assert!(bounds.right() <= px(width), "{part} {bounds:?} in {width}");
-                assert!(bounds.left() >= px(0.), "{part} {bounds:?}");
+        let buttons = [
+            (Mode::NewSkin, "create-skin"),
+            (Mode::ChangeSkin, "save-changes"),
+        ];
+        for (mode, button) in buttons {
+            view.update(cx, |view, cx| {
+                view.mode = mode;
+                cx.notify();
+            });
+            for width in [1080., 900., 760., 640.] {
+                // What a window 480 tall leaves under the top bar.
+                cx.simulate_resize(size(px(width), px(412.)));
+                cx.update(|_, cx| split::show(&super::SPLIT, split::Part::Right, cx));
+                cx.run_until_parked();
+                for part in ["skin-picture", button] {
+                    let bounds = cx.debug_bounds(part).unwrap();
+                    assert!(bounds.right() <= px(width), "{part} {bounds:?} in {width}");
+                    assert!(bounds.left() >= px(0.), "{part} {bounds:?}");
+                }
             }
         }
     }
@@ -748,5 +915,110 @@ mod tests {
         cx.simulate_click(slot, Default::default());
         cx.run_until_parked();
         assert!(cx.debug_bounds("skin-name-0").is_some());
+    }
+
+    /// Skins "a" and "b" with cursors that say whose they are.
+    fn two_cursors<'a>(
+        osu: &FakeOsu,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<SkinsView>, &'a mut VisualTestContext) {
+        for name in ["a", "b"] {
+            let folder = osu.0.join("Skins").join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("cursor.png"), name).unwrap();
+        }
+        let (view, cx) = skins(osu, &["a", "b"], cx);
+        // In the background, or the preview would draw for ever and the test
+        // would never settle.
+        cx.deactivate_window();
+        // Tall enough for the whole result panel.
+        cx.simulate_resize(size(px(1080.), px(900.)));
+        view.update(cx, |view, cx| {
+            view.base = Some(view.store.read(cx).library.skins[0].clone());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    fn click(part: &'static str, cx: &mut VisualTestContext) {
+        let place = cx.debug_bounds(part).expect(part).center();
+        cx.simulate_click(place, Default::default());
+        cx.run_until_parked();
+    }
+
+    fn take_cursor_from(view: &Entity<SkinsView>, skin: usize, cx: &mut VisualTestContext) {
+        view.update(cx, |view, cx| {
+            view.slot = Some(Part::Cursor);
+            let skin = view.store.read(cx).library.skins[skin].clone();
+            view.pick(skin, cx);
+        });
+        cx.run_until_parked();
+    }
+
+    fn cursor_of(osu: &FakeOsu, skin: &str) -> String {
+        std::fs::read_to_string(osu.0.join("Skins").join(skin).join("cursor.png")).unwrap()
+    }
+
+    #[gpui_kit::test]
+    fn changes_are_saved_into_the_skin_and_offered_to_be_undone(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("skin-save");
+        let (view, cx) = two_cursors(&osu, cx);
+        click("mode-change", cx);
+        assert!(cx.debug_bounds("new-skin-name").is_none());
+        take_cursor_from(&view, 1, cx);
+
+        click("save-changes", cx);
+
+        assert_eq!(cursor_of(&osu, "a"), "b");
+        view.read_with(cx, |view, cx| {
+            assert!(view.swaps.is_empty());
+            let notice = view.store.read(cx).notice.clone().unwrap();
+            assert_eq!(notice.text, "Saved changes to a.");
+            assert!(notice.undo.is_some());
+        });
+        assert!(osu.0.join("data/skin-backups/a").is_dir());
+    }
+
+    #[gpui_kit::test]
+    fn there_is_nothing_to_save_until_something_differs(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("skin-same");
+        let (view, cx) = two_cursors(&osu, cx);
+        click("mode-change", cx);
+        click("save-changes", cx);
+
+        // The cursor of another skin, which is then the one being changed.
+        take_cursor_from(&view, 1, cx);
+        view.update(cx, |view, cx| {
+            view.slot = None;
+            let skin = view.store.read(cx).library.skins[1].clone();
+            view.pick(skin, cx);
+        });
+        cx.run_until_parked();
+        click("save-changes", cx);
+
+        assert!(!osu.0.join("data/skin-backups").exists());
+        view.read_with(cx, |view, cx| {
+            assert!(view.store.read(cx).notice.is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_new_skin_leaves_the_others_as_they_are(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("skin-new");
+        let (view, cx) = two_cursors(&osu, cx);
+        take_cursor_from(&view, 1, cx);
+        cx.update(|window, cx| {
+            let name = view.read(cx).name.clone();
+            name.update(cx, |name, cx| name.set_value("c", window, cx));
+            view.update(cx, |_, cx| cx.notify());
+        });
+        cx.run_until_parked();
+
+        click("create-skin", cx);
+
+        assert_eq!(cursor_of(&osu, "c"), "b");
+        assert_eq!(cursor_of(&osu, "a"), "a");
+        assert!(!osu.0.join("data/skin-backups").exists());
     }
 }

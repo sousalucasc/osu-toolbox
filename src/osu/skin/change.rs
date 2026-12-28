@@ -510,6 +510,32 @@ mod tests {
         assert_eq!(skins, 2);
     }
 
+    /// Run with `TMPDIR` on the disk to be measured.
+    #[test]
+    #[ignore = "measurement: writes 400 MB"]
+    fn times_the_backup_of_a_200_mb_skin() {
+        let root = tempfile::tempdir().unwrap();
+        let sound = vec![7_u8; 100 * 1024];
+        for name in ["mine", "other"] {
+            let folder = root.path().join("Skins").join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            for ix in 0..2000 {
+                std::fs::write(folder.join(format!("sound-{ix}.wav")), &sound).unwrap();
+            }
+        }
+        let skins = super::super::list(root.path()).unwrap();
+        let swaps = [(Part::Sounds, &skins[1])];
+        let plan = plan(&skins[0], &swaps);
+
+        let started = std::time::Instant::now();
+        back_up(&skins[0], &plan, &root.path().join("backups")).unwrap();
+        println!("backup: {:?}", started.elapsed());
+
+        let started = std::time::Instant::now();
+        save_changes(&skins[0], &swaps, &root.path().join("backups")).unwrap();
+        println!("whole save: {:?}", started.elapsed());
+    }
+
     #[test]
     fn a_folder_left_by_an_unfinished_change_is_not_listed_as_a_skin() {
         let root = tempfile::tempdir().unwrap();

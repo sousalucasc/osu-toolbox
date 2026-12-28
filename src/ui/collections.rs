@@ -974,6 +974,9 @@ impl Render for CollectionsView {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: it would replace #[test] with GPUI's own.
+    use std::sync::Arc;
+    use std::time::Instant;
+
     use gpui_kit::base::Root;
     use gpui_kit::{
         div, point, px, size, AppContext, Context, Entity, InteractiveElement, IntoElement,
@@ -982,8 +985,10 @@ mod tests {
 
     use super::{Art, CollectionsView};
     use crate::osu::collection_db::Collection;
+    use crate::osu::osu_db::Beatmap;
     use crate::settings::Settings;
     use crate::store::tests::FakeOsu;
+    use crate::store::Library;
     use crate::ui::split;
 
     /// The view, padded like a screen in the app.
@@ -1101,6 +1106,48 @@ mod tests {
             cx.simulate_click(low, Modifiers::default());
             let at_home = cx.update(|window, cx| view.read(cx).home.is_focused(window));
             assert!(at_home, "{part}");
+        }
+    }
+
+    /// How long it takes to choose a collection of 5,000, half of them not
+    /// installed. Run with `--release --ignored --nocapture`.
+    #[gpui_kit::test]
+    #[ignore = "a measurement, not a check"]
+    fn time_to_choose_a_large_collection(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("choose-timing");
+        for (label, installed) in [("all installed", 5000), ("half missing", 2500)] {
+            let maps = (0..installed).map(|n| Beatmap {
+                md5: format!("{n:032x}"),
+                stars: (n % 10) as f32,
+                ..Default::default()
+            });
+            let mut library = Library::with_maps(maps.collect());
+            library.set_collections(vec![Collection {
+                name: "Big".into(),
+                beatmap_md5s: (0..5000).map(|n| format!("{n:032x}")).collect(),
+            }]);
+            let mut store = osu.store();
+            store.library = Arc::new(library);
+            cx.update(gpui_kit::init);
+            let store = cx.new(|_| store);
+            let art = cx.new(|_| Art::default());
+            let window = cx.add_empty_window();
+            let view = window.update(|window, cx| {
+                let home = cx.focus_handle();
+                cx.new(|cx| CollectionsView::new(store, art, home, window, cx))
+            });
+            let mut times: Vec<_> = (0..101)
+                .map(|_| {
+                    view.update(window, |view, cx| {
+                        view.choose(None, false, cx);
+                        let start = Instant::now();
+                        view.choose(Some(0), false, cx);
+                        start.elapsed()
+                    })
+                })
+                .collect();
+            times.sort();
+            println!("choose 5,000 entries, {label}: median {:?}", times[50]);
         }
     }
 }

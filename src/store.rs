@@ -108,6 +108,13 @@ impl Library {
         }
     }
 
+    #[cfg(test)]
+    pub fn set_collections(&mut self, collections: Vec<Collection>) {
+        let mut db = self.db.clone();
+        db.collections = collections;
+        self.set_db(db);
+    }
+
     fn set_db(&mut self, db: Database) {
         self.missing = db
             .collections

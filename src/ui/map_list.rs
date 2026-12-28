@@ -165,6 +165,24 @@ fn without_folders(rows: &mut Vec<usize>, folders: &HashSet<&str>, library: &Lib
     rows.retain(|ix| !folders.contains(library.maps[*ix].folder.trim()));
 }
 
+/// What a row shows.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Item {
+    /// A position in `Library::maps`.
+    Installed(usize),
+    /// The hash of a beatmap that is in a collection but not on this PC.
+    Unknown(Rc<str>),
+}
+
+impl Item {
+    fn installed(&self) -> Option<usize> {
+        match self {
+            Item::Installed(ix) => Some(*ix),
+            Item::Unknown(_) => None,
+        }
+    }
+}
+
 pub enum MapListEvent {
     /// Another beatmap, or another group of them, is selected.
     Selected,
@@ -219,14 +237,15 @@ pub struct MapList {
     sort: (Column, bool),
     /// How wide the list was painted last, which decides its columns.
     width: f32,
-    /// Indices of the visible beatmaps, already filtered and sorted.
-    rows: Vec<usize>,
-    marked: HashSet<usize>,
+    /// The visible beatmaps, already filtered and sorted. The ones that are
+    /// not installed come last.
+    rows: Vec<Item>,
+    marked: HashSet<Item>,
     /// Row of the last beatmap selected, and where a range starts.
     cursor: Option<usize>,
     anchor: usize,
     /// How selected each beatmap looks, from 0 to 1.
-    glow: HashMap<usize, Tween>,
+    glow: HashMap<Item, Tween>,
     appear: Tween,
     scroll: UniformListScrollHandle,
     menu: Option<MenuItems>,
@@ -332,25 +351,14 @@ impl MapList {
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         let library = self.library(cx);
-        let current = self.cursor.and_then(|row| self.rows.get(row)).copied();
-        let filter = Filter::parse(&self.search.read(cx).value());
-        let mut rows: Vec<usize> = if self.collections.is_empty() {
-            (0..library.maps.len()).collect()
-        } else {
-            let sources: Vec<_> = self
-                .collections
-                .iter()
-                .filter_map(|ix| library.collections().get(*ix))
-                .collect();
-            combine(Combine::Merge, &sources)
-                .iter()
-                .filter_map(|md5| library.map(md5))
-                .collect()
-        };
-        self.scope.retain(&mut rows, &library);
-        rows.retain(|ix| filter.matches(&library.maps[*ix]));
+        let current = self.cursor.and_then(|row| self.rows.get(row)).cloned();
+        let search = self.search.read(cx).value();
+        let (mut installed, missing) = self.chosen_beatmaps(&library);
+        self.scope.retain(&mut installed, &library);
+        let filter = Filter::parse(&search);
+        installed.retain(|ix| filter.matches(&library.maps[*ix]));
         let (column, descending) = self.sort;
-        rows.sort_by(|a, b| {
+        installed.sort_by(|a, b| {
             let order = column.compare(&library.maps[*a], &library.maps[*b]);
             if descending {
                 order.reverse()
@@ -358,17 +366,47 @@ impl MapList {
                 order
             }
         });
+        // Only the hash is known about a missing one, so only that finds it.
+        let hash_start = search.trim().to_lowercase();
+        let missing = missing
+            .into_iter()
+            .filter(|md5| md5.starts_with(&hash_start));
+        let installed = installed.into_iter().map(Item::Installed);
+        let unknown = missing.map(|md5| Item::Unknown(md5.into()));
+        let rows: Vec<Item> = installed.chain(unknown).collect();
         // What can't be seen must not be changed by mistake later.
-        let visible: HashSet<usize> = rows.iter().copied().collect();
+        let visible: HashSet<&Item> = rows.iter().collect();
         let before = self.marked.len();
-        self.marked.retain(|ix| visible.contains(ix));
-        self.cursor = current.and_then(|map| rows.iter().position(|ix| *ix == map));
+        self.marked.retain(|item| visible.contains(item));
+        self.cursor = current.and_then(|item| rows.iter().position(|row| *row == item));
         self.anchor = self.cursor.unwrap_or(0);
         self.rows = rows;
         if self.marked.len() != before {
             cx.emit(MapListEvent::Selected);
         }
         cx.notify();
+    }
+
+    /// The beatmaps of the chosen collections, without repeats: the installed
+    /// ones and the hashes of the missing ones.
+    fn chosen_beatmaps(&self, library: &Library) -> (Vec<usize>, Vec<String>) {
+        if self.collections.is_empty() {
+            return ((0..library.maps.len()).collect(), Vec::new());
+        }
+        let sources: Vec<_> = self
+            .collections
+            .iter()
+            .filter_map(|ix| library.collections().get(*ix))
+            .collect();
+        let mut installed = Vec::new();
+        let mut missing = Vec::new();
+        for md5 in combine(Combine::Merge, &sources) {
+            match library.map(&md5) {
+                Some(ix) => installed.push(ix),
+                None => missing.push(md5),
+            }
+        }
+        (installed, missing)
     }
 
     /// The number columns to show.
@@ -399,10 +437,23 @@ impl MapList {
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
     }
 
-    /// The selected beatmaps, in the order they are shown.
+    /// The selected installed beatmaps, in the order they are shown.
     pub fn selected(&self) -> Vec<usize> {
-        let marked = self.rows.iter().filter(|ix| self.marked.contains(ix));
-        marked.copied().collect()
+        let marked = self.marked_rows();
+        marked.filter_map(Item::installed).collect()
+    }
+
+    /// The hashes of the selected beatmaps that are not installed.
+    pub fn selected_unknown(&self) -> Vec<String> {
+        let hash = |item: &Item| match item {
+            Item::Installed(_) => None,
+            Item::Unknown(md5) => Some(md5.to_string()),
+        };
+        self.marked_rows().filter_map(hash).collect()
+    }
+
+    fn marked_rows(&self) -> impl Iterator<Item = &Item> {
+        self.rows.iter().filter(|item| self.marked.contains(item))
     }
 
     pub fn selected_md5s(&self, cx: &App) -> Vec<String> {
@@ -411,15 +462,15 @@ impl MapList {
         selected.map(|ix| library.maps[ix].md5.clone()).collect()
     }
 
-    fn set_marked(&mut self, marked: HashSet<usize>, cx: &mut Context<Self>) {
+    fn set_marked(&mut self, marked: HashSet<Item>, cx: &mut Context<Self>) {
         if marked == self.marked {
             return;
         }
         // Animate only a few: with thousands, no one follows each one.
         self.glow.retain(|_, glow| glow.is_moving());
         for (from, to, target) in [(&self.marked, &marked, 0.0), (&marked, &self.marked, 1.0)] {
-            for ix in from.difference(to).take(40) {
-                let glow = self.glow.entry(*ix);
+            for item in from.difference(to).take(40) {
+                let glow = self.glow.entry(item.clone());
                 glow.or_insert_with(|| Tween::at(1.0 - target))
                     .go(target, motion::FAST);
             }
@@ -431,17 +482,17 @@ impl MapList {
 
     /// Click selects one beatmap, Ctrl adds or removes it, Shift takes a range.
     fn click(&mut self, row: usize, modifiers: Modifiers, cx: &mut Context<Self>) {
-        let Some(map) = self.rows.get(row).copied() else {
+        let Some(item) = self.rows.get(row).cloned() else {
             return;
         };
-        let mut marked = HashSet::from([map]);
+        let mut marked = HashSet::from([item.clone()]);
         if self.multiple && modifiers.shift {
             let (from, to) = (self.anchor.min(row), self.anchor.max(row));
-            marked = self.rows[from..=to].iter().copied().collect();
+            marked = self.rows[from..=to].iter().cloned().collect();
         } else if self.multiple && modifiers.control {
             marked = self.marked.clone();
-            if !marked.remove(&map) {
-                marked.insert(map);
+            if !marked.remove(&item) {
+                marked.insert(item);
             }
             self.anchor = row;
         } else {
@@ -485,7 +536,7 @@ impl MapList {
 
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
         if self.multiple && self.can_select_all(cx) {
-            self.set_marked(self.rows.iter().copied().collect(), cx);
+            self.set_marked(self.rows.iter().cloned().collect(), cx);
         }
     }
 
@@ -497,7 +548,8 @@ impl MapList {
     /// the list.
     pub fn reveal(&mut self, md5: &str, cx: &mut Context<Self>) {
         let map = self.library(cx).map(md5);
-        let row = map.and_then(|map| self.rows.iter().position(|ix| *ix == map));
+        let item = map.map(Item::Installed);
+        let row = item.and_then(|item| self.rows.iter().position(|row| *row == item));
         if let Some(row) = row {
             self.click(row, Modifiers::default(), cx);
             self.scroll.scroll_to_item(row, ScrollStrategy::Center);
@@ -563,23 +615,38 @@ impl MapList {
     }
 
     fn render_row(&self, row: usize, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let library = self.library(cx);
-        let ix = self.rows[row];
-        let map = &library.maps[ix];
-        let marked = self.marked.contains(&ix);
-        let glow = match self.glow.get(&ix) {
-            Some(glow) => glow.animate(window),
-            None => f32::from(u8::from(marked)),
+        let content = match &self.rows[row] {
+            Item::Installed(ix) => self.render_installed(row, *ix, window, cx),
+            Item::Unknown(md5) => self.render_unknown(row, md5, window, cx),
         };
-        let path = library.map_path(map);
-        let thumbnail = self.art.update(cx, |art, cx| art.get(&path, Size::Row, cx));
-        let theme = cx.theme();
-        let (surface, accent) = (theme.secondary, theme.primary);
-        let list = cx.entity();
-        let dragged = list.clone();
-        let menu = self.menu.clone();
+        let content = match self.menu.clone() {
+            Some(menu) => content
+                .context_menu(move |popup, window, cx| menu(popup, window, cx))
+                .into_any_element(),
+            None => content.into_any_element(),
+        };
+        div()
+            .w_full()
+            .h(px(ROW_HEIGHT))
+            .px(px(ROW_MARGIN))
+            .child(content)
+            .into_any_element()
+    }
 
-        let content = h_flex()
+    /// How selected the row looks, from 0 to 1.
+    fn glow_of(&self, row: usize, window: &Window) -> f32 {
+        let item = &self.rows[row];
+        match self.glow.get(item) {
+            Some(glow) => glow.animate(window),
+            None => f32::from(u8::from(self.marked.contains(item))),
+        }
+    }
+
+    /// The card of a row, which clicks select.
+    fn row_card(&self, row: usize, glow: f32, cx: &mut Context<Self>) -> Stateful<Div> {
+        let theme = cx.theme();
+        let (surface, radius) = (theme.secondary, theme.radius);
+        h_flex()
             .id(row)
             .relative()
             .h(px(ROW_HEIGHT - 4.0))
@@ -588,48 +655,93 @@ impl MapList {
             .pl(px(ROW_PADDING_LEFT))
             .pr(px(ROW_PADDING_RIGHT))
             .gap(px(COLUMN_GAP))
-            .rounded(theme.radius)
+            .rounded(radius)
             .overflow_hidden()
             .bg(surface)
             .cursor_pointer()
             .group("row")
-            .children(thumbnail.map(|image| {
-                div()
-                    .absolute()
-                    .left_0()
-                    .top_0()
-                    .bottom_0()
-                    .w(px(150.))
-                    .child(
-                        img(image)
-                            .size_full()
-                            .rounded_l(theme.radius)
-                            .object_fit(ObjectFit::Cover),
-                    )
-                    .child(div().absolute().inset_0().bg(linear_gradient(
-                        90.,
-                        linear_color_stop(surface.opacity(0.35), 0.),
-                        linear_color_stop(surface, 1.),
-                    )))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, _, _, cx| {
+                    // Like in a file manager: outside the selection, the
+                    // right click selects first.
+                    if !this.marked.contains(&this.rows[row]) {
+                        this.click(row, Modifiers::default(), cx);
+                    }
+                }),
+            )
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                this.home.focus(window, cx);
+                this.click(row, event.modifiers(), cx);
+                let opens = this
+                    .rows
+                    .get(row)
+                    .is_some_and(|item| item.installed().is_some());
+                if event.click_count() == 2 && opens {
+                    cx.emit(MapListEvent::Opened);
+                }
             }))
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .rounded(theme.radius)
-                    .bg(accent.opacity(0.22 * glow))
-                    .group_hover("row", |s| s.bg(accent.opacity(0.10 + 0.16 * glow))),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .top_0()
-                    .bottom_0()
-                    .w(px(4.0 * glow))
-                    .rounded_l(theme.radius)
-                    .bg(accent),
-            )
+    }
+
+    /// The tint and the bar at the left of a selected or hovered card.
+    fn row_highlight(glow: f32, cx: &App) -> [Div; 2] {
+        let theme = cx.theme();
+        let (accent, radius) = (theme.primary, theme.radius);
+        let tint = div()
+            .absolute()
+            .inset_0()
+            .rounded(radius)
+            .bg(accent.opacity(0.22 * glow))
+            .group_hover("row", |s| s.bg(accent.opacity(0.10 + 0.16 * glow)));
+        let bar = div()
+            .absolute()
+            .left_0()
+            .top_0()
+            .bottom_0()
+            .w(px(4.0 * glow))
+            .rounded_l(radius)
+            .bg(accent);
+        [tint, bar]
+    }
+
+    fn render_installed(
+        &self,
+        row: usize,
+        ix: usize,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let library = self.library(cx);
+        let map = &library.maps[ix];
+        let glow = self.glow_of(row, window);
+        let path = library.map_path(map);
+        let thumbnail = self.art.update(cx, |art, cx| art.get(&path, Size::Row, cx));
+        let theme = cx.theme();
+        let surface = theme.secondary;
+        let dragged = cx.entity();
+
+        let art = thumbnail.map(|image| {
+            div()
+                .absolute()
+                .left_0()
+                .top_0()
+                .bottom_0()
+                .w(px(150.))
+                .child(
+                    img(image)
+                        .size_full()
+                        .rounded_l(theme.radius)
+                        .object_fit(ObjectFit::Cover),
+                )
+                .child(div().absolute().inset_0().bg(linear_gradient(
+                    90.,
+                    linear_color_stop(surface.opacity(0.35), 0.),
+                    linear_color_stop(surface, 1.),
+                )))
+        });
+        self.row_card(row, glow, cx)
+            .children(art)
+            .children(Self::row_highlight(glow, cx))
             .child(
                 div()
                     .w(px(STARS_WIDTH))
@@ -647,46 +759,56 @@ impl MapList {
                 };
                 div().w(column.width()).flex_shrink_0().child(value)
             }))
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, _, _, cx| {
-                    // Like in a file manager: outside the selection, the
-                    // right click selects first.
-                    if !this.marked.contains(&ix) {
-                        this.click(row, Modifiers::default(), cx);
-                    }
-                }),
-            )
-            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                this.home.focus(window, cx);
-                this.click(row, event.modifiers(), cx);
-                if event.click_count() == 2 {
-                    cx.emit(MapListEvent::Opened);
-                }
-            }))
             .when(self.multiple, |el| {
                 el.on_drag(DraggedMaps, move |_, grabbed, _, cx| {
                     let text = dragged.update(cx, |list, cx| {
-                        if !list.marked.contains(&ix) {
+                        if !list.marked.contains(&Item::Installed(ix)) {
                             list.click(row, Modifiers::default(), cx);
                         }
-                        count(list.marked.len(), "beatmap", "beatmaps")
+                        count(list.selected().len(), "beatmap", "beatmaps")
                     });
                     cx.new(|_| DragLabel { text, grabbed })
                 })
-            });
-        let content = match menu {
-            Some(menu) => content
-                .context_menu(move |popup, window, cx| menu(popup, window, cx))
-                .into_any_element(),
-            None => content.into_any_element(),
-        };
-        div()
-            .w_full()
-            .h(px(ROW_HEIGHT))
-            .px(px(ROW_MARGIN))
-            .child(content)
-            .into_any_element()
+            })
+    }
+
+    /// The card of a beatmap that is not installed: only its hash is known.
+    fn render_unknown(
+        &self,
+        row: usize,
+        md5: &str,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let glow = self.glow_of(row, window);
+        let theme = cx.theme();
+        let (muted, mono) = (theme.muted_foreground, theme.mono_font_family.clone());
+        let id = SharedString::from(md5.to_owned());
+        let name = v_flex()
+            .flex_1()
+            .min_w_0()
+            .child(
+                clipped((ElementId::from(id.clone()), "title"), "Unknown beatmap")
+                    .font_weight(FontWeight::MEDIUM),
+            )
+            .child(
+                clipped((ElementId::from(id.clone()), "hash"), id)
+                    .font_family(mono)
+                    .text_xs()
+                    .text_color(muted),
+            );
+        self.row_card(row, glow, cx)
+            .debug_selector(|| format!("unknown-{md5}"))
+            .children(Self::row_highlight(glow, cx))
+            // Where the art and the stars go.
+            .child(
+                h_flex()
+                    .w(px(STARS_WIDTH))
+                    .flex_shrink_0()
+                    .justify_center()
+                    .child(icon("file-question-mark").size_5().text_color(muted)),
+            )
+            .child(name)
     }
 
     fn render_empty(&self, cx: &App) -> Div {
@@ -824,9 +946,10 @@ mod tests {
     use std::sync::Arc;
 
     use gpui_kit::base::Root;
-    use gpui_kit::{px, size, AppContext, Entity, Modifiers, TestAppContext};
+    use gpui_kit::{px, size, App, AppContext, Entity, Modifiers, TestAppContext, VisualTestContext};
 
-    use super::{columns_that_fit, header_label, Art, Column, MapList, Scope};
+    use super::{columns_that_fit, header_label, Art, Column, Item, MapList, Scope};
+    use crate::osu::collection_db::Collection;
     use crate::osu::osu_db::Beatmap;
     use crate::store::tests::FakeOsu;
     use crate::store::Library;
@@ -904,6 +1027,10 @@ mod tests {
     fn list_of(osu: &FakeOsu, maps: Vec<Beatmap>, cx: &mut TestAppContext) -> Entity<MapList> {
         let mut library = Library::load_from(osu.0.clone(), osu.0.join("data"));
         library.maps = Arc::new(maps);
+        list_with(osu, library, cx)
+    }
+
+    fn list_with(osu: &FakeOsu, library: Library, cx: &mut TestAppContext) -> Entity<MapList> {
         let mut store = osu.store();
         store.library = Arc::new(library);
         cx.update(gpui_kit::init);
@@ -930,7 +1057,7 @@ mod tests {
         let list = list_of(&osu, maps, cx);
         list.update(cx, |list, cx| {
             let shown = |list: &MapList| {
-                let mut rows = list.rows.clone();
+                let mut rows: Vec<_> = list.rows.iter().filter_map(Item::installed).collect();
                 rows.sort();
                 rows
             };
@@ -965,6 +1092,90 @@ mod tests {
             assert!(list.selected().is_empty());
             list.click(0, Modifiers::default(), cx);
             assert_eq!(list.selected(), [0]);
+        });
+    }
+
+    /// "aa" and "bb" are installed, "1cc" and "2dd" are only in collections.
+    fn list_with_missing(osu: &FakeOsu, cx: &mut TestAppContext) -> Entity<MapList> {
+        let maps = [("aa", 1.0), ("bb", 2.0)].map(|(md5, stars)| Beatmap {
+            md5: md5.into(),
+            search: format!("song {md5}"),
+            stars,
+            ..Default::default()
+        });
+        let mut library = Library::with_maps(maps.into());
+        let collection = |name: &str, md5s: &[&str]| Collection {
+            name: name.into(),
+            beatmap_md5s: md5s.iter().map(|md5| md5.to_string()).collect(),
+        };
+        library.set_collections(vec![
+            collection("One", &["1cc", "aa", "2dd"]),
+            collection("Two", &["2dd", "bb"]),
+        ]);
+        list_with(osu, library, cx)
+    }
+
+    /// The hash of every row, with a `?` before the ones not installed.
+    fn shown_hashes(list: &MapList, cx: &App) -> Vec<String> {
+        let library = list.library(cx);
+        let hash = |item: &Item| match item {
+            Item::Installed(ix) => library.maps[*ix].md5.clone(),
+            Item::Unknown(md5) => format!("?{md5}"),
+        };
+        list.rows.iter().map(hash).collect()
+    }
+
+    #[gpui_kit::test]
+    fn missing_beatmaps_come_after_the_installed_ones_once_each(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("list-missing");
+        let list = list_with_missing(&osu, cx);
+        list.update(cx, |list, cx| {
+            list.show_collections(vec![0, 1], cx);
+            assert_eq!(shown_hashes(list, cx), ["bb", "aa", "?1cc", "?2dd"]);
+            // Sorting only moves the installed ones.
+            list.sort_by(Column::Title, cx);
+            assert_eq!(shown_hashes(list, cx), ["aa", "bb", "?1cc", "?2dd"]);
+            list.show_collections(Vec::new(), cx);
+            assert_eq!(shown_hashes(list, cx), ["aa", "bb"]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn only_a_hash_search_finds_missing_beatmaps(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("list-missing-search");
+        let list = list_with_missing(&osu, cx);
+        let window = cx.add_empty_window();
+        let search = |text: &str, window: &mut VisualTestContext| {
+            window.update(|window, cx| {
+                list.update(cx, |list, cx| {
+                    list.search
+                        .update(cx, |s, cx| s.set_value(text.to_owned(), window, cx));
+                    list.refresh(cx);
+                    shown_hashes(list, cx)
+                })
+            })
+        };
+        window.update(|_, cx| list.update(cx, |list, cx| list.show_collections(vec![0], cx)));
+        assert_eq!(search("2D", window), ["?2dd"]);
+        assert_eq!(search("song", window), ["aa"]);
+        assert!(search("stars>6", window).is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn missing_beatmaps_are_selected_like_the_others(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("list-missing-selection");
+        let list = list_with_missing(&osu, cx);
+        list.update(cx, |list, cx| {
+            list.show_collections(vec![0, 1], cx);
+            list.click(2, Modifiers::default(), cx);
+            list.click(3, Modifiers::shift(), cx);
+            assert_eq!(list.selected_unknown(), ["1cc", "2dd"]);
+            assert!(list.selected().is_empty());
+            list.click(2, Modifiers::control(), cx);
+            assert_eq!(list.selected_unknown(), ["2dd"]);
+            list.click(1, Modifiers::control(), cx);
+            assert_eq!(list.selected_md5s(cx), ["aa"]);
+            assert_eq!(list.selected_unknown(), ["2dd"]);
         });
     }
 

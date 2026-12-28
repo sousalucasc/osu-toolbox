@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::live_region::LiveRegion;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -27,6 +28,36 @@ use crate::ui::{self, focus_home_after_pointer, icon, slant, tab_stop, thousands
 use crate::update::{self, SharedReleases};
 
 const TAB_WIDTH: f32 = 150.0;
+/// A tab that only has its icon.
+const ICON_TAB_WIDTH: f32 = 48.0;
+/// Narrower windows drop the name of the app and the number of beatmaps.
+const ROOM_FOR_NAME: f32 = 1000.0;
+/// Narrower windows drop the names of the tabs.
+const ROOM_FOR_TAB_NAMES: f32 = 820.0;
+
+/// What the top bar shows in a window of one width.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct BarFit {
+    name_and_count: bool,
+    tab_names: bool,
+}
+
+impl BarFit {
+    fn of(window_width: f32) -> Self {
+        Self {
+            name_and_count: window_width >= ROOM_FOR_NAME,
+            tab_names: window_width >= ROOM_FOR_TAB_NAMES,
+        }
+    }
+
+    fn tab_width(self) -> f32 {
+        if self.tab_names {
+            TAB_WIDTH
+        } else {
+            ICON_TAB_WIDTH
+        }
+    }
+}
 /// How long good news stays on screen.
 const NOTICE_TIME: Duration = Duration::from_secs(7);
 
@@ -453,7 +484,12 @@ impl Toolbox {
         }
     }
 
-    fn render_tab(&self, section: Section, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_tab(
+        &self,
+        section: Section,
+        fit: BarFit,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let library = &self.store.read(cx).library;
         let badge = match section {
             Section::Collections => library.collections().len(),
@@ -471,7 +507,7 @@ impl Toolbox {
             .role(Role::Tab)
             .aria_label(section.label())
             .aria_selected(active)
-            .w(px(TAB_WIDTH))
+            .w(px(fit.tab_width()))
             .h_full()
             .gap_2()
             .justify_center()
@@ -487,9 +523,14 @@ impl Toolbox {
                 el.focus_visible(move |s| s.border_color(ring_on_highlight))
             })
             .child(icon(section.icon()).size_4())
-            .child(section.label())
-            .when(badge > 0, |el| {
-                el.child(div().text_xs().child(thousands(badge)))
+            .map(|el| {
+                if fit.tab_names {
+                    el.child(section.label()).when(badge > 0, |el| {
+                        el.child(div().text_xs().child(thousands(badge)))
+                    })
+                } else {
+                    el.tooltip(move |window, cx| Tooltip::new(section.label()).build(window, cx))
+                }
             })
             .on_click(cx.listener(move |this, click, window, cx| {
                 focus_home_after_pointer(click, &this.home, window, cx);
@@ -500,14 +541,17 @@ impl Toolbox {
     fn render_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let store = self.store.read(cx);
         let loading = store.loading;
+        let fit = BarFit::of(f32::from(window.viewport_size().width));
         let status = match loading {
-            true => "Reading osu!…".to_owned(),
-            false => format!("{} beatmaps", thousands(store.library.maps.len())),
+            true => Some("Reading osu!…".to_owned()),
+            false => fit
+                .name_and_count
+                .then(|| format!("{} beatmaps", thousands(store.library.maps.len()))),
         };
         let position = self.highlight.animate(window);
         let tabs: Vec<_> = Section::ALL
             .into_iter()
-            .map(|section| self.render_tab(section, cx).into_any_element())
+            .map(|section| self.render_tab(section, fit, cx).into_any_element())
             .collect();
         let theme = cx.theme();
         h_flex()
@@ -515,13 +559,15 @@ impl Toolbox {
             .h(px(52.))
             .px_4()
             .bg(theme.background.opacity(0.75))
-            .child(
-                div()
-                    .w(px(140.))
-                    .text_lg()
-                    .font_weight(FontWeight::BOLD)
-                    .child("osu-toolbox"),
-            )
+            .when(fit.name_and_count, |bar| {
+                bar.child(
+                    div()
+                        .w(px(140.))
+                        .text_lg()
+                        .font_weight(FontWeight::BOLD)
+                        .child("osu-toolbox"),
+                )
+            })
             .child(
                 h_flex()
                     .id("tabs")
@@ -533,20 +579,20 @@ impl Toolbox {
                             .absolute()
                             .top_0()
                             .bottom_0()
-                            .left(px(position * TAB_WIDTH))
-                            .w(px(TAB_WIDTH))
+                            .left(px(position * fit.tab_width()))
+                            .w(px(fit.tab_width()))
                             .child(slant(theme.primary, 10.0)),
                     )
                     .children(tabs),
             )
             .child(div().flex_1())
-            .child(
+            .children(status.map(|status| {
                 div()
                     .mr_2()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(status),
-            )
+                    .child(status)
+            }))
             .child(
                 Button::new("reload")
                     .ghost()
@@ -747,7 +793,7 @@ mod tests {
         TestAppContext, VisualTestContext, Window,
     };
 
-    use super::announcements;
+    use super::{announcements, BarFit, ICON_TAB_WIDTH, TAB_WIDTH};
     use crate::store::{Notice, NoticeKind};
     use crate::ui::{focus_home_after_pointer, tab_stop};
 
@@ -822,6 +868,20 @@ mod tests {
         cx.simulate_click(tab, Default::default());
         assert_eq!(bar.read_with(cx, |bar, _| bar.opened), 1);
         assert!(at_home(&bar, cx));
+    }
+
+    #[test]
+    fn the_bar_drops_words_as_the_window_narrows() {
+        let shown = |width| {
+            let fit = BarFit::of(width);
+            (fit.name_and_count, fit.tab_names, fit.tab_width())
+        };
+        assert_eq!(shown(1080.0), (true, true, TAB_WIDTH));
+        assert_eq!(shown(1000.0), (true, true, TAB_WIDTH));
+        assert_eq!(shown(999.0), (false, true, TAB_WIDTH));
+        assert_eq!(shown(820.0), (false, true, TAB_WIDTH));
+        assert_eq!(shown(819.0), (false, false, ICON_TAB_WIDTH));
+        assert_eq!(shown(640.0), (false, false, ICON_TAB_WIDTH));
     }
 
     #[test]

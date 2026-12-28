@@ -5554,6 +5554,7 @@ dependencies = [
  "dirs 7.0.0",
  "gpui-kit",
  "image",
+ "jiff 0.2.46",
  "md-5 0.10.6",
  "osu-memory",
  "rayon",

@@ -12,6 +12,7 @@ osu-memory = { path = "crates/osu-memory" }
 gpui-kit = "1"
 dirs = "7.0.0"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+jiff = "0.2"
 md-5 = "0.10"
 rayon = "1.12.0"
 rodio = { version = "0.23", default-features = false, features = ["playback", "wav", "vorbis", "mp3"] }

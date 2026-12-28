@@ -1,11 +1,13 @@
 //! Lists skins and creates a new one by mixing parts of several.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use super::beatmap_file::safe_file_name;
 use super::reader::invalid;
+
+pub mod change;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Part {
@@ -205,12 +207,17 @@ impl Skin {
     }
 }
 
+/// Starts the name of the folder a change is prepared in, beside the skin.
+const STAGING_PREFIX: &str = ".osu-toolbox-";
+
 /// Every installed skin, in alphabetical order.
 pub fn list(osu_dir: &Path) -> io::Result<Vec<Skin>> {
     let mut skins = Vec::new();
     for entry in std::fs::read_dir(osu_dir.join("Skins"))? {
         let entry = entry?;
-        if entry.file_type()?.is_dir() {
+        let name = entry.file_name();
+        let left_over = name.to_string_lossy().starts_with(STAGING_PREFIX);
+        if entry.file_type()?.is_dir() && !left_over {
             // One unreadable folder must not hide the others.
             if let Ok(skin) = Skin::load(entry.path()) {
                 if !skin.files.is_empty() {
@@ -270,18 +277,12 @@ pub fn mix(
 }
 
 fn copy_parts(target: &Path, name: &str, base: &Skin, swaps: &[(Part, &Skin)]) -> io::Result<()> {
-    let swapped: HashSet<Part> = swaps.iter().map(|(part, _)| *part).collect();
     // Swapped parts go first: if two names clash, they win.
-    for (part, skin) in swaps {
-        for file in skin.files.iter().filter(|f| skin.part_of(f) == Some(*part)) {
-            copy_new(skin, file, target)?;
-        }
+    for (skin, file) in swapped_files(swaps) {
+        copy_new(skin, file, target)?;
     }
     for file in &base.files {
-        let replaced = base
-            .part_of(file)
-            .is_some_and(|part| swapped.contains(&part));
-        if !replaced && !file.eq_ignore_ascii_case("skin.ini") {
+        if !is_replaced(base, file, swaps) && !file.eq_ignore_ascii_case("skin.ini") {
             copy_new(base, file, target)?;
         }
     }
@@ -292,12 +293,35 @@ fn copy_parts(target: &Path, name: &str, base: &Skin, swaps: &[(Part, &Skin)]) -
         base.ini.clone()
     };
     ini = ini_set(&ini, "Name", Some(name));
+    std::fs::write(target.join("skin.ini"), with_swapped_settings(ini, swaps))
+}
+
+/// The files that the swaps bring, each with the skin it is in.
+fn swapped_files<'a>(
+    swaps: &'a [(Part, &'a Skin)],
+) -> impl Iterator<Item = (&'a Skin, &'a str)> + 'a {
+    swaps.iter().flat_map(|&(part, skin)| {
+        let files = skin.files.iter();
+        files
+            .filter(move |file| skin.part_of(file) == Some(part))
+            .map(move |file| (skin, file.as_str()))
+    })
+}
+
+/// Whether a swap takes the place of this file of `base`.
+fn is_replaced(base: &Skin, file: &str, swaps: &[(Part, &Skin)]) -> bool {
+    let part = base.part_of(file);
+    swaps.iter().any(|(swapped, _)| Some(*swapped) == part)
+}
+
+/// The skin.ini with the options that go with each swapped part.
+fn with_swapped_settings(mut ini: String, swaps: &[(Part, &Skin)]) -> String {
     for (part, skin) in swaps {
         for key in part.ini_keys() {
             ini = ini_set(&ini, key, ini_get(&skin.ini, key));
         }
     }
-    std::fs::write(target.join("skin.ini"), ini)
+    ini
 }
 
 fn copy_new(skin: &Skin, file: &str, target: &Path) -> io::Result<()> {

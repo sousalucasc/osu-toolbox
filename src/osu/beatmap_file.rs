@@ -13,6 +13,13 @@ use super::remix::{Change, Lines, Mirror};
 /// Added to the tags of created beatmaps, to find them all in osu!'s search.
 pub const TAG: &str = "osu-toolbox";
 
+/// Whether the tags say this app created the beatmap.
+pub fn has_tag(tags: &str) -> bool {
+    // Looking for the text first is much faster, and this runs for every
+    // beatmap of the database.
+    tags.contains(TAG) && tags.split_whitespace().any(|tag| tag == TAG)
+}
+
 /// How much faster DT is.
 pub const DT: f32 = 1.5;
 /// The highest AR and OD without mods.
@@ -469,7 +476,7 @@ pub fn describe(bytes: &[u8], folder: &str, file: &str) -> io::Result<Beatmap> {
         length_secs: (length_ms / 1000.0) as u32,
         map_id: field("BeatmapID").parse().unwrap_or(0),
         set_id: field("BeatmapSetID").parse().unwrap_or(-1),
-        made_here: field("Tags").split_whitespace().any(|tag| tag == TAG),
+        made_here: has_tag(&field("Tags")),
         ..Default::default()
     })
 }

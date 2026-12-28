@@ -3,7 +3,7 @@
 use std::io;
 use std::path::Path;
 
-use super::beatmap_file::TAG;
+use super::beatmap_file::has_tag;
 use super::reader::{invalid, Reader};
 
 /// Older versions of the file stored some fields differently.
@@ -116,7 +116,7 @@ fn beatmap(r: &mut Reader) -> io::Result<Beatmap> {
         length_secs: u32::try_from(length_ms).unwrap_or(0) / 1000,
         map_id,
         set_id,
-        made_here: tags.split_whitespace().any(|tag| tag == TAG),
+        made_here: has_tag(&tags),
         search,
     })
 }

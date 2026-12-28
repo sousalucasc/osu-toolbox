@@ -97,3 +97,36 @@ A message with Undo stays until it is closed or replaced.
 ## Colours
 
 `input` goes from lightness 0.28 to 0.46, 3.17:1 or better on panels and popovers. Tab counts lose their 75% opacity.
+
+## Trainer: locks
+
+Today AR and OD follow the speed until they are changed by hand, and nothing shows it. Each of AR, OD, CS and HP gets a lock with three states:
+
+| State | How it gets there | Changing the speed | Choosing another beatmap | Lock |
+|---|---|---|---|---|
+| Automatic | The start, or unlocking | AR and OD follow it; CS and HP are the original's | Automatic | `lock-open`, muted |
+| Held | Moving the slider, or a preset that changes it | Stays | Back to automatic | `lock`, foreground color |
+| Locked | Clicking the lock | Stays | Stays, on every beatmap | `lock`, accent color on the accent at 10% |
+
+- Clicking the lock: automatic or held becomes locked at the value shown; locked becomes automatic, and the value goes back to what the speed gives.
+- Held also shows a `rotate-ccw` button that makes it automatic in one click.
+- Moving a locked slider keeps it locked, at the new value. So does a preset. "Original" makes all four automatic.
+- A locked value a mode does not allow (AR 10.6 in mania) shows limited there, and comes back whole on the next beatmap.
+- Locks last until the app closes.
+- The row is: name, slider, value, reset, lock. The two buttons have fixed 24px slots, in the Speed row too, so nothing moves when one appears.
+- Tooltips, which are also the accessible names after the setting's name:
+  - automatic: "Follows the speed. Click to lock it for every beatmap" (CS and HP: "Same as the original. Click to lock it for every beatmap")
+  - held: "Kept for this beatmap. Click to lock it for every beatmap"
+  - locked: "Locked for every beatmap. Click to unlock"
+  - reset: "Follow the speed again" (CS and HP: "Back to the original")
+
+## Trainer: difficulties the toolbox made
+
+Opening one, from osu! or the list, opens the difficulty it was made from, with the sliders, pitch and mirror as they were made. New ones are then always made from the original.
+
+- It is recognized by the `osu-toolbox` tag and the changes at the end of its name, such as `(0.9x AR9.7 OD9.6)`. This works for the ones that already exist.
+- The original is the beatmap in the same folder whose difficulty is the name without those changes.
+- The banner, the old values, the stars and the new name come from the original. The list still highlights the one that was picked.
+- AR, OD, CS and HP named in the changes are held if they differ from what the speed gives, and automatic if not. Locked settings keep their locked value.
+- "Create difficulty" is off while the result would be the same difficulty that was picked, and the footer says "This is the difficulty you opened. Change a value to create another one."
+- Without its original, it opens as any other beatmap, and the footer says "The original of this difficulty is gone, so changes start from this one."

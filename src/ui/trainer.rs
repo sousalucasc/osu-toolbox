@@ -19,7 +19,7 @@ use super::confirm::{self, Request};
 use super::details::Cover;
 use super::map_list::{MapList, MapListEvent};
 use super::split::{self, SidePanel};
-use super::{duration, empty, icon, number, panel, star_pill};
+use super::{clipped, duration, empty, icon, number, panel, star_pill};
 use crate::osu::beatmap_file::{self, ar_at_rate, od_at_rate, Changes, Difficulty, DT};
 use crate::osu::import::{self, Created};
 use crate::osu::live::{Live, Picked, Watcher};
@@ -680,13 +680,10 @@ impl TrainerView {
                         ),
                 )
                 .child(
-                    div()
+                    clipped("follow-note", note)
                         .flex_1()
-                        .min_w_0()
-                        .truncate()
                         .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(note),
+                        .text_color(theme.muted_foreground),
                 )
                 .child(self.render_clean_up(cx)),
         )
@@ -730,13 +727,11 @@ impl TrainerView {
                     .right_5()
                     .text_color(white())
                     .child(
-                        div()
+                        clipped("banner-title", title)
                             .text_2xl()
-                            .font_weight(FontWeight::BOLD)
-                            .truncate()
-                            .child(title),
+                            .font_weight(FontWeight::BOLD),
                     )
-                    .child(div().truncate().child(note)),
+                    .child(clipped("banner-note", note)),
             )
     }
 

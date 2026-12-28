@@ -13,7 +13,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use image::Frame;
 
-use super::icon;
+use super::{clipped, icon};
 use crate::platform::HiddenPointer;
 use crate::preview::assets::{Assets, Options, Sources};
 use crate::preview::game::{Game, Sound, Who};
@@ -443,13 +443,10 @@ impl SkinPreview {
                     })),
             )
             .child(
-                div()
+                clipped("preview-hint", hint)
                     .flex_1()
-                    .min_w_0()
-                    .truncate()
                     .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(hint),
+                    .text_color(cx.theme().muted_foreground),
             )
     }
 

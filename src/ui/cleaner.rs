@@ -18,7 +18,7 @@ use super::art::Art;
 use super::confirm::{self, Request};
 use super::map_list::{MapList, MapListEvent, Scope};
 use super::split::{self, SidePanel};
-use super::{count, empty, file_size, icon, panel, panel_header, thousands};
+use super::{clipped, count, empty, file_size, icon, panel, panel_header, thousands};
 use crate::osu::cleaner::{self, Deleted, Kind, SetFiles};
 use crate::osu::install;
 use crate::store::{Library, Store, StoreEvent};
@@ -46,7 +46,7 @@ fn about(kind: Kind) -> (&'static str, &'static str, &'static str, [&'static str
         Kind::Hitsound => (
             "volume-2",
             "Hitsounds",
-            "Your skin's sounds play instead",
+            "Your skin's sounds play",
             ["hitsound", "hitsounds"],
         ),
         Kind::Storyboard => (
@@ -253,7 +253,27 @@ impl CleanerView {
         })
     }
 
+    /// Whether there is anything of this kind to delete. Until the first look
+    /// is over, there may be.
+    fn can_choose(&self, kind: Kind) -> bool {
+        self.sets.is_none() || self.totals[kind.index()].files > 0
+    }
+
+    /// Why the list has no beatmaps: its title and what to do.
+    fn why_no_beatmaps(&self) -> (&'static str, &'static str) {
+        // The list is empty, so a kind that has files is one that is not chosen.
+        if !Kind::ALL.into_iter().any(|kind| self.can_choose(kind)) {
+            ("All clean", "No beatmap has files of the chosen kinds.")
+        } else {
+            ("Nothing chosen", "Choose what to delete on the left.")
+        }
+    }
+
+    /// A kind without files stays as it was, for when it has them again.
     fn choose(&mut self, kind: Kind, on: bool, cx: &mut Context<Self>) {
+        if !self.can_choose(kind) {
+            return;
+        }
         self.chosen[kind.index()] = on;
         self.count_up();
         cx.notify();
@@ -478,7 +498,8 @@ impl CleanerView {
 
     fn render_kind(&self, kind: Kind, cx: &mut Context<Self>) -> impl IntoElement {
         let (icon_name, label, hint, _) = about(kind);
-        let on = self.chosen[kind.index()];
+        let can = self.can_choose(kind);
+        let on = can && self.chosen[kind.index()];
         let total = self.totals[kind.index()];
         let theme = cx.theme();
         let muted = theme.muted_foreground;
@@ -488,13 +509,15 @@ impl CleanerView {
             .py_2()
             .gap_3()
             .rounded(theme.radius)
-            .cursor_pointer()
+            .when(!can, |el| el.opacity(0.5))
+            .when(can, |el| el.cursor_pointer())
             .when(on, |el| el.bg(theme.list_active))
-            .when(!on, |el| el.hover(|s| s.bg(theme.list_hover)))
+            .when(can && !on, |el| el.hover(|s| s.bg(theme.list_hover)))
             .child(
                 Checkbox::new((label, 0usize))
                     .accessibility_label(label)
                     .checked(on)
+                    .disabled(!can)
                     .on_click(cx.listener(move |this, on: &bool, _, cx| {
                         cx.stop_propagation();
                         this.choose(kind, *on, cx)
@@ -510,7 +533,7 @@ impl CleanerView {
                     .flex_1()
                     .min_w_0()
                     .child(div().font_weight(FontWeight::MEDIUM).child(label))
-                    .child(div().text_xs().text_color(muted).truncate().child(hint)),
+                    .child(clipped((label, 1usize), hint).text_xs().text_color(muted)),
             )
             .child(
                 v_flex()
@@ -626,8 +649,7 @@ impl CleanerView {
             .pr_2()
             .gap_3()
             .rounded(theme.radius)
-            .bg(theme.secondary)
-            .when(kept, |el| el.opacity(0.5))
+            .when(!kept, |el| el.bg(theme.secondary))
             .child(
                 Checkbox::new(("clean", row))
                     .accessibility_label(format!("Clean {name}"))
@@ -640,13 +662,15 @@ impl CleanerView {
                 v_flex()
                     .flex_1()
                     .min_w_0()
-                    .child(div().truncate().font_weight(FontWeight::MEDIUM).child(name))
                     .child(
-                        div()
-                            .truncate()
+                        clipped(("name", row), name)
+                            .font_weight(FontWeight::MEDIUM)
+                            .when(kept, |el| el.text_color(theme.muted_foreground)),
+                    )
+                    .child(
+                        clipped(("note", row), note)
                             .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(note),
+                            .text_color(theme.muted_foreground),
                     ),
             )
             .child(div().flex_shrink_0().child(file_size(bytes)))
@@ -689,35 +713,32 @@ impl CleanerView {
             ));
         }
         if self.rows.is_empty() {
-            let (title, hint) = if self.chosen.contains(&true) {
-                ("All clean", "No beatmap has files of the chosen kinds.")
-            } else {
-                ("Nothing chosen", "Choose what to delete on the left.")
-            };
+            let (title, hint) = self.why_no_beatmaps();
             return card.child(empty("sparkles", title, hint, cx));
         }
         let note = format!(
             "{}, the biggest first. Uncheck one to keep it as it is.",
             count(self.rows.len(), "beatmap", "beatmaps")
         );
-        card.child(panel_header("What goes", note, cx)).child(
-            div()
-                .relative()
-                .flex_1()
-                .min_h_0()
-                .child(
-                    uniform_list(
-                        "sets",
-                        self.rows.len(),
-                        cx.processor(|this, range: Range<usize>, _, cx| {
-                            range.map(|row| this.render_set(row, cx)).collect()
-                        }),
+        card.child(panel_header("What gets deleted", note, cx))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        uniform_list(
+                            "sets",
+                            self.rows.len(),
+                            cx.processor(|this, range: Range<usize>, _, cx| {
+                                range.map(|row| this.render_set(row, cx)).collect()
+                            }),
+                        )
+                        .track_scroll(&self.scroll)
+                        .size_full(),
                     )
-                    .track_scroll(&self.scroll)
-                    .size_full(),
-                )
-                .vertical_scrollbar(&self.scroll),
-        )
+                    .vertical_scrollbar(&self.scroll),
+            )
     }
 
     fn render_mode(&self, mode: usize, maps: usize, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1097,6 +1118,38 @@ mod tests {
             files(&songs.join("both")),
             ["a.mp3", "bg.jpg", "osu.osu", "soft-hitclap.wav", "v.avi"]
         );
+    }
+
+    #[gpui_kit::test]
+    fn a_kind_without_files_cant_be_chosen(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("cleaner-empty-kind");
+        let (view, _, songs, cx) = cleaner(&osu, cx);
+        view.update(cx, |view, cx| {
+            assert!(!view.can_choose(Kind::Storyboard));
+            view.choose(Kind::Storyboard, false, cx);
+            assert!(view.chosen[Kind::Storyboard.index()], "nothing changed");
+
+            // Only kinds without files are left chosen.
+            view.choose(Kind::Video, false, cx);
+            view.choose(Kind::Hitsound, false, cx);
+            assert_eq!(view.why_no_beatmaps().0, "Nothing chosen");
+        });
+
+        write(songs.join("both").join("story.osb"), b"[Events]\r\n");
+        view.update(cx, |view, cx| {
+            view.sets = None;
+            // Still looking.
+            assert!(view.can_choose(Kind::Storyboard));
+            view.look_if_needed(cx);
+        });
+        cx.run_until_parked();
+
+        view.update(cx, |view, cx| {
+            assert!(view.can_choose(Kind::Storyboard));
+            assert_eq!(view.chosen_total().files, 1, "chosen as before");
+            view.choose(Kind::Storyboard, false, cx);
+            assert_eq!(view.chosen_total().files, 0);
+        });
     }
 
     #[test]

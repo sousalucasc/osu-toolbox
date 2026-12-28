@@ -14,6 +14,7 @@ mod skin_preview;
 pub mod skins;
 pub mod split;
 pub mod trainer;
+mod trainer_locks;
 
 pub use clipped::clipped;
 

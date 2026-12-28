@@ -12,5 +12,6 @@ pub mod made_songs;
 pub mod osu_db;
 mod reader;
 pub mod remix;
+pub mod scores_db;
 pub mod skin;
 pub mod stretch;

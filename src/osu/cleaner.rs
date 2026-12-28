@@ -22,10 +22,10 @@ pub enum Kind {
 
 impl Kind {
     pub const ALL: [Kind; 6] = [
-        Kind::Video,
+        Kind::Skin,
         Kind::Hitsound,
         Kind::Storyboard,
-        Kind::Skin,
+        Kind::Video,
         Kind::Other,
         Kind::Background,
     ];

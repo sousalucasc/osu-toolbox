@@ -61,6 +61,19 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// Goes past a string without building it.
+    pub fn skip_string(&mut self) -> io::Result<()> {
+        match self.u8()? {
+            0x00 => Ok(()),
+            0x0b => {
+                let len = self.uleb128()?;
+                self.take(len)?;
+                Ok(())
+            }
+            _ => Err(invalid("unknown string marker")),
+        }
+    }
+
     fn uleb128(&mut self) -> io::Result<usize> {
         let mut value = 0usize;
         // 4 bytes already allow 256 MB, far beyond any real string.

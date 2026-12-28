@@ -12,6 +12,7 @@ use crate::osu::collection_db::{self, Collection, Database, SaveError};
 use crate::osu::install;
 use crate::osu::made_difficulty::{self, Recipe};
 use crate::osu::osu_db::{self, Beatmap};
+use crate::osu::scores_db;
 use crate::osu::skin::{self, Skin};
 use crate::platform;
 use crate::settings::{self, Settings};
@@ -34,6 +35,10 @@ pub struct Library {
     /// then it must not be written either.
     db_bytes: Option<Vec<u8>>,
     missing: Vec<usize>,
+    /// How many local scores each difficulty has, by MD5.
+    scores: Arc<HashMap<String, u32>>,
+    /// `scores.db` is there but could not be understood.
+    scores_damaged: bool,
 }
 
 impl Library {
@@ -50,9 +55,14 @@ impl Library {
         let mut keep = |file: &str, error: std::io::Error| {
             errors.push(format!("Could not read {file}: {error}"));
         };
-        let maps = osu_db::read(&dir.join("osu!.db"))
-            .map_err(|e| keep("osu!.db", e))
-            .unwrap_or_default();
+        let (maps, scores) = rayon::join(
+            || osu_db::read(&dir.join("osu!.db")),
+            || scores_db::read(&dir.join("scores.db")),
+        );
+        // Not in `errors`: only the Cleaner needs them, and it says so itself.
+        let scores_damaged = scores.is_err();
+        let scores = scores.unwrap_or_default();
+        let maps = maps.map_err(|e| keep("osu!.db", e)).unwrap_or_default();
         let (db, db_bytes) = collection_db::read_bytes(&dir.join("collection.db"))
             .and_then(|bytes| Ok((Database::parse(&bytes)?, Some(bytes))))
             .map_err(|e| keep("collection.db", e))
@@ -77,6 +87,8 @@ impl Library {
             db_bytes,
             db: Database::default(),
             missing: Vec::new(),
+            scores: Arc::new(scores),
+            scores_damaged,
         };
         library.set_db(db);
         library
@@ -166,6 +178,42 @@ impl Library {
     pub fn collected(&self) -> HashSet<&String> {
         let collections = self.collections().iter();
         collections.flat_map(|c| &c.beatmap_md5s).collect()
+    }
+
+    /// False if `scores.db` could not be read, so nothing says what was played.
+    pub fn knows_scores(&self) -> bool {
+        !self.scores_damaged
+    }
+
+    /// The folders of the beatmaps played at least this many times. At 1,
+    /// what osu! marked as played counts too.
+    pub fn played_folders(&self, at_least: u32) -> HashSet<&str> {
+        let mut plays: HashMap<&str, u32> = HashMap::new();
+        let mut marked = HashSet::new();
+        for map in self.maps.iter() {
+            let folder = map.folder.trim();
+            let scores = self.scores.get(&map.md5).copied().unwrap_or(0);
+            let total = plays.entry(folder).or_default();
+            *total = total.saturating_add(scores);
+            if map.marked_played {
+                marked.insert(folder);
+            }
+        }
+        let enough = plays.into_iter().filter(|(_, total)| *total >= at_least);
+        let mut played: HashSet<&str> = enough.map(|(folder, _)| folder).collect();
+        // osu!'s mark is a yes or no, so it only counts as one play.
+        if at_least <= 1 {
+            played.extend(marked);
+        }
+        played
+    }
+
+    /// The folders of the beatmaps that have a difficulty in a collection.
+    pub fn collected_folders(&self) -> HashSet<&str> {
+        let collected = self.collected();
+        let maps = self.maps.iter();
+        let collected_maps = maps.filter(|map| collected.contains(&map.md5));
+        collected_maps.map(|map| map.folder.trim()).collect()
     }
 
     /// Remembers the difficulties this app deleted.
@@ -530,6 +578,7 @@ impl Store {
 #[cfg(test)]
 pub mod tests {
     // Not `super::*`: it would replace #[test] with GPUI's own.
+    use std::collections::HashSet;
     use std::path::PathBuf;
     use std::sync::Arc;
 
@@ -750,6 +799,52 @@ pub mod tests {
         });
         let saved = Settings::load_from(&osu.0.join("settings.json"));
         assert_eq!(saved.osu_dir, Some(osu.0.clone()));
+    }
+
+    fn map_in(folder: &str, md5: &str, marked_played: bool) -> Beatmap {
+        Beatmap {
+            folder: folder.into(),
+            md5: md5.into(),
+            marked_played,
+            ..Default::default()
+        }
+    }
+
+    /// Folder "one" has a difficulty with `first` scores and another with
+    /// `second`, "two" is only marked as played and "three" is neither.
+    fn played_library(first: u32, second: u32) -> Library {
+        let mut library = Library::with_maps(vec![
+            map_in("one", "a", false),
+            map_in("one", "b", false),
+            map_in("two ", "c", true),
+            map_in("three", "d", false),
+        ]);
+        let scores = [("a", first), ("b", second)];
+        let scores = scores.into_iter().filter(|(_, plays)| *plays > 0);
+        library.scores = Arc::new(scores.map(|(md5, n)| (md5.to_owned(), n)).collect());
+        library
+    }
+
+    #[test]
+    fn a_beatmap_is_played_if_any_difficulty_is() {
+        let library = played_library(1, 0);
+        assert_eq!(library.played_folders(1), HashSet::from(["one", "two"]));
+    }
+
+    #[test]
+    fn more_plays_are_added_up_over_the_difficulties() {
+        let library = played_library(1, 2);
+        assert_eq!(library.played_folders(3), HashSet::from(["one"]));
+        assert!(library.played_folders(4).is_empty());
+    }
+
+    #[test]
+    fn damaged_scores_are_not_no_scores() {
+        let osu = FakeOsu::new("damaged-scores");
+        let load = || Library::load_from(osu.0.clone(), osu.0.join("data"));
+        assert!(load().knows_scores());
+        std::fs::write(osu.0.join("scores.db"), [1, 2, 3]).unwrap();
+        assert!(!load().knows_scores());
     }
 
     #[test]

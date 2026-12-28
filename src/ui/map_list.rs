@@ -830,11 +830,19 @@ impl MapList {
                 "Choose another mode on the left.",
                 cx,
             )
-        } else if self.search.read(cx).value().is_empty() {
+        } else if self.search.read(cx).value().is_empty() && self.collections.is_empty() {
             empty(
                 "library",
                 "No beatmaps installed here",
-                "This collection is empty, or its beatmaps are not on your PC. See Downloads.",
+                "See Downloads.",
+                cx,
+            )
+        } else if self.search.read(cx).value().is_empty() {
+            // Missing beatmaps show as unknown cards, so nothing is in it.
+            empty(
+                "library",
+                "This collection is empty",
+                "Drag beatmaps onto it on the left to add them.",
                 cx,
             )
         } else {

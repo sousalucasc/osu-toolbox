@@ -115,6 +115,9 @@ pub fn icon(name: &str) -> Icon {
     Icon::empty().path(format!("icons/{name}.svg"))
 }
 
+/// How thick the ring around a focused element is.
+pub const RING_WIDTH: Pixels = px(2.);
+
 /// Makes an element one that Tab reaches.
 pub fn tab_stop(element: Stateful<Div>, cx: &App) -> Stateful<Div> {
     let ring = cx.theme().ring;
@@ -122,9 +125,22 @@ pub fn tab_stop(element: Stateful<Div>, cx: &App) -> Stateful<Div> {
     // the element it isn't cut off by a list.
     element
         .tab_index(0)
-        .border_2()
+        .border(RING_WIDTH)
         .border_color(transparent_black())
         .focus_visible(move |style| style.border_color(ring))
+}
+
+/// Gives the keyboard back to the screen after a click with the pointer. What
+/// was pressed from the keyboard keeps the focus.
+pub fn focus_home_after_pointer(
+    click: &ClickEvent,
+    home: &FocusHandle,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if !click.is_keyboard() {
+        home.focus(window, cx);
+    }
 }
 
 /// Top of a panel: what it is, a short note and its main action.

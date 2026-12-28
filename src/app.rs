@@ -22,7 +22,7 @@ use crate::ui::motion::{self, Tween};
 use crate::ui::skins::SkinsView;
 use crate::ui::split;
 use crate::ui::trainer::TrainerView;
-use crate::ui::{self, icon, slant, tab_stop, thousands};
+use crate::ui::{self, focus_home_after_pointer, icon, slant, tab_stop, thousands};
 use crate::update::{self, SharedReleases};
 
 const TAB_WIDTH: f32 = 150.0;
@@ -474,7 +474,7 @@ impl Toolbox {
                 el.child(div().text_xs().child(thousands(badge)))
             })
             .on_click(cx.listener(move |this, click, window, cx| {
-                leave_tab(click, &this.home, window, cx);
+                focus_home_after_pointer(click, &this.home, window, cx);
                 this.show(section, cx)
             }))
     }
@@ -620,14 +620,6 @@ impl Toolbox {
     }
 }
 
-/// Gives the keyboard back to the screen after a click on a tab. A tab opened
-/// from the keyboard keeps the focus.
-fn leave_tab(click: &ClickEvent, home: &FocusHandle, window: &mut Window, cx: &mut App) {
-    if !click.is_keyboard() {
-        home.focus(window, cx);
-    }
-}
-
 /// What screen readers are told about a notice: what to say at once, for
 /// errors, and what can wait its turn. One of the two is empty.
 fn announcements(notice: Option<&Notice>) -> (SharedString, SharedString) {
@@ -737,9 +729,9 @@ mod tests {
         TestAppContext, VisualTestContext, Window,
     };
 
-    use super::{announcements, leave_tab};
+    use super::announcements;
     use crate::store::{Notice, NoticeKind};
-    use crate::ui::tab_stop;
+    use crate::ui::{focus_home_after_pointer, tab_stop};
 
     /// One tab over a screen. A whole `Toolbox` would read the real osu! folder.
     struct Bar {
@@ -754,7 +746,7 @@ mod tests {
                 .w_20()
                 .h_10()
                 .on_click(cx.listener(|this, click, window, cx| {
-                    leave_tab(click, &this.home, window, cx);
+                    focus_home_after_pointer(click, &this.home, window, cx);
                     this.opened += 1;
                 }));
             div().track_focus(&self.home).size_full().child(tab)

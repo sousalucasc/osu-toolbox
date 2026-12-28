@@ -18,7 +18,7 @@ use super::details::Details;
 use super::map_list::{menu_item, DraggedMaps, MapList, MapListEvent};
 use super::motion::{self, Tween};
 use super::split::{self, SidePanel};
-use super::{count, empty, icon, panel, panel_header, thousands};
+use super::{clipped, count, empty, icon, panel, panel_header, tab_stop, thousands, RING_WIDTH};
 use crate::links::MapLink;
 use crate::osu::collection_db::{combine, free_name, Collection, Combine};
 use crate::store::{Library, Store, StoreEvent};
@@ -48,6 +48,8 @@ pub struct CollectionsView {
     /// How dark the screen is behind the name box.
     dim: Tween,
     list_scroll: UniformListScrollHandle,
+    /// Has the keyboard when the collections are reached with Tab.
+    list_focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -95,6 +97,7 @@ impl CollectionsView {
             name,
             dim: Tween::at(0.0),
             list_scroll: UniformListScrollHandle::new(),
+            list_focus: cx.focus_handle().tab_stop(true),
             _subscriptions: subscriptions,
         }
     }
@@ -182,6 +185,34 @@ impl CollectionsView {
             Some(ix) => self.chosen = vec![ix],
         }
         self.collections_changed(cx);
+    }
+
+    /// Up and Down choose the collection above or below.
+    fn list_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let step = match event.keystroke.key.as_str() {
+            "up" => -1,
+            "down" => 1,
+            _ => return,
+        };
+        cx.stop_propagation();
+        self.step_choice(step, cx);
+    }
+
+    /// Chooses only the row `step` rows away, stopping at both ends.
+    fn step_choice(&mut self, step: isize, cx: &mut Context<Self>) {
+        // With several chosen, it steps out from the edge on that side.
+        let from = if step < 0 {
+            self.chosen.first()
+        } else {
+            self.chosen.last()
+        };
+        // Row 0 is "All beatmaps", so the last row is the number of them.
+        let row = from.map_or(0, |ix| ix + 1);
+        let last_row = self.store.read(cx).library.collections().len();
+        let row = row.saturating_add_signed(step).min(last_row);
+        self.choose(row.checked_sub(1), false, cx);
+        self.list_scroll
+            .scroll_to_item(row, ScrollStrategy::Nearest);
     }
 
     fn marked_md5s(&self, cx: &App) -> Vec<String> {
@@ -604,6 +635,14 @@ impl CollectionsView {
         let accent = theme.primary;
         let item = h_flex()
             .id(row)
+            .debug_selector(move || format!("collection-{row}"))
+            .role(Role::ListBoxOption)
+            .aria_label(format!("{name}, {total}"))
+            .aria_selected(active)
+            // What a screen reader follows as the arrows move.
+            .when(active && self.chosen.len() <= 1, |el| {
+                el.aria_active_descendant()
+            })
             .relative()
             .h(px(34.))
             .px_3()
@@ -625,7 +664,7 @@ impl CollectionsView {
                     )
             })
             .when(!active, |el| el.hover(|s| s.bg(theme.list_hover)))
-            .child(div().flex_1().min_w_0().truncate().child(name))
+            .child(clipped(("name", row), name).flex_1())
             .child(
                 div()
                     .flex_shrink_0()
@@ -634,8 +673,7 @@ impl CollectionsView {
                     .text_color(theme.muted_foreground)
                     .child(total),
             )
-            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                this.home.focus(window, cx);
+            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                 this.choose(target, event.modifiers().control, cx)
             }));
         let item = match target {
@@ -660,7 +698,8 @@ impl CollectionsView {
         div()
             .w_full()
             .h(px(36.))
-            .px_2()
+            // With the ring of the list, 8px from the side of the panel.
+            .px(px(8.) - RING_WIDTH)
             .child(item)
             .into_any_element()
     }
@@ -703,7 +742,18 @@ impl CollectionsView {
             .size_full()
             .child(header)
             .child(
-                div()
+                tab_stop(div().id("collections-list"), cx)
+                    .debug_selector(|| "collections-list".into())
+                    .track_focus(&self.list_focus)
+                    .role(Role::ListBox)
+                    .aria_label("Collections")
+                    .on_key_down(cx.listener(Self::list_key_down))
+                    // The pointer leaves the keyboard to the screen, where
+                    // typing searches.
+                    .capture_any_mouse_down(cx.listener(|this, _, window, cx| {
+                        this.home.focus(window, cx);
+                        window.prevent_default();
+                    }))
                     .relative()
                     .flex_1()
                     .min_h_0()
@@ -752,19 +802,24 @@ impl CollectionsView {
             .iter()
             .filter_map(|ix| Some((*ix, library.collections().get(*ix)?.name.clone())))
             .map(|(ix, name)| {
-                div()
-                    .id(("in", ix))
+                tab_stop(div().id(("in", ix)), cx)
+                    .role(Role::Button)
+                    .aria_label(name.clone())
+                    .min_w_0()
                     .max_w_full()
-                    .px_2()
-                    .py(px(2.))
+                    // The ring's border makes up the rest of the padding.
+                    .px(px(8.) - RING_WIDTH)
                     .rounded_full()
                     .bg(theme.secondary)
                     .hover(|s| s.bg(theme.secondary_hover))
                     .cursor_pointer()
                     .text_xs()
-                    .truncate()
-                    .child(name)
-                    .on_click(cx.listener(move |this, _, _, cx| this.choose(Some(ix), false, cx)))
+                    .child(clipped(("chip", ix), name))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        // Choosing clears the selection, and the chip goes.
+                        this.home.focus(window, cx);
+                        this.choose(Some(ix), false, cx)
+                    }))
             })
             .collect();
         let actions = v_flex()
@@ -918,11 +973,12 @@ mod tests {
     // Not `super::*`: it would replace #[test] with GPUI's own.
     use gpui_kit::base::Root;
     use gpui_kit::{
-        div, px, size, AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled,
-        TestAppContext, Window,
+        div, point, px, size, AppContext, Context, Entity, InteractiveElement, IntoElement,
+        Modifiers, ParentElement, Render, Styled, TestAppContext, VisualTestContext, Window,
     };
 
     use super::{Art, CollectionsView};
+    use crate::osu::collection_db::Collection;
     use crate::settings::Settings;
     use crate::store::tests::FakeOsu;
     use crate::ui::split;
@@ -931,8 +987,9 @@ mod tests {
     struct Screen(Entity<CollectionsView>);
 
     impl Render for Screen {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             div()
+                .track_focus(&self.0.read(cx).home)
                 .size_full()
                 .px(px(split::SCREEN_PADDING))
                 .child(self.0.clone())
@@ -969,5 +1026,78 @@ mod tests {
         // The stored widths were used: the panels are wider than by default.
         let collections = cx.debug_bounds("split-left").unwrap().size.width;
         assert!(collections > px(248.), "{collections:?}");
+    }
+
+    #[gpui_kit::test]
+    fn arrows_move_through_the_focused_collections(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("collection-arrows");
+        cx.update(gpui_kit::init);
+        cx.update(|cx| split::init(osu.0.join("settings.json"), cx));
+        let store = cx.new(|_| osu.store());
+        store.update(cx, |store, cx| {
+            let add = |c: &mut Vec<Collection>| {
+                for name in ["Jumps", "Streams"] {
+                    c.push(Collection {
+                        name: name.into(),
+                        beatmap_md5s: Vec::new(),
+                    });
+                }
+            };
+            assert!(store.edit_collections("Added", add, cx));
+        });
+        let art = cx.new(|_| Art::default());
+        let mut shown = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let home = cx.focus_handle();
+            let view = cx.new(|cx| CollectionsView::new(store, art, home, window, cx));
+            shown = Some(view.clone());
+            let screen = cx.new(|_| Screen(view));
+            Root::new(screen, window, cx)
+        });
+        let view = shown.unwrap();
+        cx.update(|window, _| window.activate_window());
+        cx.simulate_resize(size(px(1280.), px(700.)));
+        cx.update(|window, cx| view.read(cx).home.clone().focus(window, cx));
+        cx.run_until_parked();
+        // Tab gets there, past the buttons of the header.
+        let list_focused = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| view.read(cx).list_focus.is_focused(window))
+        };
+        for _ in 0..5 {
+            if !list_focused(cx) {
+                cx.simulate_keystrokes("tab");
+            }
+        }
+        assert!(list_focused(cx));
+
+        // "All beatmaps" is chosen at first.
+        let steps: [(&str, &[usize]); 8] = [
+            ("down", &[0]),
+            ("down", &[1]),
+            ("down", &[2]),
+            ("down", &[2]),
+            ("up", &[1]),
+            ("up", &[0]),
+            ("up", &[]),
+            ("up", &[]),
+        ];
+        for (key, chosen) in steps {
+            cx.simulate_keystrokes(key);
+            assert_eq!(view.read_with(cx, |view, _| view.chosen.clone()), chosen);
+        }
+
+        // A click, on a row or below the last one, gives the keyboard back.
+        for part in ["collection-1", "collections-list"] {
+            cx.update(|window, cx| {
+                let list = view.read(cx).list_focus.clone();
+                list.focus(window, cx);
+            });
+            cx.run_until_parked();
+            let bounds = cx.debug_bounds(part).unwrap();
+            let low = point(bounds.center().x, bounds.bottom() - px(8.));
+            cx.simulate_click(low, Modifiers::default());
+            let at_home = cx.update(|window, cx| view.read(cx).home.is_focused(window));
+            assert!(at_home, "{part}");
+        }
     }
 }

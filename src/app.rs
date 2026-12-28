@@ -675,7 +675,7 @@ impl Toolbox {
                         .on_click(cx.listener(|this, _, _, cx| this.install_update(cx))),
                 )
             })
-            .when(notice.can_undo, |el| {
+            .when(notice.undo.is_some(), |el| {
                 el.child(
                     Button::new("undo")
                         .primary()
@@ -973,7 +973,7 @@ mod tests {
             id: 0,
             text: "Saved".into(),
             kind,
-            can_undo: false,
+            undo: None,
             action: None,
         };
         let said = |notice: Option<&Notice>| {

@@ -13,6 +13,7 @@ use crate::osu::install;
 use crate::osu::made_difficulty::{self, Recipe};
 use crate::osu::osu_db::{self, Beatmap};
 use crate::osu::scores_db;
+use crate::osu::skin::change::{self, Backup};
 use crate::osu::skin::{self, Skin};
 use crate::platform;
 use crate::settings::{self, Settings};
@@ -43,9 +44,9 @@ pub struct Library {
 
 impl Library {
     /// Loads `dir`, or the osu! folder found on this system.
-    fn load(dir: Option<PathBuf>) -> Self {
+    fn load(dir: Option<PathBuf>, data_dir: PathBuf) -> Self {
         match dir.or_else(install::find) {
-            Some(dir) => Self::load_from(dir, platform::data_dir()),
+            Some(dir) => Self::load_from(dir, data_dir),
             None => Self::default(),
         }
     }
@@ -270,7 +271,8 @@ pub struct Notice {
     pub id: usize,
     pub text: String,
     pub kind: NoticeKind,
-    pub can_undo: bool,
+    /// What the Undo button takes back, if it has one.
+    pub undo: Option<Undo>,
     /// A button next to the text.
     pub action: Option<NoticeAction>,
 }
@@ -290,10 +292,18 @@ impl Notice {
     /// Undo included.
     pub fn stays_until_read(&self) -> bool {
         match self.kind {
-            NoticeKind::Info => self.action.is_some() || self.can_undo,
+            NoticeKind::Info => self.action.is_some() || self.undo.is_some(),
             NoticeKind::Progress | NoticeKind::Error => true,
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub enum Undo {
+    /// The last change to the collections.
+    Collections,
+    /// The last change saved into a skin.
+    SkinChange(Arc<Backup>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -312,6 +322,7 @@ pub struct Store {
     pub in_view: Option<PathBuf>,
     /// Earlier versions of `collection.db` from this session.
     undo: Vec<Vec<u8>>,
+    restoring_skin: bool,
     notices: usize,
     /// Where the chosen osu! folder is remembered.
     settings_file: PathBuf,
@@ -328,6 +339,7 @@ impl Store {
             pending_update: None,
             in_view: None,
             undo: Vec::new(),
+            restoring_skin: false,
             notices: 0,
             settings_file: settings::settings_file(),
         };
@@ -339,6 +351,11 @@ impl Store {
         self.load_library(None, cx);
     }
 
+    /// Reads the same osu! folder again, after the app changed something in it.
+    pub fn reload_same_folder(&mut self, cx: &mut Context<Self>) {
+        self.load_library(self.library.osu_dir.clone(), cx);
+    }
+
     /// Loads the library from `dir`, or from the folder found on this system.
     fn load_library(&mut self, dir: Option<PathBuf>, cx: &mut Context<Self>) {
         if self.loading {
@@ -346,8 +363,15 @@ impl Store {
         }
         self.loading = true;
         cx.notify();
+        let mut data_dir = self.library.data_dir.clone();
+        if data_dir.as_os_str().is_empty() {
+            // Nothing has been loaded yet.
+            data_dir = platform::data_dir();
+        }
         cx.spawn(async move |this, cx| {
-            let library = cx.background_spawn(async { Library::load(dir) }).await;
+            let library = cx
+                .background_spawn(async { Library::load(dir, data_dir) })
+                .await;
             this.update(cx, |this, cx| {
                 if library.db_bytes != this.library.db_bytes {
                     // Going back would throw away what changed outside.
@@ -485,7 +509,7 @@ impl Store {
             id,
             text,
             kind,
-            can_undo: false,
+            undo: None,
             action,
         });
         cx.notify();
@@ -509,7 +533,16 @@ impl Store {
         self.finish(result, done.into(), true, cx)
     }
 
+    /// Takes back what the notice offers to.
     pub fn undo(&mut self, cx: &mut Context<Self>) {
+        let offered = self.notice.as_ref().and_then(|notice| notice.undo.clone());
+        match offered {
+            Some(Undo::SkinChange(backup)) => self.undo_skin_change(backup, cx),
+            Some(Undo::Collections) | None => self.undo_collections(cx),
+        }
+    }
+
+    fn undo_collections(&mut self, cx: &mut Context<Self>) {
         let Some(previous) = self.undo.last().cloned() else {
             return;
         };
@@ -537,7 +570,7 @@ impl Store {
                 };
                 self.push_notice(NoticeKind::Info, text, None, cx);
                 if changed && can_undo {
-                    self.allow_undo_of_notice();
+                    self.allow_undo_of_notice(Undo::Collections);
                 }
             }
             Err(text) => self.push_notice(NoticeKind::Error, text, None, cx),
@@ -545,10 +578,73 @@ impl Store {
         ok
     }
 
-    fn allow_undo_of_notice(&mut self) {
+    fn allow_undo_of_notice(&mut self, undo: Undo) {
         if let Some(notice) = &mut self.notice {
-            notice.can_undo = true;
+            notice.undo = Some(undo);
         }
+    }
+
+    /// Shows a skin as it is now, with `done` and a way back.
+    pub fn skin_changed(
+        &mut self,
+        done: impl Into<String>,
+        backup: Backup,
+        cx: &mut Context<Self>,
+    ) {
+        self.reload_skin_files(&backup, cx);
+        self.show_info(done, None, cx);
+        self.allow_undo_of_notice(Undo::SkinChange(Arc::new(backup)));
+    }
+
+    /// Only the last change of a skin can be undone, so another one is about
+    /// to make the offer out of date.
+    pub fn withdraw_skin_undo(&mut self, cx: &mut Context<Self>) {
+        let Some(notice) = &mut self.notice else {
+            return;
+        };
+        if matches!(notice.undo, Some(Undo::SkinChange(_))) {
+            notice.undo = None;
+            cx.notify();
+        }
+    }
+
+    pub fn is_restoring_skin(&self) -> bool {
+        self.restoring_skin
+    }
+
+    fn undo_skin_change(&mut self, backup: Arc<Backup>, cx: &mut Context<Self>) {
+        self.restoring_skin = true;
+        // Replaces the notice, so Undo can't be pressed twice.
+        self.show_progress("Undoing the change...", cx);
+        cx.spawn(async move |this, cx| {
+            let restoring = backup.clone();
+            let result = cx
+                .background_spawn(async move { change::restore(&restoring) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.restoring_skin = false;
+                this.reload_skin_files(&backup, cx);
+                match result {
+                    Ok(()) => this.show_info("Change undone", None, cx),
+                    Err(e) => {
+                        let folder = backup.folder.display();
+                        let text =
+                            format!("Could not undo the change: {e}. The backup is in {folder}");
+                        this.show_error(text, None, cx);
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The pictures are kept by path, so the old ones have to be forgotten.
+    fn reload_skin_files(&mut self, backup: &Backup, cx: &mut Context<Self>) {
+        for file in backup.changed_files() {
+            ImageSource::from(file).remove_asset(cx);
+        }
+        self.reload_same_folder(cx);
     }
 
     /// Writes `collection.db`. `Ok(false)` means it already was like that.
@@ -600,8 +696,10 @@ pub mod tests {
     use gpui_kit::{AppContext, TestAppContext};
 
     use super::{
-        Beatmap, Collection, Database, Library, NoticeAction, NoticeKind, Settings, Store,
+        Beatmap, Collection, Database, Library, NoticeAction, NoticeKind, Settings, Store, Undo,
     };
+    use crate::osu::skin::change::{save_changes, Backup};
+    use crate::osu::skin::{self, Part};
     use crate::update::Release;
 
     /// A folder with only a `collection.db`, removed at the end of the test.
@@ -630,6 +728,7 @@ pub mod tests {
                 pending_update: None,
                 in_view: None,
                 undo: Vec::new(),
+                restoring_skin: false,
                 notices: 0,
                 settings_file: self.0.join("settings.json"),
             }
@@ -678,12 +777,61 @@ pub mod tests {
             assert!(store.edit_collections("done", |c| c[0].name = "Jumps".into(), cx));
             assert_eq!(osu.saved()[0].0, "Jumps");
             assert_eq!(store.library.collections()[0].name, "Jumps");
-            assert!(store.notice.as_ref().unwrap().can_undo);
+            assert!(store.notice.as_ref().unwrap().undo.is_some());
 
             store.undo(cx);
             assert_eq!(osu.saved(), original);
             assert_eq!(store.library.collections()[0].name, "Farm");
         });
+    }
+
+    /// Changes the cursor of a skin, and returns the file that was changed.
+    fn change_a_cursor(osu: &FakeOsu) -> (PathBuf, Backup) {
+        for name in ["mine", "other"] {
+            let folder = osu.0.join("Skins").join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("cursor.png"), name).unwrap();
+        }
+        let skins = skin::list(&osu.0).unwrap();
+        let swaps = [(Part::Cursor, &skins[1])];
+        let backup = save_changes(&skins[0], &swaps, &osu.0.join("data")).unwrap();
+        (skins[0].dir.join("cursor.png"), backup)
+    }
+
+    #[gpui_kit::test]
+    fn a_skin_change_can_be_undone_from_the_notice(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("skin-undo");
+        let (cursor, backup) = change_a_cursor(&osu);
+        let store = cx.new(|_| osu.store());
+        store.update(cx, |store, cx| {
+            store.skin_changed("Saved changes to mine.", backup, cx);
+            let notice = store.notice.as_ref().unwrap();
+            assert_eq!(notice.text, "Saved changes to mine.");
+            assert!(notice.undo.is_some());
+            assert!(notice.stays_until_read());
+            store.undo(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(std::fs::read_to_string(cursor).unwrap(), "mine");
+        store.read_with(cx, |store, _| {
+            let notice = store.notice.as_ref().unwrap();
+            assert_eq!(notice.text, "Change undone");
+            assert!(notice.undo.is_none());
+            assert!(!store.is_restoring_skin());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_next_skin_change_withdraws_the_undo(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("skin-withdraw");
+        let (cursor, backup) = change_a_cursor(&osu);
+        let store = cx.new(|_| osu.store());
+        store.update(cx, |store, cx| {
+            store.skin_changed("Saved changes to mine.", backup, cx);
+            store.withdraw_skin_undo(cx);
+            assert!(store.notice.as_ref().unwrap().undo.is_none());
+        });
+        assert_eq!(std::fs::read_to_string(cursor).unwrap(), "other");
     }
 
     #[gpui_kit::test]
@@ -792,7 +940,7 @@ pub mod tests {
             store.show_error("Broke", None, cx);
             assert!(store.notice.as_ref().unwrap().stays_until_read());
             store.show_info("Saved", None, cx);
-            store.allow_undo_of_notice();
+            store.allow_undo_of_notice(Undo::Collections);
             assert!(store.notice.as_ref().unwrap().stays_until_read());
         });
     }

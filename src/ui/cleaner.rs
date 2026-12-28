@@ -22,7 +22,6 @@ use crate::osu::cleaner::{self, Deleted, Kind, SetFiles};
 use crate::osu::install;
 use crate::store::{Library, Store, StoreEvent};
 
-const WARNING: &str = "Warning: this deletes files forever";
 const MODES: [&str; 4] = ["osu!", "Taiko", "Catch", "Mania"];
 /// More names than this would only slow the question down.
 const MOST_NAMES: usize = 200;
@@ -308,12 +307,12 @@ impl CleanerView {
             })
             .collect();
         let view = cx.entity();
+        let how_many = count(files.len(), "file", "files");
         let request = Request {
-            warning: WARNING.into(),
+            title: format!("Delete {how_many} forever?"),
             message: format!(
-                "{} will be deleted from your PC. They don't go to the Recycle Bin and can't be \
-                 brought back. Your songs and difficulties stay.",
-                count(files.len(), "file", "files"),
+                "{how_many} will be deleted from your PC. They don't go to the Recycle Bin and \
+                 can't be brought back. Your songs and difficulties stay."
             ),
             rows,
             action: format!("delete {}", file_size(total.bytes)),
@@ -363,10 +362,10 @@ impl CleanerView {
             this.update_in(cx, |this, window, cx| {
                 this.working = None;
                 cx.notify();
+                let how_many = count(paths.len(), "difficulty", "difficulties");
                 let mut message = format!(
-                    "{} will be deleted from your PC. They don't go to the Recycle Bin and can't \
-                     be brought back.",
-                    count(paths.len(), "difficulty", "difficulties"),
+                    "{how_many} will be deleted from your PC. They don't go to the Recycle Bin \
+                     and can't be brought back."
                 );
                 if !plan.folders.is_empty() {
                     message += &format!(
@@ -382,7 +381,7 @@ impl CleanerView {
                 }
                 let view = cx.entity();
                 let request = Request {
-                    warning: WARNING.into(),
+                    title: format!("Delete {how_many} forever?"),
                     message,
                     rows,
                     action: format!("delete {}", file_size(plan.bytes())),

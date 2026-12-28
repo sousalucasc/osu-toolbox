@@ -316,14 +316,14 @@ impl TrainerView {
             })
             .collect();
         let request = Request {
-            warning: "Warning: this deletes files".into(),
+            title: format!("Move {} to the trash?", count_songs(found.len())),
             message: format!(
                 "{} no difficulty uses anymore. They go to the trash, so the space is free once \
                  you empty it.",
                 count_songs(found.len())
             ),
             rows,
-            action: format!("delete {}", megabytes(total)),
+            action: format!("move {} to the trash", megabytes(total)),
             run: Box::new(move |_, cx| {
                 view.update(cx, |this, cx| this.move_to_trash(found, cx));
             }),

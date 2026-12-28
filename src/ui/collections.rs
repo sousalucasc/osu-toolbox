@@ -292,8 +292,12 @@ impl CollectionsView {
             _ => ("collections", "their"),
         };
         let (view, targets) = (cx.entity(), targets.to_vec());
+        let title = match doomed.len() {
+            1 => "Delete this collection?".to_owned(),
+            n => format!("Delete {n} collections?"),
+        };
         let request = Request {
-            warning: format!("Warning: this deletes the {what}"),
+            title,
             message: format!(
                 "Only the {what} will be deleted. The files of {whose} beatmaps stay."
             ),

@@ -109,6 +109,14 @@ impl Library {
     }
 
     #[cfg(test)]
+    pub fn add_maps(&mut self, maps: Vec<Beatmap>) {
+        let installed = Library::with_maps(maps);
+        self.maps = installed.maps;
+        self.by_md5 = installed.by_md5;
+        self.set_db(self.db.clone());
+    }
+
+    #[cfg(test)]
     pub fn set_collections(&mut self, collections: Vec<Collection>) {
         let mut db = self.db.clone();
         db.collections = collections;

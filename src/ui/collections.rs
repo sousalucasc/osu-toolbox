@@ -123,17 +123,13 @@ impl CollectionsView {
         if let Some(path) = path.clone() {
             self.store.update(cx, |store, cx| store.look_at(path, cx));
         }
-        self.found_in = match &maps[..] {
-            [map] => library
-                .collections()
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| c.beatmap_md5s.contains(&map.md5))
-                .map(|(ix, _)| ix)
-                .collect(),
-            _ => Vec::new(),
+        let unknown = self.list.read(cx).selected_unknown();
+        self.details.set(maps, unknown, path);
+        let single = self.details.single().map(|map| map.md5.as_str());
+        self.found_in = match single.or_else(|| self.details.single_unknown()) {
+            Some(md5) => collections_with(&library, md5),
+            None => Vec::new(),
         };
-        self.details.set(maps, path);
         cx.notify();
     }
 
@@ -412,8 +408,25 @@ impl CollectionsView {
         });
     }
 
+    /// One hash per line, of the selected beatmaps that are not installed.
+    fn copy_unknown_hashes(&mut self, cx: &mut Context<Self>) {
+        let hashes = self.list.read(cx).selected_unknown().join("\n");
+        cx.write_to_clipboard(ClipboardItem::new_string(hashes));
+    }
+
+    fn remove_label(&self) -> &'static str {
+        if self.chosen.len() == 1 {
+            "Remove from this collection"
+        } else {
+            "Remove from these collections"
+        }
+    }
+
+    /// Takes the selected beatmaps, installed or not, out of the chosen
+    /// collections.
     fn remove_marked(&mut self, cx: &mut Context<Self>) {
-        let md5s: HashSet<String> = self.marked_md5s(cx).into_iter().collect();
+        let mut md5s: HashSet<String> = self.marked_md5s(cx).into_iter().collect();
+        md5s.extend(self.list.read(cx).selected_unknown());
         let chosen = self.chosen.clone();
         self.store.update(cx, |store, cx| {
             store.edit_collections(
@@ -532,6 +545,16 @@ impl CollectionsView {
         cx: &mut Context<PopupMenu>,
     ) -> PopupMenu {
         let this = view.read(cx);
+        if this.details.only_unknown() {
+            let remove = this.remove_label();
+            return menu
+                .item(menu_item("Copy hash", "copy", view, |this, _, cx| {
+                    this.copy_unknown_hashes(cx)
+                }))
+                .item(menu_item(remove, "trash", view, |this, _, cx| {
+                    this.remove_marked(cx)
+                }));
+        }
         let single = this.details.single().cloned();
         let in_collection = !this.chosen.is_empty();
         let library = this.store.read(cx).library.clone();
@@ -799,6 +822,16 @@ impl CollectionsView {
         let library = self.store.read(cx).library.clone();
         let view = cx.entity();
         let single = self.details.single().is_some();
+        let only_unknown = self.details.only_unknown();
+        let several_unknown = only_unknown && self.details.single_unknown().is_none();
+        let remove = (!self.chosen.is_empty()).then(|| {
+            Button::new("remove")
+                .debug_selector(|| "remove".into())
+                .ghost()
+                .icon(icon("trash"))
+                .label(self.remove_label())
+                .on_click(cx.listener(|this, _, _, cx| this.remove_marked(cx)))
+        });
         let theme = cx.theme();
         let chips: Vec<_> = self
             .found_in
@@ -838,26 +871,27 @@ impl CollectionsView {
                         .on_click(cx.listener(|this, _, _, cx| this.open_in_trainer(cx))),
                 )
             })
-            .child(
-                Button::new("add")
-                    .map(|b| if single { b } else { b.primary() })
-                    .icon(icon("plus"))
-                    .label("Add to collection")
-                    .dropdown_menu(move |menu, _, cx| Self::add_menu(menu, &view, cx)),
-            )
-            .when(!self.chosen.is_empty(), |el| {
+            .when(several_unknown, |el| {
                 el.child(
-                    Button::new("remove")
-                        .ghost()
-                        .icon(icon("trash"))
-                        .label(if self.chosen.len() == 1 {
-                            "Remove from this collection"
-                        } else {
-                            "Remove from these collections"
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| this.remove_marked(cx))),
+                    Button::new("copy-hashes")
+                        .debug_selector(|| "copy-hashes".into())
+                        .primary()
+                        .icon(icon("copy"))
+                        .label("Copy hash")
+                        .on_click(cx.listener(|this, _, _, cx| this.copy_unknown_hashes(cx))),
                 )
-            });
+            })
+            .when(!only_unknown, |el| {
+                el.child(
+                    Button::new("add")
+                        .debug_selector(|| "add".into())
+                        .map(|b| if single { b } else { b.primary() })
+                        .icon(icon("plus"))
+                        .label("Add to collection")
+                        .dropdown_menu(move |menu, _, cx| Self::add_menu(menu, &view, cx)),
+                )
+            })
+            .children(remove);
         card.child(details)
             .child(
                 v_flex()
@@ -950,6 +984,15 @@ impl CollectionsView {
     }
 }
 
+/// The collections that have this beatmap.
+fn collections_with(library: &Library, md5: &str) -> Vec<usize> {
+    let collections = library.collections().iter().enumerate();
+    collections
+        .filter(|(_, c)| c.beatmap_md5s.iter().any(|other| other == md5))
+        .map(|(ix, _)| ix)
+        .collect()
+}
+
 fn pick<'a>(library: &'a Library, targets: &[usize]) -> Vec<&'a Collection> {
     targets
         .iter()
@@ -974,13 +1017,16 @@ impl Render for CollectionsView {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: it would replace #[test] with GPUI's own.
+    use std::cell::Cell;
+    use std::rc::Rc;
     use std::sync::Arc;
     use std::time::Instant;
 
     use gpui_kit::base::Root;
     use gpui_kit::{
         div, point, px, size, AppContext, Context, Entity, InteractiveElement, IntoElement,
-        Modifiers, ParentElement, Render, Styled, TestAppContext, VisualTestContext, Window,
+        Keystroke, Modifiers, MouseButton, ParentElement, Render, Styled, TestAppContext,
+        VisualTestContext, Window,
     };
 
     use super::{Art, CollectionsView};
@@ -988,7 +1034,7 @@ mod tests {
     use crate::osu::osu_db::Beatmap;
     use crate::settings::Settings;
     use crate::store::tests::FakeOsu;
-    use crate::store::Library;
+    use crate::store::{Library, StoreEvent};
     use crate::ui::split;
 
     /// The view, padded like a screen in the app.
@@ -1107,6 +1153,123 @@ mod tests {
             let at_home = cx.update(|window, cx| view.read(cx).home.is_focused(window));
             assert!(at_home, "{part}");
         }
+    }
+
+    /// The view with "aa" installed, and "1cc" and "2dd" missing from "Farm".
+    fn view_with_missing<'a>(
+        osu: &FakeOsu,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<CollectionsView>, &'a mut VisualTestContext) {
+        cx.update(gpui_kit::init);
+        cx.update(|cx| split::init(osu.0.join("settings.json"), cx));
+        let mut store = osu.store();
+        let map = Beatmap {
+            md5: "aa".into(),
+            ..Default::default()
+        };
+        Arc::make_mut(&mut store.library).add_maps(vec![map]);
+        let store = cx.new(|_| store);
+        store.update(cx, |store, cx| {
+            let change = |c: &mut Vec<Collection>| {
+                c[0].beatmap_md5s = ["1cc", "aa", "2dd"].map(String::from).into();
+                c.push(Collection {
+                    name: "Jumps".into(),
+                    beatmap_md5s: vec!["1cc".into()],
+                });
+            };
+            assert!(store.edit_collections("Added", change, cx));
+        });
+        let art = cx.new(|_| Art::default());
+        let mut shown = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let home = cx.focus_handle();
+            let view = cx.new(|cx| CollectionsView::new(store, art, home, window, cx));
+            shown = Some(view.clone());
+            let screen = cx.new(|_| Screen(view));
+            Root::new(screen, window, cx)
+        });
+        let view = shown.unwrap();
+        cx.update(|window, _| window.activate_window());
+        cx.simulate_resize(size(px(1280.), px(700.)));
+        view.update(cx, |view, cx| view.choose(Some(0), false, cx));
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    fn click_on(part: &'static str, modifiers: Modifiers, cx: &mut VisualTestContext) {
+        let bounds = cx.debug_bounds(part).unwrap();
+        cx.simulate_click(bounds.center(), modifiers);
+        cx.run_until_parked();
+    }
+
+    fn clipboard(cx: &mut VisualTestContext) -> Option<String> {
+        cx.read_from_clipboard().and_then(|item| item.text())
+    }
+
+    #[gpui_kit::test]
+    fn an_unknown_beatmap_has_its_own_details(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("unknown-details");
+        let (view, cx) = view_with_missing(&osu, cx);
+        click_on("unknown-1cc", Modifiers::default(), cx);
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.details.single_unknown(), Some("1cc"));
+            assert_eq!(view.found_in, [0, 1]);
+            assert!(view.details.single().is_none());
+        });
+        assert!(cx.debug_bounds("unknown-hash").is_some());
+        assert!(cx.debug_bounds("remove").is_some());
+        assert!(cx.debug_bounds("add").is_none());
+
+        click_on("unknown-2dd", Modifiers::shift(), cx);
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.details.single_unknown(), None);
+            assert!(view.found_in.is_empty());
+        });
+        click_on("copy-hashes", Modifiers::default(), cx);
+        assert_eq!(clipboard(cx).as_deref(), Some("1cc\n2dd"));
+    }
+
+    #[gpui_kit::test]
+    fn the_menu_of_unknown_beatmaps_copies_their_hashes(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("unknown-menu");
+        let (_, cx) = view_with_missing(&osu, cx);
+        let card = cx.debug_bounds("unknown-2dd").unwrap().center();
+        cx.simulate_mouse_down(card, MouseButton::Right, Modifiers::default());
+        cx.simulate_mouse_up(card, MouseButton::Right, Modifiers::default());
+        cx.run_until_parked();
+        cx.simulate_keystrokes("down enter");
+        assert_eq!(clipboard(cx).as_deref(), Some("2dd"));
+    }
+
+    #[gpui_kit::test]
+    fn unknown_beatmaps_are_removed_and_not_opened(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("unknown-remove");
+        let (view, cx) = view_with_missing(&osu, cx);
+        let before = osu.saved();
+        click_on("unknown-1cc", Modifiers::default(), cx);
+        let store = view.read_with(cx, |view, _| view.store.clone());
+        let opened = Rc::new(Cell::new(false));
+        let _watch = cx.update(|_, cx| {
+            let opened = opened.clone();
+            cx.subscribe(&store, move |_, event, _| {
+                if let StoreEvent::Train(_) = event {
+                    opened.set(true);
+                }
+            })
+        });
+        view.update_in(cx, |view, window, cx| {
+            let enter = Keystroke::parse("enter").unwrap();
+            view.key(&enter, window, cx);
+        });
+        cx.run_until_parked();
+        assert!(!opened.get());
+
+        click_on("remove", Modifiers::default(), cx);
+        assert_eq!(osu.saved()[0].1, ["aa", "2dd"]);
+        // Only from the chosen one.
+        assert_eq!(osu.saved()[1].1, ["1cc"]);
+        store.update(cx, |store, cx| store.undo(cx));
+        assert_eq!(osu.saved(), before);
     }
 
     /// How long it takes to choose a collection of 5,000, half of them not

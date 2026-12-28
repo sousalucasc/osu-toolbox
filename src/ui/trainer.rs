@@ -1240,8 +1240,8 @@ impl Render for TrainerView {
             .child(follow)
             .child(div().flex_1().min_h_0().child(editor));
         split::row("trainer")
-            .left(SidePanel::TrainerBeatmaps, self.list.clone())
-            .main(520.0, workspace)
+            .left(SidePanel::TrainerBeatmaps, "Beatmaps", self.list.clone())
+            .main(520.0, "Editor", workspace)
     }
 }
 

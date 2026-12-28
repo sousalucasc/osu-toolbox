@@ -834,8 +834,8 @@ impl Render for DownloadsView {
             .child(div().flex_1().min_h_0().child(queue))
             .child(destination);
         split::row("downloads")
-            .left(SidePanel::MissingBeatmaps, missing_panel)
-            .main(440.0, queue_panel)
+            .left(SidePanel::MissingBeatmaps, "Missing", missing_panel)
+            .main(440.0, "Queue", queue_panel)
     }
 }
 
@@ -845,7 +845,7 @@ mod tests {
     use gpui_kit::base::Root;
     use gpui_kit::{
         div, px, size, AppContext, ClipboardItem, Context, Entity, IntoElement, Modifiers,
-        MouseButton, ParentElement, Render, Styled, TestAppContext, VisualTestContext,
+        MouseButton, ParentElement, Render, Styled, TestAppContext, VisualTestContext, Window,
     };
 
     use std::time::Duration;
@@ -856,6 +856,18 @@ mod tests {
     use crate::store::tests::FakeOsu;
     use crate::ui::confirm::{Confirm, HOLD_TIME};
     use crate::ui::split;
+
+    /// The view, padded like a screen in the app.
+    struct Screen(Entity<DownloadsView>);
+
+    impl Render for Screen {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .px(px(split::SCREEN_PADDING))
+                .child(self.0.clone())
+        }
+    }
 
     #[gpui_kit::test]
     fn pasted_links_go_to_the_chosen_collection(cx: &mut TestAppContext) {
@@ -906,10 +918,11 @@ mod tests {
         let (_, cx) = cx.add_window_view(|window, cx| {
             let view = cx.new(|cx| DownloadsView::new(store, cx));
             shown = Some(view.clone());
-            Root::new(view, window, cx)
+            let screen = cx.new(|_| Screen(view));
+            Root::new(screen, window, cx)
         });
-        // The narrowest the queue's panel gets.
-        cx.simulate_resize(size(px(808.), px(620.)));
+        // The narrowest the queue's panel gets beside the other one.
+        cx.simulate_resize(size(px(824.), px(620.)));
         cx.write_to_clipboard(ClipboardItem::new_string(
             "https://osu.ppy.sh/beatmapsets/39804".into(),
         ));
@@ -933,12 +946,12 @@ mod tests {
         assert!(name.right() <= button.left(), "{name:?} {button:?}");
     }
 
-    struct Window {
+    struct WithConfirm {
         view: Entity<DownloadsView>,
         confirm: Entity<Confirm>,
     }
 
-    impl Render for Window {
+    impl Render for WithConfirm {
         fn render(&mut self, _: &mut gpui_kit::Window, _: &mut Context<Self>) -> impl IntoElement {
             let content = div().size_full().relative();
             content.child(self.view.clone()).child(self.confirm.clone())
@@ -974,7 +987,7 @@ mod tests {
             let confirm = Confirm::shared(store.clone(), window, cx);
             let view = cx.new(|cx| DownloadsView::new(store.clone(), cx));
             made = Some(view.clone());
-            let screen = cx.new(|_| Window { view, confirm });
+            let screen = cx.new(|_| WithConfirm { view, confirm });
             Root::new(screen, window, cx)
         });
         let view = made.unwrap();

@@ -1038,9 +1038,9 @@ impl Render for CollectionsView {
         let naming = self.render_naming(dim, cx);
         let leaving_copy = self.render_leaving_copy(window, cx);
         let row = split::row("collections")
-            .left(SidePanel::Collections, collections)
-            .main(480.0, self.list.clone())
-            .right(SidePanel::BeatmapDetails, details);
+            .left(SidePanel::Collections, "Collections", collections)
+            .main(480.0, "Beatmaps", self.list.clone())
+            .right(SidePanel::BeatmapDetails, "Details", details);
         div()
             .relative()
             .size_full()

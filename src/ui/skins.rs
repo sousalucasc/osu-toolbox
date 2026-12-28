@@ -573,9 +573,9 @@ impl Render for SkinsView {
                     .vertical_scrollbar(&self.scroll),
             );
         split::row("skins")
-            .left(SidePanel::SkinMix, mix)
-            .main(360.0, choices)
-            .right(SidePanel::SkinResult, result)
+            .left(SidePanel::SkinMix, "Mix", mix)
+            .main(360.0, "Skins", choices)
+            .right(SidePanel::SkinResult, "Result", result)
     }
 }
 

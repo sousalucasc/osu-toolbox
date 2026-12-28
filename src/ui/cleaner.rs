@@ -1202,8 +1202,8 @@ impl Render for CleanerView {
         };
         let choices = panel(cx).size_full().child(tabs).child(choices);
         split::row("cleaner")
-            .left(SidePanel::CleanerChoices, choices)
-            .main(480.0, content)
+            .left(SidePanel::CleanerChoices, "Choices", choices)
+            .main(480.0, "Beatmaps", content)
     }
 }
 

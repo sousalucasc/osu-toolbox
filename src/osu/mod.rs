@@ -2,6 +2,7 @@
 
 pub mod audio;
 pub mod beatmap_file;
+pub mod cleaner;
 pub mod collection_db;
 pub mod import;
 pub mod install;

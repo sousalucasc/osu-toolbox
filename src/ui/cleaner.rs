@@ -1,0 +1,1133 @@
+//! Cleaner: frees space by deleting the files beatmaps can do without, or
+//! whole beatmaps. Everything it deletes is gone for good.
+
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants};
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Selectable, Sizable};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::*;
+
+use super::art::Art;
+use super::confirm::{self, Request};
+use super::map_list::{MapList, MapListEvent, Scope};
+use super::{count, empty, file_size, icon, panel, panel_header, thousands};
+use crate::osu::cleaner::{self, Deleted, Kind, SetFiles};
+use crate::osu::install;
+use crate::store::{Library, Store, StoreEvent};
+
+const WARNING: &str = "Warning: this deletes files forever";
+const MODES: [&str; 4] = ["osu!", "Taiko", "Catch", "Mania"];
+/// More names than this would only slow the question down.
+const MOST_NAMES: usize = 200;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Files,
+    Beatmaps,
+}
+
+/// How a kind of file is shown: icon, name, what happens without it, and one
+/// and several of them.
+fn about(kind: Kind) -> (&'static str, &'static str, &'static str, [&'static str; 2]) {
+    match kind {
+        Kind::Video => (
+            "film",
+            "Videos",
+            "The background shows instead",
+            ["video", "videos"],
+        ),
+        Kind::Hitsound => (
+            "volume-2",
+            "Hitsounds",
+            "Your skin's sounds play instead",
+            ["hitsound", "hitsounds"],
+        ),
+        Kind::Storyboard => (
+            "images",
+            "Storyboards",
+            "Moving pictures and effects",
+            ["storyboard file", "storyboard files"],
+        ),
+        Kind::Skin => (
+            "palette",
+            "Beatmap skins",
+            "Your own skin shows instead",
+            ["skin file", "skin files"],
+        ),
+        Kind::Other => (
+            "file-question-mark",
+            "Junk files",
+            "Files osu! never uses",
+            ["junk file", "junk files"],
+        ),
+        Kind::Background => (
+            "image",
+            "Backgrounds",
+            "Also the covers in this app",
+            ["background", "backgrounds"],
+        ),
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Total {
+    files: usize,
+    bytes: u64,
+}
+
+pub struct CleanerView {
+    store: Entity<Store>,
+    pub list: Entity<MapList>,
+    tab: Tab,
+    visible: bool,
+    /// The beatmaps with something to clean. `None` until the first look.
+    sets: Option<Arc<Vec<SetFiles>>>,
+    /// The name of each of them, in the same order.
+    names: Vec<String>,
+    problem: Option<String>,
+    scanning: Option<Task<()>>,
+    /// Finding out what a deletion takes, or deleting.
+    working: Option<Task<()>>,
+    chosen: [bool; Kind::ALL.len()],
+    /// Beatmaps that nothing is taken from.
+    kept: HashSet<PathBuf>,
+    /// What each kind takes, without the kept beatmaps.
+    totals: [Total; Kind::ALL.len()],
+    /// Beatmaps with files of the chosen kinds, the biggest first.
+    rows: Vec<(usize, u64)>,
+    scroll: UniformListScrollHandle,
+    scope: Scope,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl CleanerView {
+    pub fn new(
+        store: Entity<Store>,
+        art: Entity<Art>,
+        home: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let list = cx.new(|cx| MapList::new(store.clone(), art, home, false, window, cx));
+        let scope = Scope {
+            skip_collected: true,
+            ..Default::default()
+        };
+        list.update(cx, |list, cx| list.set_scope(scope, cx));
+        let mut chosen = [true; Kind::ALL.len()];
+        // This app shows them as covers.
+        chosen[Kind::Background.index()] = false;
+        Self {
+            _subscriptions: vec![
+                cx.subscribe(&store, |this: &mut Self, _, event, cx| {
+                    if let StoreEvent::Loaded = event {
+                        this.sets = None;
+                        this.scanning = None;
+                        this.look_if_needed(cx);
+                    }
+                }),
+                cx.subscribe(&list, |this: &mut Self, _, event, cx| {
+                    if let MapListEvent::Selected = event {
+                        this.show_backdrop(cx);
+                    }
+                    cx.notify();
+                }),
+            ],
+            store,
+            list,
+            tab: Tab::Files,
+            visible: false,
+            sets: None,
+            names: Vec::new(),
+            problem: None,
+            scanning: None,
+            working: None,
+            chosen,
+            kept: HashSet::new(),
+            totals: Default::default(),
+            rows: Vec::new(),
+            scroll: UniformListScrollHandle::new(),
+            scope,
+        }
+    }
+
+    pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        self.visible = visible;
+        self.look_if_needed(cx);
+    }
+
+    pub fn shows_beatmaps(&self) -> bool {
+        self.tab == Tab::Beatmaps
+    }
+
+    /// Handles a key that nothing else wanted. Returns whether it was used.
+    pub fn key(&mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let used = key.key == "delete" && self.shows_beatmaps();
+        if used {
+            self.ask_about_beatmaps(window, cx);
+        }
+        used
+    }
+
+    fn show_backdrop(&mut self, cx: &mut Context<Self>) {
+        let library = self.store.read(cx).library.clone();
+        let selected = self.list.read(cx).selected();
+        if let Some(ix) = selected.first() {
+            let path = library.map_path(&library.maps[*ix]);
+            self.store.update(cx, |store, cx| store.look_at(path, cx));
+        }
+    }
+
+    /// Looks through the beatmaps, unless that was already done.
+    fn look_if_needed(&mut self, cx: &mut Context<Self>) {
+        let found = self.store.read(cx).library.osu_dir.is_some();
+        if !self.visible || !found || self.sets.is_some() || self.scanning.is_some() {
+            return;
+        }
+        let songs = self.store.read(cx).library.songs_dir.clone();
+        self.scanning = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { cleaner::scan(&songs) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.scanning = None;
+                match result {
+                    Ok(sets) => {
+                        this.problem = None;
+                        this.names = names(&this.store.read(cx).library, &sets);
+                        this.sets = Some(Arc::new(sets));
+                    }
+                    Err(error) => {
+                        this.problem = Some(format!("The Songs folder can't be read: {error}"));
+                        this.sets = Some(Arc::default());
+                    }
+                }
+                this.count_up();
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    /// Updates the totals and the list after something changed.
+    fn count_up(&mut self) {
+        let sets = self.sets.clone().unwrap_or_default();
+        self.totals = Default::default();
+        self.rows.clear();
+        for (ix, set) in sets.iter().enumerate() {
+            let kept = self.kept.contains(&set.folder);
+            let mut bytes = 0;
+            let mut has_chosen = false;
+            for file in &set.files {
+                if !kept {
+                    let total = &mut self.totals[file.kind.index()];
+                    total.files += 1;
+                    total.bytes += file.bytes;
+                }
+                if self.chosen[file.kind.index()] {
+                    bytes += file.bytes;
+                    has_chosen = true;
+                }
+            }
+            if has_chosen {
+                self.rows.push((ix, bytes));
+            }
+        }
+        self.rows
+            .sort_by(|a, b| (b.1, &sets[a.0].folder).cmp(&(a.1, &sets[b.0].folder)));
+    }
+
+    fn chosen_total(&self) -> Total {
+        let chosen = self.totals.iter().zip(self.chosen).filter(|(_, on)| *on);
+        chosen.fold(Total::default(), |sum, (total, _)| Total {
+            files: sum.files + total.files,
+            bytes: sum.bytes + total.bytes,
+        })
+    }
+
+    fn choose(&mut self, kind: Kind, on: bool, cx: &mut Context<Self>) {
+        self.chosen[kind.index()] = on;
+        self.count_up();
+        cx.notify();
+    }
+
+    fn keep(&mut self, folder: PathBuf, keep: bool, cx: &mut Context<Self>) {
+        if keep {
+            self.kept.insert(folder);
+        } else {
+            self.kept.remove(&folder);
+        }
+        self.count_up();
+        cx.notify();
+    }
+
+    /// The chosen files of the beatmaps that are not kept.
+    fn chosen_files(&self) -> Vec<(PathBuf, u64)> {
+        let sets = self.sets.clone().unwrap_or_default();
+        let sets = sets.iter().filter(|set| !self.kept.contains(&set.folder));
+        sets.flat_map(|set| &set.files)
+            .filter(|file| self.chosen[file.kind.index()])
+            .map(|file| (file.path.clone(), file.bytes))
+            .collect()
+    }
+
+    /// osu! may be using the files, and would not notice they are gone.
+    fn is_osu_closed(&mut self, cx: &mut Context<Self>) -> bool {
+        let dir = self.store.read(cx).library.osu_dir.clone();
+        let Some(dir) = dir else { return false };
+        let open = install::is_running(&dir);
+        if open {
+            self.store.update(cx, |store, cx| {
+                store.show_error("Close osu! first, then delete.", None, cx)
+            });
+        }
+        !open
+    }
+
+    fn ask_about_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let files = self.chosen_files();
+        if files.is_empty() || self.working.is_some() || !self.is_osu_closed(cx) {
+            return;
+        }
+        let total = self.chosen_total();
+        let rows = Kind::ALL
+            .into_iter()
+            .filter(|kind| self.chosen[kind.index()] && self.totals[kind.index()].files > 0)
+            .map(|kind| {
+                let (_, _, _, [one, many]) = about(kind);
+                let total = self.totals[kind.index()];
+                (count(total.files, one, many), file_size(total.bytes))
+            })
+            .collect();
+        let view = cx.entity();
+        let request = Request {
+            warning: WARNING.into(),
+            message: format!(
+                "{} will be deleted from your PC. They don't go to the Recycle Bin and can't be \
+                 brought back. Your songs and difficulties stay.",
+                count(files.len(), "file", "files"),
+            ),
+            rows,
+            action: format!("delete {}", file_size(total.bytes)),
+            run: Box::new(move |_, cx| {
+                view.update(cx, |this, cx| {
+                    let songs = this.store.read(cx).library.songs_dir.clone();
+                    let run = move || cleaner::delete_files(&songs, &files);
+                    this.delete(run, Vec::new(), cx);
+                });
+            }),
+        };
+        confirm::ask(request, window, cx);
+    }
+
+    fn ask_about_beatmaps(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let library = self.store.read(cx).library.clone();
+        let selected = self.list.read(cx).selected();
+        if selected.is_empty() || self.working.is_some() || !self.is_osu_closed(cx) {
+            return;
+        }
+        let maps: Vec<_> = selected.iter().map(|ix| &library.maps[*ix]).collect();
+        let paths: Vec<PathBuf> = maps.iter().map(|map| library.map_path(map)).collect();
+        let mut rows: Vec<_> = maps
+            .iter()
+            .take(MOST_NAMES)
+            .map(|map| {
+                let mode = MODES.get(usize::from(map.mode)).copied();
+                let name = format!("{} [{}]", map.title, map.difficulty);
+                (name, mode.unwrap_or_default().to_owned())
+            })
+            .collect();
+        if maps.len() > MOST_NAMES {
+            let more = thousands(maps.len() - MOST_NAMES);
+            rows.push((format!("and {more} more"), String::new()));
+        }
+        let collected = library.collected();
+        let in_collections = maps
+            .iter()
+            .filter(|map| collected.contains(&map.md5))
+            .count();
+
+        self.working = Some(cx.spawn_in(window, async move |this, cx| {
+            let songs = library.songs_dir.clone();
+            let (plan, paths) = cx
+                .background_spawn(async move { (cleaner::plan(&songs, &paths), paths) })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                this.working = None;
+                cx.notify();
+                let mut message = format!(
+                    "{} will be deleted from your PC. They don't go to the Recycle Bin and can't \
+                     be brought back.",
+                    count(paths.len(), "difficulty", "difficulties"),
+                );
+                if !plan.folders.is_empty() {
+                    message += &format!(
+                        " {} no other difficulty, so the song and everything else goes too.",
+                        match plan.folders.len() {
+                            1 => "1 beatmap has".to_owned(),
+                            n => format!("{} beatmaps have", thousands(n)),
+                        }
+                    );
+                }
+                if in_collections > 0 {
+                    message += &format!(" {} in your collections.", are(in_collections));
+                }
+                let view = cx.entity();
+                let request = Request {
+                    warning: WARNING.into(),
+                    message,
+                    rows,
+                    action: format!("delete {}", file_size(plan.bytes())),
+                    run: Box::new(move |_, cx| {
+                        view.update(cx, |this, cx| {
+                            let songs = this.store.read(cx).library.songs_dir.clone();
+                            let chosen = paths.clone();
+                            let run = move || cleaner::delete_difficulties(&songs, &chosen);
+                            this.delete(run, paths, cx);
+                        });
+                    }),
+                };
+                confirm::ask(request, window, cx);
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    /// Deletes in the background, then looks again. `difficulties` are the
+    /// ones that osu! will still list for a while.
+    fn delete(
+        &mut self,
+        run: impl FnOnce() -> Deleted + Send + 'static,
+        difficulties: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        // osu! may have been opened while the question was on the screen.
+        if self.working.is_some() || !self.is_osu_closed(cx) {
+            return;
+        }
+        self.store
+            .update(cx, |store, cx| store.show_progress("Deleting…", cx));
+        let record = self.store.read(cx).library.deleted_maps_file();
+        self.working = Some(cx.spawn(async move |this, cx| {
+            let beatmaps = difficulties.len();
+            let deleted = cx
+                .background_spawn(async move {
+                    let deleted = run();
+                    if !difficulties.is_empty() {
+                        // Without it, they only stay in the list until osu! is open.
+                        let _ = cleaner::gone::add(&record, &difficulties);
+                    }
+                    deleted
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.working = None;
+                let (text, all) = what_happened(&deleted, beatmaps);
+                this.store.update(cx, |store, cx| {
+                    match all {
+                        true => store.show_info(text, None, cx),
+                        false => store.show_error(text, None, cx),
+                    }
+                    if beatmaps > 0 {
+                        store.reload(cx);
+                    }
+                });
+                this.sets = None;
+                this.look_if_needed(cx);
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    fn set_scope(&mut self, scope: Scope, cx: &mut Context<Self>) {
+        self.scope = scope;
+        self.list.update(cx, |list, cx| list.set_scope(scope, cx));
+        cx.notify();
+    }
+
+    fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tab = |id: &'static str, label: &'static str, tab: Tab| {
+            Button::new(id)
+                .flex_1()
+                .label(label)
+                .selected(self.tab == tab)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.tab = tab;
+                    cx.notify();
+                }))
+        };
+        div().flex_shrink_0().p_3().child(
+            ButtonGroup::new("cleaner-tabs")
+                .w_full()
+                .outline()
+                .child(tab("tab-files", "Files", Tab::Files))
+                .child(tab("tab-beatmaps", "Beatmaps", Tab::Beatmaps)),
+        )
+    }
+
+    fn render_kind(&self, kind: Kind, cx: &mut Context<Self>) -> impl IntoElement {
+        let (icon_name, label, hint, _) = about(kind);
+        let on = self.chosen[kind.index()];
+        let total = self.totals[kind.index()];
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        h_flex()
+            .id(label)
+            .px_3()
+            .py_2()
+            .gap_3()
+            .rounded(theme.radius)
+            .cursor_pointer()
+            .when(on, |el| el.bg(theme.list_active))
+            .when(!on, |el| el.hover(|s| s.bg(theme.list_hover)))
+            .child(
+                Checkbox::new((label, 0usize))
+                    .accessibility_label(label)
+                    .checked(on)
+                    .on_click(cx.listener(move |this, on: &bool, _, cx| {
+                        cx.stop_propagation();
+                        this.choose(kind, *on, cx)
+                    })),
+            )
+            .child(
+                icon(icon_name)
+                    .size_4()
+                    .text_color(if on { theme.primary } else { muted }),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().font_weight(FontWeight::MEDIUM).child(label))
+                    .child(div().text_xs().text_color(muted).truncate().child(hint)),
+            )
+            .child(
+                v_flex()
+                    .flex_shrink_0()
+                    .items_end()
+                    .child(file_size(total.bytes))
+                    .child(div().text_xs().text_color(muted).child(count(
+                        total.files,
+                        "file",
+                        "files",
+                    ))),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let on = !this.chosen[kind.index()];
+                this.choose(kind, on, cx)
+            }))
+    }
+
+    fn render_delete(
+        &self,
+        id: &'static str,
+        label: String,
+        can: bool,
+        run: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        Button::new(id)
+            .danger()
+            .w_full()
+            .icon(icon("trash"))
+            .label(label)
+            .loading(self.working.is_some())
+            .disabled(!can || self.working.is_some())
+            .on_click(cx.listener(move |this, _, window, cx| run(this, window, cx)))
+    }
+
+    fn render_file_choices(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let total = self.chosen_total();
+        let kinds: Vec<_> = Kind::ALL
+            .into_iter()
+            .map(|kind| self.render_kind(kind, cx).into_any_element())
+            .collect();
+        let label = match total.files {
+            0 => "Nothing to delete".to_owned(),
+            _ => format!("Delete {}", file_size(total.bytes)),
+        };
+        let button = self
+            .render_delete(
+                "delete-files",
+                label,
+                total.files > 0,
+                Self::ask_about_files,
+                cx,
+            )
+            .into_any_element();
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .child(
+                v_flex()
+                    .id("kinds")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px_2()
+                    .gap_1()
+                    .children(kinds),
+            )
+            .child(
+                v_flex()
+                    .flex_shrink_0()
+                    .p_4()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Songs and difficulties are never touched."),
+                    )
+                    .child(button),
+            )
+    }
+
+    /// One beatmap, with what it would lose.
+    fn render_set(&self, row: usize, cx: &mut Context<Self>) -> AnyElement {
+        let sets = self.sets.clone().unwrap_or_default();
+        let (ix, bytes) = self.rows[row];
+        let set = &sets[ix];
+        let kept = self.kept.contains(&set.folder);
+        let mut counts = [0; Kind::ALL.len()];
+        for file in &set.files {
+            counts[file.kind.index()] += 1;
+        }
+        let parts: Vec<String> = Kind::ALL
+            .into_iter()
+            .filter(|kind| self.chosen[kind.index()] && counts[kind.index()] > 0)
+            .map(|kind| {
+                let (_, _, _, [one, many]) = about(kind);
+                count(counts[kind.index()], one, many)
+            })
+            .collect();
+        let note = match kept {
+            true => "Kept as it is".to_owned(),
+            false => parts.join(" · "),
+        };
+        let name = self.names[ix].clone();
+        let (folder, shown) = (set.folder.clone(), set.folder.clone());
+        let theme = cx.theme();
+        let content = h_flex()
+            .id(row)
+            .h(px(46.))
+            .pl_3()
+            .pr_2()
+            .gap_3()
+            .rounded(theme.radius)
+            .bg(theme.secondary)
+            .when(kept, |el| el.opacity(0.5))
+            .child(
+                Checkbox::new(("clean", row))
+                    .accessibility_label(format!("Clean {name}"))
+                    .checked(!kept)
+                    .on_click(cx.listener(move |this, clean: &bool, _, cx| {
+                        this.keep(folder.clone(), !clean, cx)
+                    })),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().truncate().font_weight(FontWeight::MEDIUM).child(name))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(note),
+                    ),
+            )
+            .child(div().flex_shrink_0().child(file_size(bytes)))
+            .child(
+                Button::new(("folder", row))
+                    .ghost()
+                    .small()
+                    .icon(icon("folder-open"))
+                    .accessibility_label("Show in folder")
+                    .tooltip("Show in folder")
+                    .on_click(move |_, _, cx| cx.reveal_path(&shown)),
+            );
+        div()
+            .w_full()
+            .h(px(50.))
+            .px_2()
+            .child(content)
+            .into_any_element()
+    }
+
+    fn render_sets(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let card = panel(cx).size_full();
+        if self.store.read(cx).library.osu_dir.is_none() && !self.store.read(cx).loading {
+            return card.child(empty(
+                "folder-open",
+                "The osu! folder was not found",
+                "Choose it in the message below.",
+                cx,
+            ));
+        }
+        if let Some(problem) = &self.problem {
+            return card.child(empty("triangle-alert", "Nothing to show", problem, cx));
+        }
+        if self.sets.is_none() {
+            return card.child(empty(
+                "hard-drive",
+                "Looking through your beatmaps…",
+                "",
+                cx,
+            ));
+        }
+        if self.rows.is_empty() {
+            let (title, hint) = if self.chosen.contains(&true) {
+                ("All clean", "No beatmap has files of the chosen kinds.")
+            } else {
+                ("Nothing chosen", "Choose what to delete on the left.")
+            };
+            return card.child(empty("sparkles", title, hint, cx));
+        }
+        let note = format!(
+            "{}, the biggest first. Uncheck one to keep it as it is.",
+            count(self.rows.len(), "beatmap", "beatmaps")
+        );
+        card.child(panel_header("What goes", note, cx)).child(
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .child(
+                    uniform_list(
+                        "sets",
+                        self.rows.len(),
+                        cx.processor(|this, range: Range<usize>, _, cx| {
+                            range.map(|row| this.render_set(row, cx)).collect()
+                        }),
+                    )
+                    .track_scroll(&self.scroll)
+                    .size_full(),
+                )
+                .vertical_scrollbar(&self.scroll),
+        )
+    }
+
+    fn render_mode(&self, mode: usize, maps: usize, cx: &mut Context<Self>) -> impl IntoElement {
+        let on = self.scope.modes[mode];
+        let label = MODES[mode];
+        let theme = cx.theme();
+        let toggle = move |this: &mut Self, cx: &mut Context<Self>| {
+            let mut scope = this.scope;
+            scope.modes[mode] = !scope.modes[mode];
+            this.set_scope(scope, cx);
+        };
+        h_flex()
+            .id(label)
+            .px_3()
+            .py_2()
+            .gap_3()
+            .rounded(theme.radius)
+            .cursor_pointer()
+            .when(on, |el| el.bg(theme.list_active))
+            .when(!on, |el| el.hover(|s| s.bg(theme.list_hover)))
+            .child(
+                Checkbox::new((label, 0usize))
+                    .accessibility_label(label)
+                    .checked(on)
+                    .on_click(cx.listener(move |this, _: &bool, _, cx| {
+                        cx.stop_propagation();
+                        toggle(this, cx)
+                    })),
+            )
+            .child(div().flex_1().child(label))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(thousands(maps)),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| toggle(this, cx)))
+    }
+
+    fn render_beatmap_choices(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut counts = [0; MODES.len()];
+        for map in self.store.read(cx).library.maps.iter() {
+            if let Some(count) = counts.get_mut(usize::from(map.mode)) {
+                *count += 1;
+            }
+        }
+        let modes: Vec<_> = counts
+            .into_iter()
+            .enumerate()
+            .map(|(mode, maps)| self.render_mode(mode, maps, cx).into_any_element())
+            .collect();
+        let selected = self.list.read(cx).selected().len();
+        let label = match selected {
+            0 => "Select beatmaps to delete".to_owned(),
+            n => format!("Delete {}", count(n, "difficulty", "difficulties")),
+        };
+        let button = self
+            .render_delete(
+                "delete-beatmaps",
+                label,
+                selected > 0,
+                Self::ask_about_beatmaps,
+                cx,
+            )
+            .into_any_element();
+        let muted = cx.theme().muted_foreground;
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .child(
+                v_flex()
+                    .id("modes")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px_2()
+                    .gap_1()
+                    .child(
+                        div()
+                            .px_3()
+                            .pb_1()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("Show only these modes"),
+                    )
+                    .children(modes)
+                    .child(
+                        div().px_3().pt_4().child(
+                            Switch::new("skip-collected")
+                                .label("Hide beatmaps in collections")
+                                .checked(self.scope.skip_collected)
+                                .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                    let scope = Scope {
+                                        skip_collected: *on,
+                                        ..this.scope
+                                    };
+                                    this.set_scope(scope, cx);
+                                })),
+                        ),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .flex_shrink_0()
+                    .p_4()
+                    .gap_3()
+                    .child(div().text_xs().text_color(muted).child(
+                        "Click, Ctrl+click and Shift+click select. A beatmap with no difficulty \
+                         left is deleted with its song.",
+                    ))
+                    .child(
+                        Button::new("select-all")
+                            .outline()
+                            .w_full()
+                            .label("Select all in the list")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.list.update(cx, |list, cx| list.select_all(cx))
+                            })),
+                    )
+                    .child(button),
+            )
+    }
+}
+
+/// Artist and title of each beatmap, or the name of its folder if osu! doesn't
+/// list it. Many folders are only a number.
+fn names(library: &Library, sets: &[SetFiles]) -> Vec<String> {
+    let key = |folder: &Path| folder.to_string_lossy().replace('\\', "/").to_lowercase();
+    let maps = library.maps.iter();
+    let known: HashMap<String, _> = maps
+        .map(|map| (key(Path::new(map.folder.trim())), map))
+        .collect();
+    let name = |set: &SetFiles| {
+        let inside = set.folder.strip_prefix(&library.songs_dir);
+        let map = inside.ok().and_then(|folder| known.get(&key(folder)));
+        match map {
+            Some(map) => format!("{} - {}", map.artist, map.title),
+            None => {
+                let folder = set.folder.file_name().unwrap_or_default();
+                folder.to_string_lossy().into_owned()
+            }
+        }
+    };
+    sets.iter().map(name).collect()
+}
+
+fn are(n: usize) -> String {
+    match n {
+        1 => "1 of them is".to_owned(),
+        _ => format!("{} of them are", thousands(n)),
+    }
+}
+
+/// What to tell the player, and whether everything went.
+fn what_happened(deleted: &Deleted, beatmaps: usize) -> (String, bool) {
+    let freed = file_size(deleted.bytes);
+    if deleted.failed.is_empty() {
+        let text = match beatmaps {
+            0 => format!(
+                "Deleted {}. {freed} freed",
+                count(deleted.files, "file", "files")
+            ),
+            n => format!(
+                "Deleted {}. {freed} freed. Press F5 in osu!'s song select to update it",
+                count(n, "difficulty", "difficulties")
+            ),
+        };
+        return (text, true);
+    }
+    let names: Vec<_> = deleted
+        .failed
+        .iter()
+        .take(3)
+        .map(|(path, _)| path.file_name().unwrap_or_default().to_string_lossy())
+        .collect();
+    let rest = match deleted.failed.len() - names.len() {
+        0 => String::new(),
+        n => format!(" and {} more", thousands(n)),
+    };
+    let text = format!(
+        "{freed} freed, but {} couldn't be deleted: {}{rest}. {}",
+        thousands(deleted.failed.len()),
+        names.join(", "),
+        deleted.failed[0].1
+    );
+    (text, false)
+}
+
+impl Render for CleanerView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tabs = self.render_tabs(cx).into_any_element();
+        let (choices, content) = match self.tab {
+            Tab::Files => (
+                self.render_file_choices(cx).into_any_element(),
+                self.render_sets(cx).into_any_element(),
+            ),
+            Tab::Beatmaps => (
+                self.render_beatmap_choices(cx).into_any_element(),
+                self.list.clone().into_any_element(),
+            ),
+        };
+        h_flex()
+            .size_full()
+            .items_start()
+            .gap_2()
+            .child(
+                panel(cx)
+                    .w(px(320.))
+                    .flex_shrink_0()
+                    .h_full()
+                    .child(tabs)
+                    .child(choices),
+            )
+            .child(div().flex_1().min_w_0().h_full().child(content))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: it would replace #[test] with GPUI's own.
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    use gpui_kit::{AppContext, Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext};
+
+    use super::{what_happened, Art, CleanerView, Deleted, Kind, Scope, Store, Tab};
+    use crate::osu::osu_db::Beatmap;
+    use crate::store::tests::FakeOsu;
+    use crate::store::Library;
+    use crate::ui::confirm::{Confirm, HOLD_TIME};
+
+    struct Window {
+        view: Entity<CleanerView>,
+        confirm: Entity<Confirm>,
+    }
+
+    impl gpui_kit::Render for Window {
+        fn render(
+            &mut self,
+            _: &mut gpui_kit::Window,
+            _: &mut gpui_kit::Context<Self>,
+        ) -> impl gpui_kit::IntoElement {
+            use gpui_kit::{ParentElement, Styled};
+            let content = gpui_kit::div().size_full().relative();
+            content.child(self.view.clone()).child(self.confirm.clone())
+        }
+    }
+
+    fn write(path: PathBuf, content: &[u8]) -> PathBuf {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, content).unwrap();
+        path
+    }
+
+    /// Two beatmaps: one with osu! and taiko, and one with taiko only.
+    fn cleaner<'a>(
+        osu: &FakeOsu,
+        cx: &'a mut TestAppContext,
+    ) -> (
+        Entity<CleanerView>,
+        Entity<Confirm>,
+        PathBuf,
+        &'a mut VisualTestContext,
+    ) {
+        let songs = osu.0.join("Songs");
+        let source = b"[General]\r\nAudioFilename: a.mp3\r\n[Events]\r\n0,0,\"bg.jpg\",0,0\r\n";
+        let maps = [("both", "osu", 0), ("both", "taiko", 1), ("one", "only", 1)];
+        let maps = maps.map(|(folder, name, mode)| {
+            write(songs.join(folder).join(format!("{name}.osu")), source);
+            Beatmap {
+                md5: name.into(),
+                artist: "Artist".into(),
+                title: name.into(),
+                folder: folder.into(),
+                file: format!("{name}.osu"),
+                mode,
+                ..Default::default()
+            }
+        });
+        for folder in ["both", "one"] {
+            for file in ["a.mp3", "bg.jpg", "v.avi", "soft-hitclap.wav"] {
+                write(songs.join(folder).join(file), &[0; 1000]);
+            }
+        }
+        let mut library = Library::with_maps(maps.into());
+        library.songs_dir = songs.clone();
+        library.osu_dir = Some(osu.0.clone());
+        library.data_dir = osu.0.join("data");
+        let mut store: Store = osu.store();
+        store.library = Arc::new(library);
+        cx.update(gpui_kit::init);
+        let store = cx.new(|_| store);
+        let art = cx.new(|_| Art::default());
+        let mut made = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let confirm = Confirm::shared(store.clone(), window, cx);
+            let home = cx.focus_handle();
+            let view = cx.new(|cx| CleanerView::new(store, art, home, window, cx));
+            made = Some((view.clone(), confirm.clone()));
+            Window { view, confirm }
+        });
+        let (view, confirm) = made.unwrap();
+        view.update(cx, |view, cx| view.set_visible(true, cx));
+        cx.run_until_parked();
+        (view, confirm, songs, cx)
+    }
+
+    fn hold(cx: &mut VisualTestContext) {
+        let button = cx.debug_bounds("hold-to-delete").unwrap().center();
+        cx.simulate_mouse_down(button, MouseButton::Left, Modifiers::default());
+        cx.executor().advance_clock(HOLD_TIME);
+        cx.run_until_parked();
+    }
+
+    fn files(folder: &Path) -> Vec<String> {
+        let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
+        let mut names: Vec<_> = entries
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[gpui_kit::test]
+    fn deletes_the_chosen_files_after_the_hold(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("cleaner-files");
+        let (view, confirm, songs, cx) = cleaner(&osu, cx);
+        view.update(cx, |view, cx| {
+            assert!(view.names.contains(&"Artist - only".to_owned()));
+            assert_eq!(view.totals[Kind::Video.index()].files, 2);
+            assert_eq!(view.chosen_total().bytes, 4000, "backgrounds are not in it");
+            view.keep(songs.join("one"), true, cx);
+            view.choose(Kind::Hitsound, false, cx);
+            assert_eq!(view.chosen_total().bytes, 1000);
+        });
+        view.update_in(cx, |view, window, cx| view.ask_about_files(window, cx));
+        cx.run_until_parked();
+        assert!(confirm.read_with(cx, |confirm, _| confirm.is_open()));
+        assert_eq!(files(&songs.join("both")).len(), 6, "only asked so far");
+
+        hold(cx);
+
+        assert_eq!(
+            files(&songs.join("both")),
+            [
+                "a.mp3",
+                "bg.jpg",
+                "osu.osu",
+                "soft-hitclap.wav",
+                "taiko.osu"
+            ]
+        );
+        assert_eq!(files(&songs.join("one")).len(), 5);
+        view.update(cx, |view, cx| {
+            let notice = view.store.read(cx).notice.clone().unwrap();
+            assert_eq!(notice.text, "Deleted 1 file. 0.1 MB freed");
+            // It looked again.
+            view.keep(songs.join("one"), false, cx);
+            assert_eq!(view.totals[Kind::Video.index()].files, 1);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn deletes_beatmaps_by_mode(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("cleaner-maps");
+        let (view, _, songs, cx) = cleaner(&osu, cx);
+        view.update_in(cx, |view, window, cx| {
+            view.tab = Tab::Beatmaps;
+            let scope = Scope {
+                modes: [false, true, false, false],
+                ..view.scope
+            };
+            view.set_scope(scope, cx);
+            view.list.update(cx, |list, cx| list.select_all(cx));
+            assert_eq!(view.list.read(cx).selected().len(), 2);
+            view.ask_about_beatmaps(window, cx);
+        });
+        cx.run_until_parked();
+        assert!(songs.join("one").exists(), "only asked so far");
+
+        hold(cx);
+
+        // The taiko beatmap is gone whole; the other one lost a difficulty.
+        assert!(!songs.join("one").exists());
+        assert_eq!(
+            files(&songs.join("both")),
+            ["a.mp3", "bg.jpg", "osu.osu", "soft-hitclap.wav", "v.avi"]
+        );
+    }
+
+    #[test]
+    fn tells_what_was_deleted() {
+        let mut deleted = Deleted {
+            files: 3,
+            bytes: 2 << 30,
+            failed: vec![],
+        };
+        assert_eq!(
+            what_happened(&deleted, 0),
+            ("Deleted 3 files. 2.0 GB freed".to_owned(), true)
+        );
+        deleted.failed = ["a", "b", "c", "d"]
+            .map(|name| (name.into(), std::io::Error::other("in use")))
+            .into();
+        assert_eq!(
+            what_happened(&deleted, 0),
+            (
+                "2.0 GB freed, but 4 couldn't be deleted: a, b, c and 1 more. in use".to_owned(),
+                false
+            )
+        );
+    }
+}

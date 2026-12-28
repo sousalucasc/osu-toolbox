@@ -1,9 +1,12 @@
 //! Theme and pieces shared by the screens.
 
 pub mod art;
+pub mod cleaner;
 pub mod collections;
+pub mod confirm;
 pub mod details;
 pub mod downloads;
+mod hold_sound;
 pub mod map_list;
 pub mod motion;
 mod skin_preview;
@@ -234,6 +237,21 @@ pub fn thousands(n: usize) -> String {
     out
 }
 
+/// `4.2 GB`, `512 MB` or `0.4 MB`.
+pub fn file_size(bytes: u64) -> String {
+    let megabytes = bytes as f64 / f64::from(1 << 20);
+    if megabytes >= 1000.0 {
+        format!("{:.1} GB", megabytes / 1024.0)
+    } else if megabytes >= 10.0 {
+        format!("{megabytes:.0} MB")
+    } else if bytes > 0 {
+        // Never "0.0 MB" for something that is there.
+        format!("{:.1} MB", megabytes.max(0.1))
+    } else {
+        "0 MB".to_owned()
+    }
+}
+
 pub fn count(n: usize, singular: &str, plural: &str) -> String {
     format!(
         "{} {}",
@@ -251,5 +269,10 @@ mod tests {
         assert_eq!(super::number(9.0), "9");
         assert_eq!(super::number(9.299_999), "9.3");
         assert_eq!(super::duration(125), "2:05");
+        assert_eq!(super::file_size(0), "0 MB");
+        assert_eq!(super::file_size(1), "0.1 MB");
+        assert_eq!(super::file_size(5 << 20), "5.0 MB");
+        assert_eq!(super::file_size(512 << 20), "512 MB");
+        assert_eq!(super::file_size(4300 << 20), "4.2 GB");
     }
 }

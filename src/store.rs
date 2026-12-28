@@ -1,12 +1,13 @@
 //! The osu! data shared by every screen, loaded once.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui_kit::*;
 
 use crate::links::MapLink;
+use crate::osu::cleaner::gone;
 use crate::osu::collection_db::{self, Collection, Database, SaveError};
 use crate::osu::install;
 use crate::osu::osu_db::{self, Beatmap};
@@ -59,9 +60,11 @@ impl Library {
             .map_err(|e| keep("the Skins folder", e))
             .unwrap_or_default();
 
+        let songs_dir = install::songs_dir(&dir);
+        let maps = without_deleted(maps, &songs_dir, &deleted_maps_file(&data_dir));
         let by_md5 = maps.iter().enumerate();
         let mut library = Self {
-            songs_dir: install::songs_dir(&dir),
+            songs_dir,
             data_dir,
             by_md5: Arc::new(by_md5.map(|(ix, m)| (m.md5.clone(), ix)).collect()),
             set_ids: Arc::new(maps.iter().map(|m| m.set_id).collect()),
@@ -137,8 +140,38 @@ impl Library {
     }
 
     pub fn map_path(&self, map: &Beatmap) -> PathBuf {
-        self.songs_dir.join(map.folder.trim()).join(&map.file)
+        map_path(&self.songs_dir, map)
     }
+
+    /// Every beatmap that is in a collection.
+    pub fn collected(&self) -> HashSet<&String> {
+        let collections = self.collections().iter();
+        collections.flat_map(|c| &c.beatmap_md5s).collect()
+    }
+
+    /// Remembers the difficulties this app deleted.
+    pub fn deleted_maps_file(&self) -> PathBuf {
+        deleted_maps_file(&self.data_dir)
+    }
+}
+
+fn map_path(songs_dir: &Path, map: &Beatmap) -> PathBuf {
+    songs_dir.join(map.folder.trim()).join(&map.file)
+}
+
+fn deleted_maps_file(data_dir: &Path) -> PathBuf {
+    data_dir.join("deleted-maps.json")
+}
+
+/// osu! lists what was deleted here until the next time it is open.
+fn without_deleted(mut maps: Vec<Beatmap>, songs_dir: &Path, record: &Path) -> Vec<Beatmap> {
+    let deleted = gone::load(record);
+    if !deleted.is_empty() && !maps.is_empty() {
+        let listed = maps.iter().map(|map| map_path(songs_dir, map)).collect();
+        gone::keep_only(record, &listed);
+        maps.retain(|map| !deleted.contains(&map_path(songs_dir, map)));
+    }
+    maps
 }
 
 pub enum StoreEvent {
@@ -482,7 +515,9 @@ pub mod tests {
 
     use gpui_kit::{AppContext, TestAppContext};
 
-    use super::{Collection, Database, Library, NoticeAction, NoticeKind, Settings, Store};
+    use super::{
+        Beatmap, Collection, Database, Library, NoticeAction, NoticeKind, Settings, Store,
+    };
     use crate::update::Release;
 
     /// A folder with only a `collection.db`, removed at the end of the test.
@@ -675,5 +710,28 @@ pub mod tests {
         });
         let saved = Settings::load_from(&osu.0.join("settings.json"));
         assert_eq!(saved.osu_dir, Some(osu.0.clone()));
+    }
+
+    #[test]
+    fn deleted_beatmaps_are_not_listed_until_they_are_back() {
+        let osu = FakeOsu::new("deleted-maps");
+        let map = |file: &str| Beatmap {
+            folder: "1 A - B".into(),
+            file: file.into(),
+            ..Default::default()
+        };
+        let songs = osu.0.join("Songs");
+        let record = osu.0.join("data/deleted-maps.json");
+        let path = super::map_path(&songs, &map("a.osu"));
+        crate::osu::cleaner::gone::add(&record, std::slice::from_ref(&path)).unwrap();
+        let listed = || {
+            let maps = vec![map("a.osu"), map("b.osu")];
+            let left = super::without_deleted(maps, &songs, &record);
+            left.into_iter().map(|m| m.file).collect::<Vec<_>>()
+        };
+        assert_eq!(listed(), ["b.osu"]);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "").unwrap();
+        assert_eq!(listed(), ["a.osu", "b.osu"]);
     }
 }

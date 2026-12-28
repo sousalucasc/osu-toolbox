@@ -74,6 +74,28 @@ impl Column {
     }
 }
 
+/// Which beatmaps the list may show, before the search.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Scope {
+    /// osu!, taiko, catch and mania. None of them means all.
+    pub modes: [bool; 4],
+    /// Leaves out the beatmaps that are in a collection.
+    pub skip_collected: bool,
+}
+
+impl Scope {
+    fn retain(self, rows: &mut Vec<usize>, library: &Library) {
+        if self.modes.contains(&true) {
+            let is_on = |mode: u8| self.modes.get(usize::from(mode)) == Some(&true);
+            rows.retain(|ix| is_on(library.maps[*ix].mode));
+        }
+        if self.skip_collected {
+            let collected = library.collected();
+            rows.retain(|ix| !collected.contains(&library.maps[*ix].md5));
+        }
+    }
+}
+
 pub enum MapListEvent {
     /// Another beatmap, or another group of them, is selected.
     Selected,
@@ -124,6 +146,7 @@ pub struct MapList {
     multiple: bool,
     /// Collections to show. None means every installed beatmap.
     collections: Vec<usize>,
+    scope: Scope,
     sort: (Column, bool),
     /// Indices of the visible beatmaps, already filtered and sorted.
     rows: Vec<usize>,
@@ -175,6 +198,7 @@ impl MapList {
             compact,
             multiple: !compact,
             collections: Vec::new(),
+            scope: Scope::default(),
             sort: (Column::Stars, true),
             rows: Vec::new(),
             marked: HashSet::new(),
@@ -228,6 +252,12 @@ impl MapList {
         }
     }
 
+    pub fn set_scope(&mut self, scope: Scope, cx: &mut Context<Self>) {
+        self.scope = scope;
+        self.refresh(cx);
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+    }
+
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         let library = self.library(cx);
         let current = self.cursor.and_then(|row| self.rows.get(row)).copied();
@@ -245,6 +275,7 @@ impl MapList {
                 .filter_map(|md5| library.map(md5))
                 .collect()
         };
+        self.scope.retain(&mut rows, &library);
         rows.retain(|ix| filter.matches(&library.maps[*ix]));
         let (column, descending) = self.sort;
         rows.sort_by(|a, b| {
@@ -534,6 +565,13 @@ impl MapList {
     fn render_empty(&self, cx: &App) -> Div {
         if self.store.read(cx).loading {
             empty("refresh-cw", "Reading your beatmaps…", "", cx)
+        } else if self.search.read(cx).value().is_empty() && self.scope != Scope::default() {
+            empty(
+                "sparkles",
+                "Nothing here",
+                "There are no beatmaps like this, or they are all in your collections.",
+                cx,
+            )
         } else if self.search.read(cx).value().is_empty() {
             empty(
                 "library",

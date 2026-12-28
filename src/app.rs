@@ -10,7 +10,9 @@ use gpui_kit::*;
 use crate::platform;
 use crate::store::{NoticeAction, NoticeKind, Store, StoreEvent};
 use crate::ui::art::{Art, Size};
+use crate::ui::cleaner::CleanerView;
 use crate::ui::collections::CollectionsView;
+use crate::ui::confirm::Confirm;
 use crate::ui::details::Cover;
 use crate::ui::downloads::DownloadsView;
 use crate::ui::map_list::MapList;
@@ -31,6 +33,7 @@ actions!(
         ShowDownloads,
         ShowTrainer,
         ShowSkins,
+        ShowCleaner,
         Reload,
         Search,
         SelectAll
@@ -43,6 +46,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-2", ShowDownloads, None),
         KeyBinding::new("ctrl-3", ShowTrainer, None),
         KeyBinding::new("ctrl-4", ShowSkins, None),
+        KeyBinding::new("ctrl-5", ShowCleaner, None),
         KeyBinding::new("f5", Reload, None),
         KeyBinding::new("ctrl-f", Search, None),
         KeyBinding::new("ctrl-a", SelectAll, Some("Toolbox && !Input")),
@@ -55,14 +59,16 @@ enum Section {
     Downloads,
     Trainer,
     Skins,
+    Cleaner,
 }
 
 impl Section {
-    const ALL: [Section; 4] = [
+    const ALL: [Section; 5] = [
         Section::Collections,
         Section::Downloads,
         Section::Trainer,
         Section::Skins,
+        Section::Cleaner,
     ];
 
     fn label(self) -> &'static str {
@@ -71,6 +77,7 @@ impl Section {
             Section::Downloads => "Downloads",
             Section::Trainer => "Trainer",
             Section::Skins => "Skins",
+            Section::Cleaner => "Cleaner",
         }
     }
 
@@ -80,6 +87,7 @@ impl Section {
             Section::Downloads => "download",
             Section::Trainer => "gauge",
             Section::Skins => "palette",
+            Section::Cleaner => "brush-cleaning",
         }
     }
 
@@ -90,6 +98,7 @@ impl Section {
             Section::Downloads => 203.0,
             Section::Trainer => 42.0,
             Section::Skins => 262.0,
+            Section::Cleaner => 155.0,
         }
     }
 }
@@ -102,6 +111,9 @@ pub struct Toolbox {
     downloads: Entity<DownloadsView>,
     trainer: Entity<TrainerView>,
     skins: Entity<SkinsView>,
+    cleaner: Entity<CleanerView>,
+    /// The question before something is deleted, over everything else.
+    confirm: Entity<Confirm>,
     /// Has the keyboard when no text is being typed.
     home: FocusHandle,
     backdrop: Cover,
@@ -134,6 +146,9 @@ impl Toolbox {
             trainer: cx
                 .new(|cx| TrainerView::new(store.clone(), art.clone(), home.clone(), window, cx)),
             skins: cx.new(|cx| SkinsView::new(store.clone(), window, cx)),
+            cleaner: cx
+                .new(|cx| CleanerView::new(store.clone(), art.clone(), home.clone(), window, cx)),
+            confirm: Confirm::shared(store.clone(), window, cx),
             _subscriptions: vec![
                 cx.observe(&store, |this, _, cx| this.store_changed(cx)),
                 cx.observe(&art, |_, _, cx| cx.notify()),
@@ -161,13 +176,16 @@ impl Toolbox {
     }
 
     fn show(&mut self, section: Section, cx: &mut Context<Self>) {
-        if self.section == section {
+        if self.section == section || self.confirm.read(cx).is_open() {
             return;
         }
         self.section = section;
         self.skins.update(cx, |skins, cx| skins.leave(cx));
         self.trainer.update(cx, |trainer, _| {
             trainer.set_visible(section == Section::Trainer)
+        });
+        self.cleaner.update(cx, |cleaner, cx| {
+            cleaner.set_visible(section == Section::Cleaner, cx)
         });
         ui::apply_theme(section.hue(), cx);
         self.highlight.go(section as u8 as f32, motion::SMOOTH);
@@ -176,6 +194,10 @@ impl Toolbox {
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
+        // The question is about what is loaded now.
+        if self.confirm.read(cx).is_open() {
+            return;
+        }
         self.store.update(cx, |store, cx| store.reload(cx));
     }
 
@@ -301,6 +323,10 @@ impl Toolbox {
         match self.section {
             Section::Collections => Some(self.collections.read(cx).list.clone()),
             Section::Trainer => Some(self.trainer.read(cx).list.clone()),
+            Section::Cleaner => {
+                let cleaner = self.cleaner.read(cx);
+                cleaner.shows_beatmaps().then(|| cleaner.list.clone())
+            }
             _ => None,
         }
     }
@@ -318,6 +344,9 @@ impl Toolbox {
     /// Typing anywhere searches and the arrows move through the list, so the
     /// mouse is rarely needed.
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.confirm.read(cx).is_open() {
+            return;
+        }
         let key = &event.keystroke;
         let modifiers = key.modifiers;
         if self.section == Section::Collections && self.collections.read(cx).is_naming() {
@@ -372,10 +401,15 @@ impl Toolbox {
             return;
         }
 
-        let used = self.section == Section::Collections
-            && self
+        let used = match self.section {
+            Section::Collections => self
                 .collections
-                .update(cx, |view, cx| view.key(key, window, cx));
+                .update(cx, |view, cx| view.key(key, window, cx)),
+            Section::Cleaner => self
+                .cleaner
+                .update(cx, |view, cx| view.key(key, window, cx)),
+            _ => false,
+        };
         if used {
             cx.stop_propagation();
             return;
@@ -404,6 +438,7 @@ impl Toolbox {
             Section::Downloads => self.downloads.read(cx).badge(cx),
             Section::Trainer => 0,
             Section::Skins => library.skins.len(),
+            Section::Cleaner => 0,
         };
         let active = self.section == section;
         let theme = cx.theme();
@@ -584,6 +619,7 @@ impl Render for Toolbox {
             Section::Downloads => self.downloads.clone().into(),
             Section::Trainer => self.trainer.clone().into(),
             Section::Skins => self.skins.clone().into(),
+            Section::Cleaner => self.cleaner.clone().into(),
         };
         let errors = self.store.read(cx).library.errors.clone();
         let art = self.art.clone();
@@ -605,6 +641,7 @@ impl Render for Toolbox {
             )
             .on_action(cx.listener(|this, _: &ShowTrainer, _, cx| this.show(Section::Trainer, cx)))
             .on_action(cx.listener(|this, _: &ShowSkins, _, cx| this.show(Section::Skins, cx)))
+            .on_action(cx.listener(|this, _: &ShowCleaner, _, cx| this.show(Section::Cleaner, cx)))
             .on_action(cx.listener(|this, _: &Reload, _, cx| this.reload(cx)))
             .on_action(cx.listener(|this, _: &Search, window, cx| this.focus_search(window, cx)))
             .on_action(cx.listener(|this, _: &SelectAll, _, cx| {
@@ -645,5 +682,6 @@ impl Render for Toolbox {
                     ),
             )
             .children(notice)
+            .child(self.confirm.clone())
     }
 }

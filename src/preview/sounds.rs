@@ -128,6 +128,11 @@ impl Speakers {
         self.device.mixer().add(sound.clone().amplify(self.volume));
     }
 
+    /// Plays anything else, on top of what is playing.
+    pub fn mix(&self, sound: impl Source + Send + 'static) {
+        self.device.mixer().add(sound.amplify(self.volume));
+    }
+
     /// The sound that goes on while a slider is followed.
     pub fn start_slide(&mut self, sound: &SamplesBuffer) {
         let player = Player::connect_new(self.device.mixer());

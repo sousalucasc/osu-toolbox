@@ -13,6 +13,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::art::Art;
+use super::confirm::{self, Request};
 use super::details::Details;
 use super::map_list::{menu_item, DraggedMaps, MapList, MapListEvent};
 use super::motion::{self, Tween};
@@ -274,6 +275,46 @@ impl CollectionsView {
         });
     }
 
+    /// Asks before deleting. The beatmaps themselves stay.
+    fn ask_to_delete(&mut self, targets: &[usize], window: &mut Window, cx: &mut Context<Self>) {
+        let library = self.store.read(cx).library.clone();
+        let doomed: Vec<Collection> = pick(&library, targets).into_iter().cloned().collect();
+        let rows = doomed
+            .iter()
+            .map(|c| {
+                let maps = count(c.beatmap_md5s.len(), "beatmap", "beatmaps");
+                (c.name.clone(), maps)
+            })
+            .collect();
+        let (what, whose) = match doomed.len() {
+            0 => return,
+            1 => ("collection", "its"),
+            _ => ("collections", "their"),
+        };
+        let (view, targets) = (cx.entity(), targets.to_vec());
+        let request = Request {
+            warning: format!("Warning: this deletes the {what}"),
+            message: format!(
+                "Only the {what} will be deleted. The files of {whose} beatmaps stay."
+            ),
+            rows,
+            action: match doomed.len() {
+                1 => "delete".to_owned(),
+                n => format!("delete {n} collections"),
+            },
+            run: Box::new(move |_, cx| {
+                view.update(cx, |this, cx| {
+                    // They may have changed while the question was open.
+                    let library = this.store.read(cx).library.clone();
+                    if pick(&library, &targets).into_iter().eq(&doomed) {
+                        this.delete(&targets, cx);
+                    }
+                });
+            }),
+        };
+        confirm::ask(request, window, cx);
+    }
+
     fn delete(&mut self, targets: &[usize], cx: &mut Context<Self>) {
         let done = match targets {
             [ix] => format!(
@@ -440,7 +481,7 @@ impl CollectionsView {
         .item(action(
             delete,
             "trash",
-            Box::new(move |this, _, cx| this.delete(&targets, cx)),
+            Box::new(move |this, window, cx| this.ask_to_delete(&targets, window, cx)),
         ))
     }
 

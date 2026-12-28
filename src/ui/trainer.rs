@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariant, ButtonVariants};
+use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
@@ -15,6 +15,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::art::{Art, Size};
+use super::confirm::{self, Request};
 use super::details::Cover;
 use super::map_list::{MapList, MapListEvent};
 use super::{duration, empty, icon, number, panel, star_pill};
@@ -306,38 +307,28 @@ impl TrainerView {
             return;
         }
         let view = cx.entity();
-        window.open_alert_dialog(cx, move |alert, _, cx| {
-            let view = view.clone();
-            let chosen = found.clone();
-            let total: u64 = found.iter().map(|song| song.bytes).sum();
-            let ok_text = format!(
-                "Move {} to trash · {}",
-                count_songs(found.len()),
-                megabytes(total)
-            );
-            alert
-                .confirm()
-                .title("Clean up songs")
-                .description(format!(
-                    "{} no difficulty uses anymore.",
-                    count_songs(found.len())
-                ))
-                .child(leftover_list(&found, cx))
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("They go to the trash, so you can get them back."),
-                )
-                .cancel_text("Cancel")
-                .ok_text(ok_text)
-                .ok_variant(ButtonVariant::Danger)
-                .on_ok(move |_, _, cx| {
-                    let chosen = chosen.clone();
-                    view.update(cx, |this, cx| this.move_to_trash(chosen, cx));
-                    true
-                })
-        });
+        let total: u64 = found.iter().map(|song| song.bytes).sum();
+        let rows = found
+            .iter()
+            .map(|song| {
+                let name = format!("{} · {}", song.title, song.file_name);
+                (name, megabytes(song.bytes))
+            })
+            .collect();
+        let request = Request {
+            warning: "Warning: this deletes files".into(),
+            message: format!(
+                "{} no difficulty uses anymore. They go to the trash, so the space is free once \
+                 you empty it.",
+                count_songs(found.len())
+            ),
+            rows,
+            action: format!("delete {}", megabytes(total)),
+            run: Box::new(move |_, cx| {
+                view.update(cx, |this, cx| this.move_to_trash(found, cx));
+            }),
+        };
+        confirm::ask(request, window, cx);
     }
 
     fn move_to_trash(&mut self, chosen: Vec<Leftover>, cx: &mut Context<Self>) {
@@ -1113,42 +1104,6 @@ fn trashed_message(result: &Moved, chosen: &[Leftover]) -> (String, bool) {
         names.join(", ")
     );
     (text, false)
-}
-
-/// The leftover songs: the beatmap title and file name, and the size.
-fn leftover_list(found: &[Leftover], cx: &App) -> impl IntoElement {
-    let theme = cx.theme();
-    let rows = found.iter().enumerate().map(|(ix, song)| {
-        h_flex()
-            .id(("leftover", ix))
-            .gap_3()
-            .py_1()
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .child(div().truncate().child(song.title.clone()))
-                    .child(
-                        div()
-                            .truncate()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(song.file_name.clone()),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child(megabytes(song.bytes)),
-            )
-    });
-    v_flex()
-        .id("leftover-list")
-        .max_h(px(260.))
-        .overflow_y_scroll()
-        .children(rows)
 }
 
 impl Render for TrainerView {

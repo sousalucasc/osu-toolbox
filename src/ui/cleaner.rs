@@ -56,19 +56,19 @@ fn about(kind: Kind) -> (&'static str, &'static str, &'static str, [&'static str
         Kind::Skin => (
             "palette",
             "Beatmap skins",
-            "Skins that came inside beatmaps",
+            "Not your own skin",
             ["beatmap skin file", "beatmap skin files"],
         ),
         Kind::Hitsound => (
             "volume-2",
             "Beatmap hitsounds",
-            "Sounds that came inside beatmaps",
+            "Not your skin's sounds",
             ["beatmap hitsound", "beatmap hitsounds"],
         ),
         Kind::Storyboard => (
             "images",
             "Storyboards",
-            "Moving pictures inside beatmaps",
+            "Moving pictures and effects",
             ["storyboard file", "storyboard files"],
         ),
         Kind::Video => (
@@ -86,7 +86,7 @@ fn about(kind: Kind) -> (&'static str, &'static str, &'static str, [&'static str
         Kind::Background => (
             "image",
             "Backgrounds",
-            "Pictures behind the playfield, and covers in this app",
+            "Also covers in this app",
             ["background", "backgrounds"],
         ),
     }

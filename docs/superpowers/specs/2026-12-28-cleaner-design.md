@@ -45,13 +45,13 @@ Not goals: changing how files are recognised, moving the other kinds to the tras
 
 Your skin takes over
  ☑ Beatmap skins            3 MB
-   Skins that came inside beatmaps   9 files
+   Not your own skin   9 files
  ☑ Beatmap hitsounds      4.8 GB
-   Sounds that came inside beatmaps
+   Not your skin's sounds
 
 Extras
  ☑ Storyboards
-   Moving pictures inside beatmaps
+   Moving pictures and effects
  ☑ Videos
    Videos behind the playfield
  ☑ Junk files
@@ -59,12 +59,13 @@ Extras
 
 Careful
  ☐ Backgrounds
-   Pictures behind the playfield, and covers in this app
+   Also covers in this app
 
 Your own skins, songs and difficulties are never touched.
 [ Delete 4.8 GB ]
 ```
 
+- The hints are short enough to be read whole next to the file counts. Longer ones were cut off.
 - Group headings use the small muted style of "Show only these modes". The space between groups is at least twice the space inside one.
 - The gap, padding, row look, sizes, file counts and disabled state of each kind stay as they are.
 - The rows on the right name the kinds the same way: "1 beatmap skin file", "33 beatmap hitsounds".

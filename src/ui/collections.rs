@@ -21,7 +21,7 @@ use super::confirm::{self, Question, Request};
 use super::details::Details;
 use super::map_list::{menu_item, DraggedMaps, MapList, MapListEvent};
 use super::motion::{self, Tween};
-use super::split::{self, SidePanel};
+use super::split::{self, Part, SidePanel};
 use super::{clipped, count, empty, icon, panel, panel_header, tab_stop, thousands, RING_WIDTH};
 use crate::links::MapLink;
 use crate::osu::collection_db::{combine, free_name, remove_beatmaps, Collection, Combine};
@@ -721,7 +721,12 @@ impl CollectionsView {
                     .child(total),
             )
             .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                this.choose(target, event.modifiers().control, cx)
+                let add = event.modifiers().control;
+                this.choose(target, add, cx);
+                // Ctrl+click is still choosing.
+                if !add {
+                    split::show(ROW, Part::Main, cx);
+                }
             }));
         let item = match target {
             None => item.into_any_element(),
@@ -845,13 +850,19 @@ impl CollectionsView {
         }
         let art = self.art.clone();
         let details = self.details.render(&art, window, cx);
-        card.child(details)
-            .child(self.render_found_in(cx))
-            .child(self.render_actions(cx))
+        // What is known scrolls, so that a short window keeps the actions.
+        let known = v_flex()
+            .id("known")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .child(details)
+            .child(self.render_found_in(cx));
+        card.child(known).child(self.render_actions(cx))
     }
 
     /// The collections that have the selected beatmap.
-    fn render_found_in(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn render_found_in(&self, cx: &mut Context<Self>) -> Div {
         let library = self.store.read(cx).library.clone();
         let theme = cx.theme();
         let chips: Vec<_> = self
@@ -875,15 +886,13 @@ impl CollectionsView {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         // Choosing clears the selection, and the chip goes.
                         this.home.focus(window, cx);
-                        this.choose(Some(ix), false, cx)
+                        this.choose(Some(ix), false, cx);
+                        split::show(ROW, Part::Main, cx);
                     }))
             })
             .collect();
         v_flex()
-            .id("found-in")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
+            .flex_shrink_0()
             .px_4()
             .gap_2()
             .when(!chips.is_empty(), |el| {
@@ -918,6 +927,7 @@ impl CollectionsView {
             .when(single, |el| {
                 el.child(
                     Button::new("train")
+                        .debug_selector(|| "train".into())
                         .primary()
                         .icon(icon("gauge"))
                         .label("Open in Trainer")
@@ -937,7 +947,7 @@ impl CollectionsView {
             .when(!only_unknown, |el| {
                 el.child(
                     Button::new("add")
-                        .debug_selector(|| "add".into())
+                        .debug_selector(|| "add-to-collection".into())
                         .map(|b| if single { b } else { b.primary() })
                         .icon(icon("plus"))
                         .label("Add to collection")
@@ -1059,7 +1069,6 @@ pub(super) mod tests {
     // Not `super::*`: it would replace #[test] with GPUI's own.
     use std::cell::Cell;
     use std::rc::Rc;
-    use std::sync::Arc;
     use std::time::Instant;
 
     use gpui_kit::base::Root;
@@ -1068,6 +1077,8 @@ pub(super) mod tests {
         Keystroke, Modifiers, MouseButton, ParentElement, Render, Styled, TestAppContext,
         VisualTestContext, Window,
     };
+
+    use std::sync::Arc;
 
     use super::{Art, CollectionsView};
     use crate::osu::collection_db::Collection;
@@ -1120,6 +1131,74 @@ pub(super) mod tests {
         // The stored widths were used: the panels are wider than by default.
         let collections = cx.debug_bounds("split-left").unwrap().size.width;
         assert!(collections > px(248.), "{collections:?}");
+    }
+
+    /// The view in a window of this size, with one beatmap installed.
+    fn window_of<'a>(
+        osu: &FakeOsu,
+        width: f32,
+        height: f32,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<CollectionsView>, &'a mut VisualTestContext) {
+        cx.update(gpui_kit::init);
+        cx.update(|cx| split::init(osu.0.join("settings.json"), cx));
+        let map = Beatmap {
+            md5: "aa".into(),
+            title: "A title".into(),
+            ..Default::default()
+        };
+        let mut store = osu.store();
+        store.library = Arc::new(Library::with_maps(vec![map]));
+        let store = cx.new(|_| store);
+        let art = cx.new(|_| Art::default());
+        let mut shown = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let home = cx.focus_handle();
+            let view = cx.new(|cx| CollectionsView::new(store, art, home, window, cx));
+            view.update(cx, |view, cx| {
+                view.list.update(cx, |list, cx| list.refresh(cx));
+            });
+            shown = Some(view.clone());
+            let screen = cx.new(|_| Screen(view));
+            Root::new(screen, window, cx)
+        });
+        cx.update(|window, _| window.activate_window());
+        cx.simulate_resize(size(px(width), px(height)));
+        cx.run_until_parked();
+        (shown.unwrap(), cx)
+    }
+
+    fn click(part: &'static str, cx: &mut VisualTestContext) {
+        let at = cx.debug_bounds(part).unwrap().center();
+        cx.simulate_click(at, Modifiers::default());
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn choosing_a_collection_shows_its_beatmaps(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("collections-jump");
+        let (_, cx) = window_of(&osu, 640.0, 480.0, cx);
+        assert!(cx.debug_bounds("map-row-0").is_none());
+        // Row 0 is "All beatmaps".
+        click("collection-0", cx);
+        assert!(cx.debug_bounds("collections-list").is_none());
+        // Selecting a beatmap stays on the beatmaps.
+        click("map-row-0", cx);
+        assert!(cx.debug_bounds("map-row-0").is_some());
+        assert!(cx.debug_bounds("train").is_none());
+    }
+
+    #[gpui_kit::test]
+    fn the_actions_on_a_beatmap_stay_in_a_short_window(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("collections-short");
+        let (_, cx) = window_of(&osu, 760.0, 412.0, cx);
+        click("map-row-0", cx);
+        click("switch-Details", cx);
+        for part in ["train", "add-to-collection"] {
+            let bounds = cx.debug_bounds(part).unwrap();
+            assert!(bounds.bottom() <= px(412.), "{part} {bounds:?}");
+            assert!(bounds.right() <= px(760.), "{part} {bounds:?}");
+        }
     }
 
     #[gpui_kit::test]

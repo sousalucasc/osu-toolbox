@@ -13,7 +13,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::confirm::{self, Question, Request};
-use super::split::{self, SidePanel};
+use super::split::{self, Part, SidePanel};
 use super::{clipped, count, empty, icon, panel, panel_header, thousands};
 use crate::download::finder::{self, Finder};
 use crate::download::queue::{self, Job, Queue, State};
@@ -43,6 +43,9 @@ struct Availability {
     /// Not on the server, such as custom difficulties.
     offline: usize,
 }
+
+/// The row that holds the screen.
+pub const ROW: &str = "downloads";
 
 /// A collection with missing beatmaps.
 struct MissingRow {
@@ -433,7 +436,10 @@ impl DownloadsView {
                     format!("Download {}", state.online)
                 })
                 .disabled(queued)
-                .on_click(cx.listener(move |this, _, _, cx| this.download_sets(&sets, cx)))
+                .on_click(cx.listener(move |this, click, _, cx| {
+                    this.download_sets(&sets, cx);
+                    show_queue_after(click, cx);
+                }))
         });
         v_flex()
             .gap_2()
@@ -468,7 +474,10 @@ impl DownloadsView {
                 .primary()
                 .icon(icon("download"))
                 .label("Download all")
-                .on_click(cx.listener(move |this, _, _, cx| this.download_sets(&sets, cx)));
+                .on_click(cx.listener(move |this, click, _, cx| {
+                    this.download_sets(&sets, cx);
+                    show_queue_after(click, cx);
+                }));
         }
         Button::new("find")
             .map(|b| {
@@ -782,6 +791,14 @@ impl DownloadsView {
     }
 }
 
+/// Shows the queue after a click that added to it. Not after a key press: the
+/// button may go out of sight, and the keyboard would go with it.
+fn show_queue_after(click: &ClickEvent, cx: &mut App) {
+    if !click.is_keyboard() {
+        split::show(ROW, Part::Main, cx);
+    }
+}
+
 fn megabytes(bytes: u64) -> String {
     format!("{:.1} MB", bytes as f64 / 1_000_000.0)
 }
@@ -792,6 +809,7 @@ impl Render for DownloadsView {
         let finder = self.render_finder(cx).into_any_element();
         let missing_list = self.render_missing(cx);
         let paste = Button::new("paste")
+            .debug_selector(|| "paste".into())
             .primary()
             .small()
             .icon(icon("clipboard-paste"))
@@ -833,7 +851,7 @@ impl Render for DownloadsView {
             .children(import)
             .child(div().flex_1().min_h_0().child(queue))
             .child(destination);
-        split::row("downloads")
+        split::row(ROW)
             .left(SidePanel::MissingBeatmaps, "Missing", missing_panel)
             .main(440.0, "Queue", queue_panel)
     }
@@ -1140,5 +1158,33 @@ mod tests {
             })
         });
         println!("sidebar badge: median {:?}", median(badges.collect()));
+    }
+
+    #[gpui_kit::test]
+    fn the_buttons_stay_in_every_window(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("downloads-sizes");
+        cx.update(gpui_kit::init);
+        let store = cx.new(|_| osu.store());
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| DownloadsView::new(store, cx));
+            let screen = cx.new(|_| Screen(view));
+            Root::new(screen, window, cx)
+        });
+        let fits = |part: &'static str, width: f32, cx: &mut gpui_kit::VisualTestContext| {
+            let bounds = cx.debug_bounds(part).unwrap();
+            assert!(bounds.bottom() <= px(412.), "{part} {bounds:?}");
+            assert!(bounds.right() <= px(width), "{part} {bounds:?} in {width}");
+        };
+        for width in [1080., 900., 760., 640.] {
+            // What a window 480 tall leaves under the top bar.
+            cx.simulate_resize(size(px(width), px(412.)));
+            cx.update(|_, cx| split::show(super::ROW, split::Part::Left, cx));
+            cx.run_until_parked();
+            fits("finder-action", width, cx);
+            cx.update(|_, cx| split::show(super::ROW, split::Part::Main, cx));
+            cx.run_until_parked();
+            fits("paste", width, cx);
+            fits("destination", width, cx);
+        }
     }
 }

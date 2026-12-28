@@ -333,15 +333,20 @@ impl SkinPreview {
         .detach();
     }
 
-    fn render_picture(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_picture(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // As tall as the window has room for, at most.
+        let tallest = window.viewport_size().height - px(HEIGHT_AROUND_PICTURE);
         let view = cx.entity();
         let place = self.place.clone();
         let theme = cx.theme();
         let playing = self.is_playing();
         div()
             .id("picture")
+            .debug_selector(|| "skin-picture".into())
             .relative()
             .w_full()
+            .max_w(tallest * (4.0 / 3.0))
+            .mx_auto()
             .aspect_ratio(4.0 / 3.0)
             .rounded(theme.radius)
             .overflow_hidden()
@@ -551,6 +556,9 @@ impl SkinPreview {
     }
 }
 
+/// The bar, the switch and the margins of the window, above and below the
+/// picture.
+const HEIGHT_AROUND_PICTURE: f32 = 132.0;
 /// Any letter hits, so that everyone finds their own keys.
 fn is_letter(key: &str) -> bool {
     let mut chars = key.chars();
@@ -570,7 +578,7 @@ impl Render for SkinPreview {
             // Focusing the window again draws it all, which wakes this up.
             self.hold_still();
         }
-        let picture = self.render_picture(cx).into_any_element();
+        let picture = self.render_picture(window, cx).into_any_element();
         let controls = self.render_controls(cx).into_any_element();
         let sounds = self.render_sounds(cx).into_any_element();
         v_flex()

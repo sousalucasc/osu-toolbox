@@ -730,6 +730,7 @@ impl CleanerView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         Button::new(id)
+            .debug_selector(move || id.into())
             .danger()
             .w_full()
             .icon(icon("trash"))
@@ -1521,5 +1522,28 @@ mod tests {
                 false
             )
         );
+    }
+
+    #[gpui_kit::test]
+    fn the_delete_buttons_stay_in_every_window(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("cleaner-sizes");
+        let (view, _, _, cx) = cleaner(&osu, cx);
+        for (tab, button) in [
+            (Tab::Clean, "delete-files"),
+            (Tab::Delete, "delete-beatmaps"),
+        ] {
+            view.update(cx, |view, cx| {
+                view.tab = tab;
+                cx.notify();
+            });
+            for width in [1080., 900., 760., 640.] {
+                // What a window 480 tall leaves under the top bar.
+                cx.simulate_resize(gpui_kit::size(gpui_kit::px(width), gpui_kit::px(412.)));
+                cx.run_until_parked();
+                let bounds = cx.debug_bounds(button).unwrap();
+                assert!(bounds.bottom() <= gpui_kit::px(412.), "{button} {bounds:?}");
+                assert!(bounds.right() <= gpui_kit::px(width), "{button} {bounds:?}");
+            }
+        }
     }
 }

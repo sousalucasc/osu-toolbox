@@ -45,6 +45,9 @@ fn slot_label(slot: Slot) -> (&'static str, &'static str) {
     }
 }
 
+/// The row that holds the screen.
+pub const ROW: &str = "skins";
+
 pub struct SkinsView {
     store: Entity<Store>,
     name: Entity<InputState>,
@@ -264,6 +267,7 @@ impl SkinsView {
         };
         let theme = cx.theme();
         tab_stop(div().id(label), cx)
+            .debug_selector(move || format!("slot-{label}"))
             .role(Role::Button)
             .aria_label(format!("{label}: {value}"))
             .aria_selected(active)
@@ -314,6 +318,7 @@ impl SkinsView {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.slot = slot;
                 this.scroll_to_choice(cx);
+                split::show(ROW, split::Part::Main, cx);
                 cx.notify();
             }))
     }
@@ -427,6 +432,7 @@ impl SkinsView {
                     .child(div().flex_1().child(Input::new(&self.name)))
                     .child(
                         Button::new("create")
+                            .debug_selector(|| "create-skin".into())
                             .primary()
                             .label("Create skin")
                             .loading(self.creating)
@@ -572,7 +578,7 @@ impl Render for SkinsView {
                     .child(list)
                     .vertical_scrollbar(&self.scroll),
             );
-        split::row("skins")
+        split::row(ROW)
             .left(SidePanel::SkinMix, "Mix", mix)
             .main(360.0, "Skins", choices)
             .right(SidePanel::SkinResult, "Result", result)
@@ -683,5 +689,59 @@ mod tests {
         assert_eq!(list, px(360.));
         let name = cx.debug_bounds("skin-name-0").unwrap().size.width;
         assert!(name >= px(120.), "{name:?}");
+    }
+
+    #[gpui_kit::test]
+    fn the_preview_shrinks_with_a_short_window(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("skin-short");
+        let (view, cx) = skins(&osu, &["a"], cx);
+        view.update(cx, |view, cx| {
+            view.base = Some(view.store.read(cx).library.skins[0].clone());
+            cx.notify();
+        });
+        cx.simulate_resize(size(px(900.), px(480.)));
+        cx.update(|_, cx| split::show(super::ROW, split::Part::Right, cx));
+        cx.run_until_parked();
+        let preview = cx.debug_bounds("skin-picture").unwrap();
+        // All of it in sight, in the shape of the game.
+        assert!(preview.bottom() <= px(480.), "{preview:?}");
+        assert!(preview.right() <= px(900.), "{preview:?}");
+        let shape = preview.size.width / preview.size.height;
+        assert!((shape - 4.0 / 3.0).abs() < 0.01, "{preview:?}");
+    }
+
+    #[gpui_kit::test]
+    fn the_result_stays_inside_every_window(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("skin-sizes");
+        let (view, cx) = skins(&osu, &["a"], cx);
+        view.update(cx, |view, cx| {
+            view.base = Some(view.store.read(cx).library.skins[0].clone());
+            cx.notify();
+        });
+        for width in [1080., 900., 760., 640.] {
+            // What a window 480 tall leaves under the top bar.
+            cx.simulate_resize(size(px(width), px(412.)));
+            cx.update(|_, cx| split::show(super::ROW, split::Part::Right, cx));
+            cx.run_until_parked();
+            for part in ["skin-picture", "create-skin"] {
+                let bounds = cx.debug_bounds(part).unwrap();
+                assert!(bounds.right() <= px(width), "{part} {bounds:?} in {width}");
+                assert!(bounds.left() >= px(0.), "{part} {bounds:?}");
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn choosing_a_part_to_mix_shows_the_skins(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("skin-jump");
+        let (_, cx) = skins(&osu, &["a"], cx);
+        cx.simulate_resize(size(px(760.), px(412.)));
+        cx.update(|_, cx| split::show(super::ROW, split::Part::Right, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("skin-name-0").is_none());
+        let slot = cx.debug_bounds("slot-Cursor").unwrap().center();
+        cx.simulate_click(slot, Default::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("skin-name-0").is_some());
     }
 }

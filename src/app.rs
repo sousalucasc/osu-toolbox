@@ -447,6 +447,8 @@ impl Toolbox {
         let active = self.section == section;
         let theme = cx.theme();
         let own_color = hsla(section.hue() / 360.0, 1.0, 0.75, 1.0);
+        // The ring has the color of the highlight behind the open tab.
+        let ring_on_highlight = theme.primary_foreground;
         tab_stop(h_flex().id(section.label()), cx)
             .role(Role::Tab)
             .aria_label(section.label())
@@ -463,6 +465,9 @@ impl Toolbox {
                 theme.muted_foreground
             })
             .when(!active, |el| el.hover(|s| s.text_color(own_color)))
+            .when(active, |el| {
+                el.focus_visible(move |s| s.border_color(ring_on_highlight))
+            })
             .child(icon(section.icon()).size_4())
             .child(section.label())
             .when(badge > 0, |el| {

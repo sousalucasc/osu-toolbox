@@ -181,14 +181,12 @@ impl Library {
     }
 
     /// False if `scores.db` could not be read, so nothing says what was played.
-    #[allow(dead_code)] // Until the list uses it.
     pub fn knows_scores(&self) -> bool {
         !self.scores_damaged
     }
 
     /// The folders of the beatmaps played at least this many times. At 1,
     /// what osu! marked as played counts too.
-    #[allow(dead_code)] // Until the list uses it.
     pub fn played_folders(&self, at_least: u32) -> HashSet<&str> {
         let mut plays: HashMap<&str, u32> = HashMap::new();
         let mut marked = HashSet::new();
@@ -211,7 +209,6 @@ impl Library {
     }
 
     /// The folders of the beatmaps that have a difficulty in a collection.
-    #[allow(dead_code)] // Until the list uses it.
     pub fn collected_folders(&self) -> HashSet<&str> {
         let collected = self.collected();
         let maps = self.maps.iter();

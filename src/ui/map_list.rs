@@ -135,6 +135,8 @@ pub struct Scope {
     pub modes: [bool; 4],
     /// Leaves out the beatmaps that are in a collection.
     pub skip_collected: bool,
+    /// Leaves out the beatmaps played at least this many times.
+    pub skip_played: Option<u32>,
 }
 
 impl Scope {
@@ -144,10 +146,22 @@ impl Scope {
             rows.retain(|ix| is_on(library.maps[*ix].mode));
         }
         if self.skip_collected {
-            let collected = library.collected();
-            rows.retain(|ix| !collected.contains(&library.maps[*ix].md5));
+            without_folders(rows, &library.collected_folders(), library);
+        }
+        if let Some(plays) = self.skip_played {
+            without_folders(rows, &library.played_folders(plays), library);
         }
     }
+
+    /// Whether beatmaps are left out for being collected or played.
+    fn hides_beatmaps(self) -> bool {
+        self.skip_collected || self.skip_played.is_some()
+    }
+}
+
+/// Takes out every difficulty of the beatmaps in these folders.
+fn without_folders(rows: &mut Vec<usize>, folders: &HashSet<&str>, library: &Library) {
+    rows.retain(|ix| !folders.contains(library.maps[*ix].folder.trim()));
 }
 
 pub enum MapListEvent {
@@ -453,8 +467,24 @@ impl MapList {
         self.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
     }
 
+    /// Whether everything shown may be selected at once. Not when the played
+    /// ones should be hidden but nothing says which they are.
+    pub fn can_select_all(&self, cx: &App) -> bool {
+        let hides_played = self.scope.skip_played.is_some();
+        if hides_played && !self.store.read(cx).library.knows_scores() {
+            return false;
+        }
+        !self.rows.is_empty()
+    }
+
+    /// How many beatmaps the list shows.
+    #[allow(dead_code)] // Until the Cleaner uses it.
+    pub fn shown(&self) -> usize {
+        self.rows.len()
+    }
+
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
-        if self.multiple {
+        if self.multiple && self.can_select_all(cx) {
             self.set_marked(self.rows.iter().copied().collect(), cx);
         }
     }
@@ -662,11 +692,19 @@ impl MapList {
     fn render_empty(&self, cx: &App) -> Div {
         if self.store.read(cx).loading {
             empty("refresh-cw", "Reading your beatmaps…", "", cx)
+        } else if self.search.read(cx).value().is_empty() && self.scope.hides_beatmaps() {
+            empty(
+                "sparkles",
+                "Nothing to show",
+                "The rest are in your collections or are ones you play. Turn off a switch under \
+                 Hide to see them.",
+                cx,
+            )
         } else if self.search.read(cx).value().is_empty() && self.scope != Scope::default() {
             empty(
                 "sparkles",
-                "Nothing here",
-                "There are no beatmaps like this, or they are all in your collections.",
+                "No beatmaps of these modes",
+                "Choose another mode on the left.",
                 cx,
             )
         } else if self.search.read(cx).value().is_empty() {
@@ -786,9 +824,9 @@ mod tests {
     use std::sync::Arc;
 
     use gpui_kit::base::Root;
-    use gpui_kit::{px, size, AppContext, Modifiers, TestAppContext};
+    use gpui_kit::{px, size, AppContext, Entity, Modifiers, TestAppContext};
 
-    use super::{columns_that_fit, header_label, Art, Column, MapList};
+    use super::{columns_that_fit, header_label, Art, Column, MapList, Scope};
     use crate::osu::osu_db::Beatmap;
     use crate::store::tests::FakeOsu;
     use crate::store::Library;
@@ -850,6 +888,83 @@ mod tests {
                 list.clear_selection(cx);
                 assert!(list.selected().is_empty());
             });
+        });
+    }
+
+    fn map_in(folder: &str, md5: &str, marked_played: bool) -> Beatmap {
+        Beatmap {
+            folder: folder.into(),
+            md5: md5.into(),
+            marked_played,
+            ..Default::default()
+        }
+    }
+
+    /// A list of what `osu` has installed, when that is `maps`.
+    fn list_of(osu: &FakeOsu, maps: Vec<Beatmap>, cx: &mut TestAppContext) -> Entity<MapList> {
+        let mut library = Library::load_from(osu.0.clone(), osu.0.join("data"));
+        library.maps = Arc::new(maps);
+        let mut store = osu.store();
+        store.library = Arc::new(library);
+        cx.update(gpui_kit::init);
+        let store = cx.new(|_| store);
+        let art = cx.new(|_| Art::default());
+        let cx = cx.add_empty_window();
+        cx.update(|window, cx| {
+            let home = cx.focus_handle();
+            cx.new(|cx| MapList::new(store, art, home, false, window, cx))
+        })
+    }
+
+    #[gpui_kit::test]
+    fn hides_whole_beatmaps_that_are_collected_or_played(cx: &mut TestAppContext) {
+        // "aa" is in the collection of the fake osu!.
+        let osu = FakeOsu::new("list-hidden");
+        let maps = vec![
+            map_in("collected", "aa", false),
+            map_in("collected", "bb", false),
+            map_in("played", "cc", true),
+            map_in("played", "dd", false),
+            map_in("neither", "ee", false),
+        ];
+        let list = list_of(&osu, maps, cx);
+        list.update(cx, |list, cx| {
+            let shown = |list: &MapList| {
+                let mut rows = list.rows.clone();
+                rows.sort();
+                rows
+            };
+            let collected = Scope {
+                skip_collected: true,
+                ..Default::default()
+            };
+            list.set_scope(collected, cx);
+            assert_eq!(shown(list), [2, 3, 4]);
+            let played = Scope {
+                skip_played: Some(1),
+                ..Default::default()
+            };
+            list.set_scope(played, cx);
+            assert_eq!(shown(list), [0, 1, 4]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn selects_nothing_at_once_when_the_scores_are_unknown(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("list-unknown-scores");
+        std::fs::write(osu.0.join("scores.db"), [1, 2, 3]).unwrap();
+        let list = list_of(&osu, vec![map_in("one", "bb", false)], cx);
+        list.update(cx, |list, cx| {
+            let scope = Scope {
+                skip_played: Some(1),
+                ..Default::default()
+            };
+            list.set_scope(scope, cx);
+            assert_eq!(list.shown(), 1);
+            list.select_all(cx);
+            assert!(list.selected().is_empty());
+            list.click(0, Modifiers::default(), cx);
+            assert_eq!(list.selected(), [0]);
         });
     }
 

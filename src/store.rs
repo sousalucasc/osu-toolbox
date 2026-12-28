@@ -10,6 +10,7 @@ use crate::links::MapLink;
 use crate::osu::cleaner::gone;
 use crate::osu::collection_db::{self, Collection, Database, SaveError};
 use crate::osu::install;
+use crate::osu::made_difficulty::{self, Recipe};
 use crate::osu::osu_db::{self, Beatmap};
 use crate::osu::skin::{self, Skin};
 use crate::platform;
@@ -110,6 +111,20 @@ impl Library {
 
     pub fn map(&self, md5: &str) -> Option<usize> {
         self.by_md5.get(md5).copied()
+    }
+
+    /// The difficulty that `map` was made from by this app, and how.
+    pub fn original_of(&self, map: &Beatmap) -> Option<(&Beatmap, Recipe)> {
+        // Asked first: few are, and looking for the original takes longer.
+        if !map.made_here {
+            return None;
+        }
+        let recipe = made_difficulty::recipe(&map.difficulty)?;
+        let is_original = |other: &&Beatmap| {
+            other.difficulty == recipe.original && other.folder.trim() == map.folder.trim()
+        };
+        let original = self.maps.iter().find(is_original)?;
+        Some((original, recipe))
     }
 
     /// The beatmaps of a collection that are not on this PC.

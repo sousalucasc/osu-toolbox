@@ -23,6 +23,7 @@ use super::{clipped, duration, empty, icon, number, panel, star_pill};
 use crate::osu::beatmap_file::{self, ar_at_rate, od_at_rate, Changes, Difficulty, DT};
 use crate::osu::import::{self, Created};
 use crate::osu::live::{Live, Picked, Watcher};
+use crate::osu::made_difficulty;
 use crate::osu::made_songs::{self, Leftover, Moved};
 use crate::osu::osu_db::Beatmap;
 use crate::osu::remix::Mirror;
@@ -88,11 +89,23 @@ struct MapFile {
 }
 
 struct Chosen {
+    /// What changes start from: the original of `picked`, if this app made it.
     map: Beatmap,
+    picked: Beatmap,
+    /// `picked` was made here, from a difficulty that is not there anymore.
+    original_gone: bool,
     original: Difficulty,
     file: Option<MapFile>,
     original_stars: Option<f32>,
     new_stars: Option<f32>,
+}
+
+impl Chosen {
+    /// The folder matters because the same beatmap can be in two of them.
+    fn is_picked(&self, map: &Beatmap) -> bool {
+        let identity = |m: &Beatmap| (m.md5.clone(), m.folder.clone(), m.file.clone());
+        identity(&self.picked) == identity(map)
+    }
 }
 
 enum Status {
@@ -159,7 +172,7 @@ impl TrainerView {
                 let library = this.store.read(cx).library.clone();
                 if let (MapListEvent::Selected, [ix]) = (event, &selected[..]) {
                     let map = &library.maps[*ix];
-                    let is_open = |c: &Chosen| c.map.md5 == map.md5;
+                    let is_open = |c: &Chosen| c.picked.md5 == map.md5;
                     if !this.chosen.as_ref().is_some_and(is_open) {
                         // What osu! has is older than this choice, even if it
                         // was not seen yet.
@@ -423,19 +436,24 @@ impl TrainerView {
 
     fn show(&mut self, map: Beatmap, window: &mut Window, cx: &mut Context<Self>) {
         let md5 = map.md5.clone();
-        // Choosing it again would lose the changes made to it. The folder
-        // matters because the same beatmap can be in two of them.
-        let is_open = |c: &Chosen| {
-            (&c.map.md5, &c.map.folder, &c.map.file) == (&map.md5, &map.folder, &map.file)
-        };
-        if !self.chosen.as_ref().is_some_and(is_open) {
+        // Choosing it again would lose the changes made to it.
+        if !self.chosen.as_ref().is_some_and(|c| c.is_picked(&map)) {
             self.choose(map, window, cx);
         }
         self.list.update(cx, |list, cx| list.reveal(&md5, cx));
     }
 
-    fn choose(&mut self, map: Beatmap, window: &mut Window, cx: &mut Context<Self>) {
+    fn choose(&mut self, picked: Beatmap, window: &mut Window, cx: &mut Context<Self>) {
         self.open_task = None;
+        let library = self.store.read(cx).library.clone();
+        let made = library.original_of(&picked);
+        let original_gone = made.is_none()
+            && picked.made_here
+            && made_difficulty::recipe(&picked.difficulty).is_some();
+        let (map, recipe) = match made {
+            Some((original, recipe)) => (original.clone(), Some(recipe)),
+            None => (picked.clone(), None),
+        };
         let original = Difficulty {
             ar: map.ar,
             od: map.od,
@@ -445,19 +463,25 @@ impl TrainerView {
         // Some files have more than osu! allows.
         .limited(3);
         let unchanged = Changes::none(original, map.mode);
-        let path = self.store.read(cx).library.map_path(&map);
+        let start = match &recipe {
+            Some(recipe) => recipe.changes(original, map.mode),
+            None => unchanged,
+        };
+        let path = library.map_path(&map);
         self.cover.set(Some(path.clone()));
         self.store
             .update(cx, |store, cx| store.look_at(path.clone(), cx));
         self.status = None;
         self.chosen = Some(Chosen {
             map,
+            picked,
+            original_gone,
             original,
             file: None,
             original_stars: None,
             new_stars: None,
         });
-        self.set_changes(unchanged, window, cx);
+        self.set_changes(start, window, cx);
 
         self.stars_task = Some(cx.spawn(async move |this, cx| {
             let loaded = cx
@@ -580,9 +604,31 @@ impl TrainerView {
         (!changes.is_empty()).then(|| format!("{} ({changes})", chosen.map.difficulty))
     }
 
+    /// The name of the difficulty to create. `None` when there is nothing to
+    /// create: no changes, or the ones of the difficulty that was picked.
+    fn new_version(&self, chosen: &Chosen) -> Option<String> {
+        self.version(chosen)
+            .filter(|name| *name != chosen.picked.difficulty)
+    }
+
+    /// What the footer says while there is nothing to report.
+    fn footer_note(&self, chosen: &Chosen) -> String {
+        if let Some(name) = self.new_version(chosen) {
+            return format!("Will create [{name}]. The original beatmap stays the same.");
+        }
+        let note = if self.version(chosen).is_some() {
+            "This is the difficulty you opened. Change a value to create another one."
+        } else if chosen.original_gone {
+            "The original of this difficulty is gone, so changes start from this one."
+        } else {
+            "Change a value to create a new difficulty."
+        };
+        note.to_owned()
+    }
+
     fn create(&mut self, cx: &mut Context<Self>) {
         let Some(chosen) = &self.chosen else { return };
-        let (Some(file), Some(version)) = (&chosen.file, self.version(chosen)) else {
+        let (Some(file), Some(version)) = (&chosen.file, self.new_version(chosen)) else {
             return;
         };
         if self.create_task.is_some() {
@@ -905,42 +951,35 @@ impl TrainerView {
     }
 
     fn render_footer(&self, chosen: &Chosen, cx: &mut Context<Self>) -> impl IntoElement {
-        let version = self.version(chosen);
         let creating = self.create_task.is_some();
-        let ready = version.is_some() && chosen.file.is_some() && !creating;
+        let ready = self.new_version(chosen).is_some() && chosen.file.is_some() && !creating;
         let theme = cx.theme();
-        let message =
-            match (&self.status, version) {
-                (Some(Status::Created(message)), _) => h_flex()
-                    .gap_2()
-                    .child(
-                        icon("check")
-                            .size_4()
-                            .flex_shrink_0()
-                            .text_color(theme.primary),
-                    )
-                    .child(div().flex_1().min_w_0().child(message.clone())),
-                (Some(Status::Failed(error)), _) => h_flex()
-                    .gap_2()
-                    .child(
-                        icon("triangle-alert")
-                            .size_4()
-                            .flex_shrink_0()
-                            .text_color(theme.danger),
-                    )
-                    .child(div().flex_1().min_w_0().child(error.clone())),
-                _ if creating => h_flex()
-                    .text_color(theme.muted_foreground)
-                    .child("Creating the difficulty. A new song takes a few seconds…"),
-                (None, Some(name)) => h_flex().text_color(theme.muted_foreground).child(
-                    div().flex_1().min_w_0().child(format!(
-                        "Will create [{name}]. The original beatmap stays the same."
-                    )),
-                ),
-                (None, None) => h_flex()
-                    .text_color(theme.muted_foreground)
-                    .child("Change a value to create a new difficulty."),
-            };
+        let message = match &self.status {
+            Some(Status::Created(message)) => h_flex()
+                .gap_2()
+                .child(
+                    icon("check")
+                        .size_4()
+                        .flex_shrink_0()
+                        .text_color(theme.primary),
+                )
+                .child(div().flex_1().min_w_0().child(message.clone())),
+            Some(Status::Failed(error)) => h_flex()
+                .gap_2()
+                .child(
+                    icon("triangle-alert")
+                        .size_4()
+                        .flex_shrink_0()
+                        .text_color(theme.danger),
+                )
+                .child(div().flex_1().min_w_0().child(error.clone())),
+            _ if creating => h_flex()
+                .text_color(theme.muted_foreground)
+                .child("Creating the difficulty. A new song takes a few seconds…"),
+            None => h_flex()
+                .text_color(theme.muted_foreground)
+                .child(div().flex_1().min_w_0().child(self.footer_note(chosen))),
+        };
         h_flex()
             .flex_shrink_0()
             .px_5()
@@ -1149,15 +1188,35 @@ mod tests {
         &'a mut VisualTestContext,
     ) {
         let maps = ["a", "b"].map(|name| Beatmap {
-            md5: name.into(),
             title: name.into(),
+            ar: 9.0,
+            ..map(name)
+        });
+        trainer_with(maps.into(), osu, cx)
+    }
+
+    /// A beatmap whose md5 and file are called `name`.
+    fn map(name: &str) -> Beatmap {
+        Beatmap {
+            md5: name.into(),
             folder: "folder".into(),
             file: format!("{name}.osu"),
-            ar: 9.0,
             ..Default::default()
-        });
+        }
+    }
+
+    /// The Trainer open, with these beatmaps in the database.
+    fn trainer_with<'a>(
+        maps: Vec<Beatmap>,
+        osu: &FakeOsu,
+        cx: &'a mut TestAppContext,
+    ) -> (
+        Entity<Store>,
+        Entity<TrainerView>,
+        &'a mut VisualTestContext,
+    ) {
         let mut store = osu.store();
-        let mut library = Library::with_maps(maps.into());
+        let mut library = Library::with_maps(maps);
         library.songs_dir = osu.0.join("Songs");
         store.library = Arc::new(library);
         cx.update(gpui_kit::init);
@@ -1410,6 +1469,122 @@ mod tests {
         }
         let new = std::fs::read_to_string(folder.join("a [(mirror V)].osu")).unwrap();
         assert!(new.contains("100,334,1000,1,0"));
+    }
+
+    /// `Hard`, and the difficulty the app made from it at 0.9x.
+    fn hard_and_made() -> [Beatmap; 2] {
+        let hard = Beatmap {
+            difficulty: "Hard".into(),
+            ar: 10.0,
+            od: 10.0,
+            ..map("hard")
+        };
+        let made = Beatmap {
+            difficulty: "Hard (0.9x AR9.7 OD9.6)".into(),
+            ar: 9.7,
+            od: 9.6,
+            made_here: true,
+            ..map("made")
+        };
+        [hard, made]
+    }
+
+    fn footer(view: &Entity<TrainerView>, cx: &mut VisualTestContext) -> String {
+        view.update(cx, |view, _| {
+            view.footer_note(view.chosen.as_ref().unwrap())
+        })
+    }
+
+    #[gpui_kit::test]
+    fn a_made_difficulty_opens_as_its_original(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("trainer-made");
+        let (_, view, cx) = trainer_with(hard_and_made().into(), &osu, cx);
+        see(&view, picked("made"), cx);
+        view.update(cx, |view, cx| {
+            let chosen = view.chosen.as_ref().unwrap();
+            assert_eq!(chosen.map.difficulty, "Hard");
+            assert_eq!(chosen.original.ar, 10.0);
+            let changes = view.changes;
+            assert_eq!(changes.rate, 0.9);
+            assert_eq!((changes.difficulty.ar, changes.difficulty.od), (9.7, 9.6));
+            assert_eq!(view.list.read(cx).selected_md5s(cx), ["made"]);
+            assert_eq!(view.new_version(view.chosen.as_ref().unwrap()), None);
+        });
+        assert_eq!(
+            footer(&view, cx),
+            "This is the difficulty you opened. Change a value to create another one."
+        );
+
+        // Choosing the same one again keeps the changes.
+        view.update_in(cx, |view, window, cx| {
+            view.set_rate(0.8, window, cx);
+            let [_, made] = hard_and_made();
+            view.show(made, window, cx);
+            let version = view.new_version(view.chosen.as_ref().unwrap()).unwrap();
+            assert!(version.starts_with("Hard (0.8x "), "{version}");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn without_its_original_a_made_difficulty_opens_itself(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("trainer-made-alone");
+        let [_, made] = hard_and_made();
+        let (_, view, cx) = trainer_with(vec![made], &osu, cx);
+        see(&view, picked("made"), cx);
+        view.update(cx, |view, _| {
+            let chosen = view.chosen.as_ref().unwrap();
+            assert_eq!(chosen.map.difficulty, "Hard (0.9x AR9.7 OD9.6)");
+            assert_eq!(view.changes, Changes::none(chosen.original, 0));
+        });
+        assert_eq!(
+            footer(&view, cx),
+            "The original of this difficulty is gone, so changes start from this one."
+        );
+    }
+
+    #[gpui_kit::test]
+    fn what_was_just_created_opens_as_its_original(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("trainer-made-new");
+        let folder = osu.0.join("Songs").join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        let source = "osu file format v14\n\n[Metadata]\nTitle:a\nVersion:Hard\n\n\
+                      [Difficulty]\nOverallDifficulty:8\n\n[HitObjects]\n100,50,1000,1,0\n";
+        std::fs::write(folder.join("hard.osu"), source).unwrap();
+        let hard = Beatmap {
+            difficulty: "Hard".into(),
+            ar: 8.0,
+            od: 8.0,
+            cs: 5.0,
+            hp: 5.0,
+            ..map("hard")
+        };
+        let (_, view, cx) = trainer_with(vec![hard], &osu, cx);
+        see(&view, picked("hard"), cx);
+        view.update(cx, |view, cx| {
+            view.changes.mirror = Mirror::Vertical;
+            view.create(cx);
+        });
+        cx.run_until_parked();
+
+        let file = "hard [Hard (mirror V)].osu";
+        let bytes = std::fs::read(folder.join(file)).unwrap();
+        let new = crate::osu::beatmap_file::describe(&bytes, "folder", file).unwrap();
+        see(
+            &view,
+            Live::SongSelect(Some(Picked {
+                md5: new.md5,
+                folder: "folder".into(),
+                file: file.into(),
+            })),
+            cx,
+        );
+        wait(cx);
+        view.update(cx, |view, _| {
+            let chosen = view.chosen.as_ref().unwrap();
+            assert_eq!(chosen.map.difficulty, "Hard");
+            assert_eq!(view.changes.mirror, Mirror::Vertical);
+            assert_eq!(view.new_version(chosen), None);
+        });
     }
 
     fn leftover(name: &str, bytes: u64) -> Leftover {

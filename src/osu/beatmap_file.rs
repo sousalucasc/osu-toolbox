@@ -469,6 +469,7 @@ pub fn describe(bytes: &[u8], folder: &str, file: &str) -> io::Result<Beatmap> {
         length_secs: (length_ms / 1000.0) as u32,
         map_id: field("BeatmapID").parse().unwrap_or(0),
         set_id: field("BeatmapSetID").parse().unwrap_or(-1),
+        made_here: field("Tags").split_whitespace().any(|tag| tag == TAG),
         ..Default::default()
     })
 }
@@ -513,6 +514,13 @@ mod tests {
             ("45 Song", "song.osu")
         );
         assert_eq!((map.md5.len(), map.length_secs), (32, 1));
+        assert!(!map.made_here);
+        let made = retune(MAP, &changed(), "Insane (AR9.5)");
+        assert!(
+            describe(made.as_bytes(), "45 Song", "made.osu")
+                .unwrap()
+                .made_here
+        );
     }
 
     #[test]

@@ -8,6 +8,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use crate::platform;
+use crate::settings;
 use crate::store::{NoticeAction, NoticeKind, Store, StoreEvent};
 use crate::ui::art::{Art, Size};
 use crate::ui::cleaner::CleanerView;
@@ -18,6 +19,7 @@ use crate::ui::downloads::DownloadsView;
 use crate::ui::map_list::MapList;
 use crate::ui::motion::{self, Tween};
 use crate::ui::skins::SkinsView;
+use crate::ui::split;
 use crate::ui::trainer::TrainerView;
 use crate::ui::{self, icon, slant, thousands};
 use crate::update::{self, SharedReleases};
@@ -131,6 +133,7 @@ pub struct Toolbox {
 impl Toolbox {
     pub fn new(releases: SharedReleases, window: &mut Window, cx: &mut Context<Self>) -> Self {
         motion::init(cx);
+        split::init(settings::settings_file(), cx);
         let store = cx.new(Store::new);
         let art = cx.new(|_| Art::default());
         let home = cx.focus_handle();
@@ -674,7 +677,7 @@ impl Render for Toolbox {
                         div()
                             .flex_1()
                             .min_h_0()
-                            .px_2()
+                            .px(px(split::SCREEN_PADDING))
                             .pb_2()
                             .pt(px(8.0 + 10.0 * (1.0 - enter)))
                             .opacity(enter)

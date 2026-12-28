@@ -11,6 +11,8 @@ pub mod map_list;
 pub mod motion;
 mod skin_preview;
 pub mod skins;
+#[expect(dead_code, reason = "used by the screens in the next change")]
+pub mod split;
 pub mod trainer;
 
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Icon, Theme, ThemeMode};

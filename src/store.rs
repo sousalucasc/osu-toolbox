@@ -10,6 +10,7 @@ use crate::links::MapLink;
 use crate::osu::cleaner::gone;
 use crate::osu::collection_db::{self, Collection, Database, SaveError};
 use crate::osu::install;
+use crate::osu::made_difficulty::{self, Recipe};
 use crate::osu::osu_db::{self, Beatmap};
 use crate::osu::skin::{self, Skin};
 use crate::platform;
@@ -112,6 +113,24 @@ impl Library {
         self.by_md5.get(md5).copied()
     }
 
+    /// The difficulty that `map` was made from by this app, and how.
+    pub fn original_of(&self, map: &Beatmap) -> Option<(&Beatmap, Recipe)> {
+        // Asked first: few are, and looking for the original takes longer.
+        if !map.made_here {
+            return None;
+        }
+        let recipe = made_difficulty::recipe(&map.difficulty)?;
+        let is_original = |other: &&Beatmap| {
+            other.difficulty == recipe.original
+                && other.folder.trim() == map.folder.trim()
+                // A pack can have the same difficulty name for many songs.
+                && other.title == map.title
+                && other.creator == map.creator
+        };
+        let original = self.maps.iter().find(is_original)?;
+        Some((original, recipe))
+    }
+
     /// The beatmaps of a collection that are not on this PC.
     pub fn missing_md5s<'a>(&'a self, c: &'a Collection) -> impl Iterator<Item = &'a String> {
         c.beatmap_md5s
@@ -204,10 +223,11 @@ pub enum NoticeKind {
 
 impl Notice {
     /// Whether it stays until read or replaced, instead of hiding by itself.
-    /// Problems and progress do, and so does anything with a button to press.
+    /// Problems and progress do, and so does anything with a button to press,
+    /// Undo included.
     pub fn stays_until_read(&self) -> bool {
         match self.kind {
-            NoticeKind::Info => self.action.is_some(),
+            NoticeKind::Info => self.action.is_some() || self.can_undo,
             NoticeKind::Progress | NoticeKind::Error => true,
         }
     }
@@ -568,6 +588,23 @@ pub mod tests {
         }
     }
 
+    #[test]
+    fn the_original_is_of_the_same_song_in_a_pack() {
+        let map = |title: &str, difficulty: &str| Beatmap {
+            title: title.into(),
+            difficulty: difficulty.into(),
+            folder: "1 Pack".into(),
+            made_here: difficulty.contains('('),
+            ..Default::default()
+        };
+        let osu = FakeOsu::new("pack");
+        let mut library = Library::load_from(osu.0.clone(), osu.0.join("data"));
+        library.maps = Arc::new(vec![map("One", "Hard"), map("Two", "Hard")]);
+        let original = |made: Beatmap| library.original_of(&made).map(|(m, _)| m.title.clone());
+        assert_eq!(original(map("Two", "Hard (0.9x)")), Some("Two".into()));
+        assert_eq!(original(map("Three", "Hard (0.9x)")), None);
+    }
+
     #[gpui_kit::test]
     fn edits_are_saved_and_undone(cx: &mut TestAppContext) {
         let osu = FakeOsu::new("edit");
@@ -689,6 +726,9 @@ pub mod tests {
             store.show_progress("Working", cx);
             assert!(store.notice.as_ref().unwrap().stays_until_read());
             store.show_error("Broke", None, cx);
+            assert!(store.notice.as_ref().unwrap().stays_until_read());
+            store.show_info("Saved", None, cx);
+            store.allow_undo_of_notice();
             assert!(store.notice.as_ref().unwrap().stays_until_read());
         });
     }

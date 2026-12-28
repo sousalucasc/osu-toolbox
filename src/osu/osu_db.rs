@@ -3,6 +3,7 @@
 use std::io;
 use std::path::Path;
 
+use super::beatmap_file::has_tag;
 use super::reader::{invalid, Reader};
 
 /// Older versions of the file stored some fields differently.
@@ -29,6 +30,8 @@ pub struct Beatmap {
     pub length_secs: u32,
     pub map_id: i32,
     pub set_id: i32,
+    /// Whether this app created it, going by the tags.
+    pub made_here: bool,
     /// Everything in lowercase, for the search.
     pub search: String,
 }
@@ -113,6 +116,7 @@ fn beatmap(r: &mut Reader) -> io::Result<Beatmap> {
         length_secs: u32::try_from(length_ms).unwrap_or(0) / 1000,
         map_id,
         set_id,
+        made_here: has_tag(&tags),
         search,
     })
 }
@@ -197,6 +201,43 @@ mod tests {
         data.push(0x0c);
         data.extend(5.25f32.to_le_bytes());
         assert_eq!(nomod_stars(&mut Reader::new(&data)).unwrap(), 5.25);
+    }
+
+    fn string(out: &mut Vec<u8>, text: &str) {
+        out.extend([0x0b, text.len() as u8]);
+        out.extend(text.as_bytes());
+    }
+
+    /// An `osu!.db` with one beatmap for each of the `tags`.
+    fn database(tags: &[&str]) -> Vec<u8> {
+        let mut out = OLDEST_SUPPORTED.to_le_bytes().to_vec();
+        out.extend([0; 4 + 1 + 8]);
+        string(&mut out, "player");
+        out.extend((tags.len() as i32).to_le_bytes());
+        for tags in tags {
+            for text in ["a", "a", "t", "t", "c", "Hard", "a.ogg", "md5", "a.osu"] {
+                string(&mut out, text);
+            }
+            // Up to the BPM points: no stars and none of those.
+            out.extend([0; 1 + 2 * 3 + 8 + 4 * 4 + 8 + 4 * 4 + 4 + 4 + 4 + 4]);
+            out.extend([0; 4 + 4 + 4 + 4 + 2 + 4 + 1]);
+            string(&mut out, "source");
+            string(&mut out, tags);
+            out.extend([0; 2]);
+            string(&mut out, "font");
+            out.extend([0; 1 + 8 + 1]);
+            string(&mut out, "folder");
+            out.extend([0; 8 + 5 + 4 + 1]);
+        }
+        out
+    }
+
+    #[test]
+    fn knows_what_this_app_made_by_its_tag() {
+        let tags = ["stream osu-toolbox", "osu-toolbox-fan", ""];
+        let maps = parse(&database(&tags)).unwrap();
+        let made = maps.iter().map(|m| m.made_here).collect::<Vec<_>>();
+        assert_eq!(made, [true, false, false]);
     }
 
     /// Checks the real install: `cargo test -- --ignored`.

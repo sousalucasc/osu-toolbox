@@ -135,6 +135,9 @@ mod tests {
     /// copy of the open file for a short while.
     const SPAWN_ATTEMPTS: u32 = 20;
 
+    /// How many times to look for a program that has ended, 50 ms apart.
+    const GONE_CHECKS: u32 = 100;
+
     fn spawn_retrying_when_busy(command: &mut Command) -> Child {
         for _ in 1..SPAWN_ATTEMPTS {
             match command.spawn() {
@@ -157,6 +160,17 @@ mod tests {
     fn kill_and_wait(child: &mut Child) {
         child.kill().unwrap();
         child.wait().unwrap();
+    }
+
+    /// Windows can still list a program for a moment after it ended.
+    fn wait_until_gone(pid: u32) -> bool {
+        for _ in 0..GONE_CHECKS {
+            if !listed_as_osu(pid) && !is_alive(pid) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
     }
 
     fn listed_as_osu(pid: u32) -> bool {
@@ -186,7 +200,6 @@ mod tests {
         let pid = child.id();
         kill_and_wait(&mut child);
 
-        assert!(!listed_as_osu(pid));
-        assert!(!is_alive(pid));
+        assert!(wait_until_gone(pid));
     }
 }

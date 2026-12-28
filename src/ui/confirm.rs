@@ -1,16 +1,17 @@
-//! The question before anything is deleted. It darkens the whole window, says
-//! in capitals what will happen, and its button has to be held down.
+//! The question before anything is deleted. It darkens the whole window, asks
+//! what is about to happen, and its button has to be held down.
 
 use std::time::{Duration, Instant};
 
+use gpui_kit::base::FocusTrapElement;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::hold_sound::{self, Hold};
-use super::icon;
 use super::motion::{self, Tween};
+use super::{clipped, icon};
 use crate::preview::sounds::{effect_volume, Speakers};
 use crate::store::Store;
 
@@ -23,8 +24,8 @@ type Run = Box<dyn FnOnce(&mut Window, &mut App)>;
 
 /// What is about to be deleted.
 pub struct Request {
-    /// Shown in capitals.
-    pub warning: String,
+    /// The question at the top.
+    pub title: String,
     pub message: String,
     /// What is in it, with the size or number of each.
     pub rows: Vec<(String, String)>,
@@ -70,31 +71,40 @@ pub struct Confirm {
     dim: Tween,
     speakers: Option<Speakers>,
     speakers_task: Option<Task<()>>,
+    /// The whole question, which the keyboard can't leave.
     focus: FocusHandle,
+    hold_button: FocusHandle,
     /// What had the keyboard before.
     previous_focus: Option<FocusHandle>,
     _activation: Subscription,
+    _hold_button_blur: Subscription,
 }
 
 impl Confirm {
     /// Creates it and makes [`ask`] use it.
     pub fn shared(store: Entity<Store>, window: &mut Window, cx: &mut App) -> Entity<Self> {
-        let confirm = cx.new(|cx| Self {
-            store,
-            request: None,
-            holding: None,
-            letting_go: Tween::at(0.0),
-            dim: Tween::at(0.0),
-            speakers: None,
-            speakers_task: None,
-            focus: cx.focus_handle(),
-            previous_focus: None,
-            // The release may go to another window and never be seen here.
-            _activation: cx.observe_window_activation(window, |this: &mut Self, window, cx| {
-                if !window.is_window_active() {
-                    this.let_go(cx);
-                }
-            }),
+        let confirm = cx.new(|cx: &mut Context<Self>| {
+            let hold_button = cx.focus_handle().tab_stop(true);
+            let hold_button_blur = cx.on_blur(&hold_button, window, |this, _, cx| this.let_go(cx));
+            Self {
+                store,
+                request: None,
+                holding: None,
+                letting_go: Tween::at(0.0),
+                dim: Tween::at(0.0),
+                speakers: None,
+                speakers_task: None,
+                focus: cx.focus_handle(),
+                hold_button,
+                _hold_button_blur: hold_button_blur,
+                previous_focus: None,
+                // The release may go to another window and never be seen here.
+                _activation: cx.observe_window_activation(window, |this: &mut Self, window, cx| {
+                    if !window.is_window_active() {
+                        this.let_go(cx);
+                    }
+                }),
+            }
         });
         cx.set_global(Shared(confirm.clone()));
         confirm
@@ -112,7 +122,7 @@ impl Confirm {
         self.holding = None;
         self.letting_go = Tween::at(0.0);
         self.dim.go(1.0, motion::FAST);
-        self.focus.focus(window, cx);
+        self.hold_button.focus(window, cx);
         self.open_speakers(cx);
         cx.notify();
     }
@@ -173,7 +183,7 @@ impl Confirm {
 
     fn let_go(&mut self, cx: &mut Context<Self>) {
         if self.holding.is_some() {
-            self.letting_go = Tween::between(self.progress(), 0.0, motion::SMOOTH);
+            self.letting_go = Tween::between(self.progress(), 0.0, motion::FAST);
             self.holding = None;
             cx.notify();
         }
@@ -214,8 +224,11 @@ impl Confirm {
             "escape" => {
                 self.close(window, cx);
             }
-            // A key still down from before must not start it.
-            "space" | "enter" if !event.is_held => self.hold(HeldBy::Key, window, cx),
+            // On Cancel these keys cancel. A key still down from before must
+            // not start it.
+            "space" | "enter" if !event.is_held && self.hold_button.is_focused(window) => {
+                self.hold(HeldBy::Key, window, cx)
+            }
             _ => {}
         }
         cx.stop_propagation();
@@ -225,12 +238,15 @@ impl Confirm {
         let progress = self.progress();
         let held = self.holding.is_some();
         let theme = cx.theme();
+        let ring = theme.ring;
+        let hover = theme.secondary_hover;
         let label = match held {
             true => "Keep holding…".to_owned(),
             false => format!("Hold to {action}"),
         };
         h_flex()
             .id("hold-to-delete")
+            .track_focus(&self.hold_button)
             .debug_selector(|| "hold-to-delete".into())
             .role(Role::Button)
             .aria_label(format!("Hold to {action}"))
@@ -241,10 +257,11 @@ impl Confirm {
             .overflow_hidden()
             .rounded(theme.radius)
             .border_1()
-            .border_color(theme.danger)
-            .bg(theme.danger.opacity(0.16))
+            .border_color(theme.input)
+            .bg(theme.secondary)
+            .focus_visible(move |s| s.border_color(ring))
             .cursor_pointer()
-            .when(!held, |el| el.hover(|s| s.bg(theme.danger.opacity(0.26))))
+            .when(!held, |el| el.hover(move |s| s.bg(hover)))
             .child(
                 div()
                     .absolute()
@@ -253,14 +270,18 @@ impl Confirm {
                     .bottom_0()
                     .w(relative(progress))
                     // Dark enough for the label to be read over it.
-                    .bg(hsla(0.0, 0.72, 0.47, 1.0)),
+                    .bg(theme.popover.blend(theme.danger.opacity(0.34)))
+                    // A bright edge leads the fill, once there is some.
+                    .when(progress > 0.0, |el| {
+                        el.border_r_2().border_color(theme.danger)
+                    }),
             )
             .child(
                 h_flex()
                     .relative()
                     .gap_2()
                     .font_weight(FontWeight::BOLD)
-                    .child(icon("trash").size_4())
+                    .child(icon("trash").size_4().text_color(theme.danger))
                     .child(label),
             )
             .on_mouse_down(
@@ -286,22 +307,26 @@ impl Confirm {
         let button = self.render_button(&request.action, cx).into_any_element();
         let theme = cx.theme();
         let muted = theme.muted_foreground;
-        let rows = request.rows.iter().map(|(what, how_much)| {
-            h_flex()
-                .gap_3()
-                .py_1()
-                .child(div().flex_1().min_w_0().truncate().child(what.clone()))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_color(muted)
-                        .child(how_much.clone()),
-                )
-        });
+        let rows = request
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(row, (what, how_much))| {
+                h_flex()
+                    .gap_3()
+                    .py_1()
+                    .child(clipped(("row", row), what.clone()).flex_1())
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(muted)
+                            .child(how_much.clone()),
+                    )
+            });
         v_flex()
             .id("confirm")
             .role(Role::AlertDialog)
-            .aria_label(request.warning.to_uppercase())
+            .aria_label(request.title.clone())
             .occlude()
             .w(px(480.))
             .p_6()
@@ -309,7 +334,7 @@ impl Confirm {
             .rounded(px(14.))
             .bg(theme.popover)
             .border_1()
-            .border_color(theme.danger.opacity(0.35 + 0.65 * self.progress()))
+            .border_color(theme.border)
             .shadow_lg()
             .mt(px(16.0 * (1.0 - dim)))
             .child(
@@ -327,8 +352,7 @@ impl Confirm {
                             .min_w_0()
                             .text_lg()
                             .font_weight(FontWeight::BOLD)
-                            .text_color(theme.danger)
-                            .child(request.warning.to_uppercase()),
+                            .child(request.title.clone()),
                     ),
             )
             .child(div().child(request.message.clone()))
@@ -373,23 +397,25 @@ impl Render for Confirm {
             .as_ref()
             .map(|request| self.render_card(request, dim, cx).into_any_element());
         self.request = request;
-        let open = self.is_open();
-        h_flex()
+        let overlay = h_flex()
             .absolute()
             .inset_0()
             .justify_center()
             .when(dim > 0.0, |el| el.bg(black().opacity(0.78 * dim)))
-            .when(open, |el| {
-                el.occlude()
-                    .track_focus(&self.focus)
-                    .on_key_down(cx.listener(Self::key_down))
-                    .on_key_up(cx.listener(|this, event: &KeyUpEvent, _, cx| {
-                        if matches!(event.keystroke.key.as_str(), "space" | "enter") {
-                            this.let_go_of(HeldBy::Key, cx);
-                        }
-                    }))
-            })
-            .children(card)
+            .children(card);
+        if !self.is_open() {
+            return overlay.into_any_element();
+        }
+        overlay
+            .occlude()
+            .on_key_down(cx.listener(Self::key_down))
+            .on_key_up(cx.listener(|this, event: &KeyUpEvent, _, cx| {
+                if matches!(event.keystroke.key.as_str(), "space" | "enter") {
+                    this.let_go_of(HeldBy::Key, cx);
+                }
+            }))
+            .focus_trap("confirm-overlay", &self.focus)
+            .into_any_element()
     }
 }
 
@@ -400,9 +426,11 @@ mod tests {
     use std::rc::Rc;
     use std::time::Duration;
 
+    use gpui_kit::base::Root;
+    use gpui_kit::component::button::Button;
     use gpui_kit::{
-        AppContext, Entity, KeyDownEvent, Keystroke, Modifiers, MouseButton, TestAppContext,
-        VisualTestContext,
+        AppContext, Entity, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton,
+        TestAppContext, VisualTestContext,
     };
 
     use super::{ask, Confirm, Request, HOLD_TIME};
@@ -417,16 +445,21 @@ mod tests {
         let store = osu.store();
         let store = cx.new(|_| store);
         let mut confirm = None;
+        // Under a Root, as in the app: it is what moves the focus on Tab.
         let (_, cx) = cx.add_window_view(|window, cx| {
             let shared = Confirm::shared(store, window, cx);
             confirm = Some(shared.clone());
-            Holder(shared)
+            let holder = cx.new(|_| Holder(shared));
+            Root::new(holder, window, cx)
         });
+        // As when someone is using it: only an active window reports a lost focus.
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
         let runs = Rc::new(Cell::new(0));
         let ran = runs.clone();
         cx.update(|window, cx| {
             let request = Request {
-                warning: "This deletes files".into(),
+                title: "Delete 2 files forever?".into(),
                 message: "Gone".into(),
                 rows: vec![("Videos".into(), "2 GB".into())],
                 action: "delete".into(),
@@ -447,13 +480,75 @@ mod tests {
             _: &mut gpui_kit::Context<Self>,
         ) -> impl gpui_kit::IntoElement {
             use gpui_kit::{ParentElement, Styled};
-            gpui_kit::div().size_full().child(self.0.clone())
+            // Something behind the question that Tab could wander off to.
+            let behind = Button::new("behind").label("Behind");
+            gpui_kit::div()
+                .size_full()
+                .child(behind)
+                .child(self.0.clone())
         }
     }
 
     fn wait(time: Duration, cx: &mut VisualTestContext) {
         cx.executor().advance_clock(time);
         cx.run_until_parked();
+    }
+
+    fn enter_down(is_held: bool) -> KeyDownEvent {
+        KeyDownEvent {
+            keystroke: Keystroke::parse("enter").unwrap(),
+            is_held,
+            prefer_character_input: false,
+        }
+    }
+
+    fn enter_up() -> KeyUpEvent {
+        KeyUpEvent {
+            keystroke: Keystroke::parse("enter").unwrap(),
+        }
+    }
+
+    fn is_open(confirm: &Entity<Confirm>, cx: &mut VisualTestContext) -> bool {
+        confirm.read_with(cx, |confirm, _| confirm.is_open())
+    }
+
+    fn has_the_focus(confirm: &Entity<Confirm>, cx: &mut VisualTestContext) -> bool {
+        cx.update(|window, cx| confirm.read(cx).focus.contains_focused(window, cx))
+    }
+
+    #[gpui_kit::test]
+    fn enter_on_cancel_cancels(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("confirm-cancel");
+        let (confirm, runs, cx) = asked(&osu, cx);
+        // From where the question opens, Tab reaches Cancel.
+        cx.simulate_keystrokes("tab");
+        cx.simulate_event(enter_down(false));
+        wait(HOLD_TIME, cx);
+        cx.simulate_event(enter_up());
+        cx.run_until_parked();
+        assert_eq!(runs.get(), 0);
+        assert!(!is_open(&confirm, cx));
+    }
+
+    #[gpui_kit::test]
+    fn tab_stays_inside_the_question(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("confirm-tab");
+        let (confirm, _, cx) = asked(&osu, cx);
+        for press in 1..=3 {
+            cx.simulate_keystrokes("tab");
+            assert!(has_the_focus(&confirm, cx), "Tab number {press}");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn losing_the_focus_stops_the_hold(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("confirm-blur");
+        let (confirm, runs, cx) = asked(&osu, cx);
+        cx.simulate_event(enter_down(false));
+        cx.simulate_keystrokes("tab");
+        wait(HOLD_TIME, cx);
+        assert_eq!(runs.get(), 0);
+        assert!(is_open(&confirm, cx));
     }
 
     #[gpui_kit::test]
@@ -508,15 +603,10 @@ mod tests {
     fn a_key_already_down_does_not_start_it(cx: &mut TestAppContext) {
         let osu = FakeOsu::new("confirm-key");
         let (_, runs, cx) = asked(&osu, cx);
-        let enter = |is_held| KeyDownEvent {
-            keystroke: Keystroke::parse("enter").unwrap(),
-            is_held,
-            prefer_character_input: false,
-        };
-        cx.simulate_event(enter(true));
+        cx.simulate_event(enter_down(true));
         wait(HOLD_TIME * 2, cx);
         assert_eq!(runs.get(), 0);
-        cx.simulate_event(enter(false));
+        cx.simulate_event(enter_down(false));
         wait(HOLD_TIME, cx);
         assert_eq!(runs.get(), 1);
     }

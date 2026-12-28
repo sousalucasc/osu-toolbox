@@ -1,16 +1,20 @@
 //! What the app remembers between launches.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::platform;
 
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     /// The osu! folder the player picked.
     pub osu_dir: Option<PathBuf>,
+    /// How wide the player made each side panel.
+    #[serde(deserialize_with = "numbers_only")]
+    pub panel_widths: BTreeMap<String, f32>,
 }
 
 impl Settings {
@@ -35,6 +39,20 @@ impl Settings {
     }
 }
 
+/// Skips what isn't a number, so an odd width never loses the other settings.
+fn numbers_only<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, f32>, D::Error> {
+    let saved = serde_json::Value::deserialize(deserializer)?;
+    let mut widths = BTreeMap::new();
+    for (panel, width) in saved.as_object().into_iter().flatten() {
+        if let Some(width) = width.as_f64() {
+            widths.insert(panel.clone(), width as f32);
+        }
+    }
+    Ok(widths)
+}
+
 /// Where the settings are kept.
 pub fn settings_file() -> PathBuf {
     platform::data_dir().join("settings.json")
@@ -50,9 +68,26 @@ mod tests {
         let file = dir.path().join("inside/settings.json");
         let settings = Settings {
             osu_dir: Some(PathBuf::from("/games/osu!")),
+            panel_widths: [("collections".to_owned(), 300.0)].into(),
         };
         settings.save_to(&file).unwrap();
         assert_eq!(Settings::load_from(&file), settings);
+    }
+
+    #[test]
+    fn settings_from_before_panel_widths_keep_the_folder() {
+        let settings: Settings = serde_json::from_str(r#"{"osu_dir": "/games/osu!"}"#).unwrap();
+        assert_eq!(settings.osu_dir, Some(PathBuf::from("/games/osu!")));
+    }
+
+    #[test]
+    fn nonsense_widths_keep_the_folder() {
+        for widths in [r#"{"collections": null, "skin-mix": "wide"}"#, "7"] {
+            let json = format!(r#"{{"osu_dir": "/games/osu!", "panel_widths": {widths}}}"#);
+            let settings: Settings = serde_json::from_str(&json).unwrap();
+            assert_eq!(settings.osu_dir, Some(PathBuf::from("/games/osu!")));
+            assert!(settings.panel_widths.is_empty(), "{widths}");
+        }
     }
 
     #[test]

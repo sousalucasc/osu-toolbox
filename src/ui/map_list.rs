@@ -14,13 +14,25 @@ use gpui_kit::*;
 
 use super::art::{Art, Size};
 use super::motion::{self, Tween};
-use super::{count, duration, empty, icon, number, panel, star_pill};
+use super::{
+    clipped, count, duration, empty, focus_home_after_pointer, icon, number, panel, star_pill,
+    tab_stop, RING_WIDTH,
+};
 use crate::filter::Filter;
 use crate::osu::collection_db::{combine, Combine};
 use crate::osu::osu_db::Beatmap;
 use crate::store::{Library, Store, StoreEvent};
 
 const ROW_HEIGHT: f32 = 54.0;
+/// Space between the panel and a row.
+const ROW_MARGIN: f32 = 8.0;
+const ROW_PADDING_LEFT: f32 = 12.0;
+const ROW_PADDING_RIGHT: f32 = 16.0;
+/// Space between two columns.
+const COLUMN_GAP: f32 = 12.0;
+const STARS_WIDTH: f32 = 62.0;
+/// Number columns hide before the title gets less than this.
+const TITLE_MIN_WIDTH: f32 = 200.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Column {
@@ -72,6 +84,48 @@ impl Column {
             Column::Length => a.length_secs.cmp(&b.length_secs),
         }
     }
+}
+
+/// Which number columns a list this wide shows. The one it is sorted by is
+/// never hidden, and neither is the length.
+fn columns_that_fit(list_width: f32, sorted: Column) -> Vec<Column> {
+    let mut columns = Column::NUMBERS.to_vec();
+    for hidden in [Column::Cs, Column::Od, Column::Ar, Column::Bpm] {
+        if title_width(list_width, &columns) >= TITLE_MIN_WIDTH {
+            break;
+        }
+        if hidden != sorted {
+            columns.retain(|column| *column != hidden);
+        }
+    }
+    columns
+}
+
+/// What is left for the title in a row with these number columns.
+fn title_width(list_width: f32, columns: &[Column]) -> f32 {
+    let around = 2.0 * ROW_MARGIN + ROW_PADDING_LEFT + ROW_PADDING_RIGHT;
+    let stars = STARS_WIDTH + COLUMN_GAP;
+    let numbers: f32 = columns
+        .iter()
+        .map(|column| f32::from(column.width()) + COLUMN_GAP)
+        .sum();
+    list_width - around - stars - numbers
+}
+
+/// What screen readers call a sort header: its name, and the order if the
+/// list is sorted by it.
+fn header_label(column: Column, sort: (Column, bool)) -> String {
+    let (sorted, descending) = sort;
+    if column != sorted {
+        return column.label().to_owned();
+    }
+    let order = match (column, descending) {
+        (Column::Title, false) => "A to Z",
+        (Column::Title, true) => "Z to A",
+        (_, true) => "high to low",
+        (_, false) => "low to high",
+    };
+    format!("{}, sorted from {order}", column.label())
 }
 
 /// Which beatmaps the list may show, before the search.
@@ -148,6 +202,8 @@ pub struct MapList {
     collections: Vec<usize>,
     scope: Scope,
     sort: (Column, bool),
+    /// How wide the list was painted last, which decides its columns.
+    width: f32,
     /// Indices of the visible beatmaps, already filtered and sorted.
     rows: Vec<usize>,
     marked: HashSet<usize>,
@@ -200,6 +256,7 @@ impl MapList {
             collections: Vec::new(),
             scope: Scope::default(),
             sort: (Column::Stars, true),
+            width: f32::INFINITY,
             rows: Vec::new(),
             marked: HashSet::new(),
             cursor: None,
@@ -297,6 +354,24 @@ impl MapList {
             cx.emit(MapListEvent::Selected);
         }
         cx.notify();
+    }
+
+    /// The number columns to show.
+    fn columns(&self) -> Vec<Column> {
+        if self.compact {
+            return Vec::new();
+        }
+        columns_that_fit(self.width, self.sort.0)
+    }
+
+    /// Takes the width the list was painted at, and draws it again if that
+    /// changes its columns.
+    fn set_width(&mut self, width: f32, cx: &mut Context<Self>) {
+        let before = self.columns();
+        self.width = width;
+        if self.columns() != before {
+            cx.notify();
+        }
     }
 
     fn sort_by(&mut self, column: Column, cx: &mut Context<Self>) {
@@ -402,40 +477,59 @@ impl MapList {
     }
 
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (current, descending) = self.sort;
-        let theme = cx.theme();
-        let (muted, foreground, accent) = (theme.muted_foreground, theme.foreground, theme.primary);
-        let column = |column: Column| {
-            h_flex()
-                .id(column.label())
-                .h_full()
-                .gap_1()
-                .cursor_pointer()
-                .hover(move |s| s.text_color(foreground))
-                .child(column.label())
-                .when(current == column, |el| {
-                    let arrow = if descending {
-                        "chevron-down"
-                    } else {
-                        "chevron-up"
-                    };
-                    el.text_color(accent).child(icon(arrow).size_3())
-                })
-                .on_click(cx.listener(move |this, _, _, cx| this.sort_by(column, cx)))
-        };
+        let columns: Vec<_> = self
+            .columns()
+            .into_iter()
+            .map(|column| {
+                self.render_sort_header(column, cx)
+                    .w(column.width() + RING_WIDTH * 2.0)
+                    .flex_shrink_0()
+            })
+            .collect();
+        let stars = self.render_sort_header(Column::Stars, cx);
+        let title = self.render_sort_header(Column::Title, cx);
         h_flex()
             .flex_shrink_0()
             .h(px(30.))
-            .pl_5()
-            .pr_6()
-            .gap_3()
+            .pl(px(ROW_MARGIN + ROW_PADDING_LEFT))
+            .pr(px(ROW_MARGIN + ROW_PADDING_RIGHT))
+            .gap(px(COLUMN_GAP))
             .text_xs()
-            .text_color(muted)
-            .child(column(Column::Stars).w(px(62.)))
-            .child(column(Column::Title).flex_1())
-            .when(!self.compact, |el| {
-                el.children(Column::NUMBERS.map(|c| column(c).w(c.width()).flex_shrink_0()))
+            .text_color(cx.theme().muted_foreground)
+            .child(stars.w(px(STARS_WIDTH) + RING_WIDTH * 2.0))
+            .child(title.flex_1())
+            .children(columns)
+    }
+
+    /// The name of a column, which sorts by it.
+    fn render_sort_header(&self, column: Column, cx: &mut Context<Self>) -> Stateful<Div> {
+        let (current, descending) = self.sort;
+        let theme = cx.theme();
+        let (foreground, accent) = (theme.foreground, theme.primary);
+        tab_stop(h_flex().id(column.label()), cx)
+            .debug_selector(move || format!("sort-{}", column.label()))
+            .role(Role::Button)
+            .aria_label(header_label(column, self.sort))
+            // The room of the ring is taken back, so that the name stays in
+            // line with the values below.
+            .mx(-RING_WIDTH)
+            .h_full()
+            .gap_1()
+            .cursor_pointer()
+            .hover(move |s| s.text_color(foreground))
+            .child(column.label())
+            .when(current == column, |el| {
+                let arrow = if descending {
+                    "chevron-down"
+                } else {
+                    "chevron-up"
+                };
+                el.text_color(accent).child(icon(arrow).size_3())
             })
+            .on_click(cx.listener(move |this, click, window, cx| {
+                focus_home_after_pointer(click, &this.home, window, cx);
+                this.sort_by(column, cx)
+            }))
     }
 
     fn render_row(&self, row: usize, window: &Window, cx: &mut Context<Self>) -> AnyElement {
@@ -461,9 +555,9 @@ impl MapList {
             .h(px(ROW_HEIGHT - 4.0))
             // Selected rows step forward.
             .ml(px(glow * 10.0))
-            .pl_3()
-            .pr_4()
-            .gap_3()
+            .pl(px(ROW_PADDING_LEFT))
+            .pr(px(ROW_PADDING_RIGHT))
+            .gap(px(COLUMN_GAP))
             .rounded(theme.radius)
             .overflow_hidden()
             .bg(surface)
@@ -506,20 +600,23 @@ impl MapList {
                     .rounded_l(theme.radius)
                     .bg(accent),
             )
-            .child(div().w(px(62.)).flex_shrink_0().child(star_pill(map.stars)))
-            .child(map_name(map, cx))
-            .when(!self.compact, |el| {
-                el.children(Column::NUMBERS.map(|column| {
-                    let value = match column {
-                        Column::Bpm => format!("{:.0}", map.bpm),
-                        Column::Ar => number(map.ar),
-                        Column::Od => number(map.od),
-                        Column::Cs => number(map.cs),
-                        _ => duration(map.length_secs),
-                    };
-                    div().w(column.width()).flex_shrink_0().child(value)
-                }))
-            })
+            .child(
+                div()
+                    .w(px(STARS_WIDTH))
+                    .flex_shrink_0()
+                    .child(star_pill(map.stars)),
+            )
+            .child(map_name(("map", ix), map, cx))
+            .children(self.columns().into_iter().map(|column| {
+                let value = match column {
+                    Column::Bpm => format!("{:.0}", map.bpm),
+                    Column::Ar => number(map.ar),
+                    Column::Od => number(map.od),
+                    Column::Cs => number(map.cs),
+                    _ => duration(map.length_secs),
+                };
+                div().w(column.width()).flex_shrink_0().child(value)
+            }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, _, _, cx| {
@@ -557,7 +654,7 @@ impl MapList {
         div()
             .w_full()
             .h(px(ROW_HEIGHT))
-            .px_2()
+            .px(px(ROW_MARGIN))
             .child(content)
             .into_any_element()
     }
@@ -590,23 +687,40 @@ impl MapList {
     }
 }
 
-/// Artist and title on top, difficulty and mapper below.
-pub fn map_name(map: &Beatmap, cx: &App) -> Div {
+/// Covers the list to learn how wide it is painted.
+fn watch_width(list: Entity<MapList>) -> impl IntoElement {
+    let measure = move |bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App| {
+        let width = f32::from(bounds.size.width);
+        if list.read(cx).width == width {
+            return;
+        }
+        // A redraw can't be asked for while drawing.
+        window.defer(cx, move |_, cx| {
+            list.update(cx, |list, cx| list.set_width(width, cx));
+        });
+    };
+    canvas(measure, |_, _, _, _| {})
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+}
+
+/// Title on top, difficulty and artist below. `id` tells it apart from the
+/// other names on screen.
+pub fn map_name(id: impl Into<ElementId>, map: &Beatmap, cx: &App) -> Div {
+    let id: ElementId = id.into();
     v_flex()
         .flex_1()
         .min_w_0()
+        .child(clipped((id.clone(), "title"), map.title.clone()).font_weight(FontWeight::MEDIUM))
         .child(
-            div()
-                .truncate()
-                .font_weight(FontWeight::MEDIUM)
-                .child(map.title.clone()),
-        )
-        .child(
-            div()
-                .truncate()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(format!("{} · {}", map.difficulty, map.artist)),
+            clipped(
+                (id, "difficulty"),
+                format!("{} · {}", map.difficulty, map.artist),
+            )
+            .text_xs()
+            .text_color(cx.theme().muted_foreground),
         )
 }
 
@@ -650,7 +764,9 @@ impl Render for MapList {
         };
         let muted = cx.theme().muted_foreground;
         panel(cx)
+            .relative()
             .size_full()
+            .child(watch_width(cx.entity()))
             .child(
                 div().flex_shrink_0().p_2().pb_0().child(
                     Input::new(&self.search)
@@ -669,9 +785,10 @@ mod tests {
     // Not `super::*`: it would replace #[test] with GPUI's own.
     use std::sync::Arc;
 
-    use gpui_kit::{AppContext, Modifiers, TestAppContext};
+    use gpui_kit::base::Root;
+    use gpui_kit::{px, size, AppContext, Modifiers, TestAppContext};
 
-    use super::{Art, MapList};
+    use super::{columns_that_fit, header_label, Art, Column, MapList};
     use crate::osu::osu_db::Beatmap;
     use crate::store::tests::FakeOsu;
     use crate::store::Library;
@@ -734,5 +851,56 @@ mod tests {
                 assert!(list.selected().is_empty());
             });
         });
+    }
+
+    #[test]
+    fn narrow_lists_hide_number_columns_to_keep_room_for_the_title() {
+        use Column::{Ar, Bpm, Cs, Length};
+        assert_eq!(columns_that_fit(1000.0, Column::Stars), Column::NUMBERS);
+        // The list in the window as it first opens.
+        assert_eq!(columns_that_fit(496.0, Column::Stars), [Bpm, Ar, Length]);
+        assert_eq!(columns_that_fit(200.0, Column::Stars), [Length]);
+        assert_eq!(columns_that_fit(200.0, Cs), [Cs, Length]);
+    }
+
+    #[test]
+    fn sort_headers_say_their_order() {
+        let stars = |descending| header_label(Column::Stars, (Column::Stars, descending));
+        assert_eq!(stars(true), "Stars, sorted from high to low");
+        assert_eq!(stars(false), "Stars, sorted from low to high");
+        let title = |descending| header_label(Column::Title, (Column::Title, descending));
+        assert_eq!(title(false), "Title, sorted from A to Z");
+        assert_eq!(title(true), "Title, sorted from Z to A");
+        assert_eq!(header_label(Column::Bpm, (Column::Stars, true)), "BPM");
+    }
+
+    #[gpui_kit::test]
+    fn the_drawn_list_follows_its_width_and_keeps_the_keyboard_at_home(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("list-width");
+        cx.update(gpui_kit::init);
+        let store = cx.new(|_| osu.store());
+        let art = cx.new(|_| Art::default());
+        let mut shown = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let home = cx.focus_handle();
+            let list = cx.new(|cx| MapList::new(store, art, home.clone(), false, window, cx));
+            shown = Some((list.clone(), home));
+            Root::new(list, window, cx)
+        });
+        let (list, home) = shown.unwrap();
+        cx.update(|window, _| window.activate_window());
+        cx.simulate_resize(size(px(1000.), px(600.)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("sort-CS").is_some());
+
+        cx.simulate_resize(size(px(496.), px(600.)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("sort-CS").is_none());
+        assert!(cx.debug_bounds("sort-AR").is_some());
+
+        let header = cx.debug_bounds("sort-AR").unwrap().center();
+        cx.simulate_click(header, Modifiers::default());
+        assert!(cx.update(|window, _| home.is_focused(window)));
+        assert_eq!(list.read_with(cx, |list, _| list.sort), (Column::Ar, true));
     }
 }

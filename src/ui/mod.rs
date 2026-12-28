@@ -2,6 +2,7 @@
 
 pub mod art;
 pub mod cleaner;
+pub mod clipped;
 pub mod collections;
 pub mod confirm;
 pub mod details;
@@ -11,7 +12,11 @@ pub mod map_list;
 pub mod motion;
 mod skin_preview;
 pub mod skins;
+pub mod split;
 pub mod trainer;
+mod trainer_locks;
+
+pub use clipped::clipped;
 
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Icon, Theme, ThemeMode};
 use gpui_kit::*;
@@ -41,7 +46,7 @@ pub fn apply_theme(hue: f32, cx: &mut App) {
         c.border = tone(0.12, 0.22);
         c.popover = tone(0.15, 0.13);
         c.popover_foreground = c.foreground;
-        c.input = tone(0.12, 0.28);
+        c.input = tone(0.12, 0.46);
         c.accent = raised_hover;
         c.accent_foreground = c.foreground;
         c.secondary = raised;
@@ -111,12 +116,41 @@ pub fn icon(name: &str) -> Icon {
     Icon::empty().path(format!("icons/{name}.svg"))
 }
 
+/// How thick the ring around a focused element is.
+pub const RING_WIDTH: Pixels = px(2.);
+
+/// Makes an element one that Tab reaches.
+pub fn tab_stop(element: Stateful<Div>, cx: &App) -> Stateful<Div> {
+    let ring = cx.theme().ring;
+    // The border is always there, so the ring moves nothing, and being inside
+    // the element it isn't cut off by a list.
+    element
+        .tab_index(0)
+        .border(RING_WIDTH)
+        .border_color(transparent_black())
+        .focus_visible(move |style| style.border_color(ring))
+}
+
+/// Gives the keyboard back to the screen after a click with the pointer. What
+/// was pressed from the keyboard keeps the focus.
+pub fn focus_home_after_pointer(
+    click: &ClickEvent,
+    home: &FocusHandle,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if !click.is_keyboard() {
+        home.focus(window, cx);
+    }
+}
+
 /// Top of a panel: what it is, a short note and its main action.
 pub fn panel_header(
     title: impl Into<SharedString>,
     note: impl Into<SharedString>,
     cx: &App,
 ) -> Div {
+    let title: SharedString = title.into();
     h_flex()
         .flex_shrink_0()
         .h(px(48.))
@@ -127,16 +161,13 @@ pub fn panel_header(
             div()
                 .flex_shrink_0()
                 .font_weight(FontWeight::SEMIBOLD)
-                .child(title.into()),
+                .child(title.clone()),
         )
         .child(
-            div()
+            clipped(title.clone(), note)
                 .flex_1()
-                .min_w_0()
-                .truncate()
                 .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(note.into()),
+                .text_color(cx.theme().muted_foreground),
         )
 }
 

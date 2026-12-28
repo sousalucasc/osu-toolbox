@@ -12,7 +12,8 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::skin_preview::SkinPreview;
-use super::{count, empty, icon, panel, panel_header};
+use super::split::{self, SidePanel};
+use super::{clipped, count, empty, icon, panel, panel_header, tab_stop};
 use crate::osu::install;
 use crate::osu::skin::{self, Part, Skin};
 use crate::preview::assets::{Options, Sources};
@@ -55,6 +56,7 @@ pub struct SkinsView {
     swaps: Vec<(Part, Arc<Skin>)>,
     slot: Slot,
     creating: bool,
+    list_focus: FocusHandle,
     status: Option<Result<String, String>>,
     scroll: UniformListScrollHandle,
     _subscriptions: Vec<Subscription>,
@@ -86,6 +88,7 @@ impl SkinsView {
             swaps: Vec::new(),
             slot: None,
             creating: false,
+            list_focus: cx.focus_handle().tab_stop(true),
             status: None,
             scroll: UniformListScrollHandle::new(),
             _subscriptions: subscriptions,
@@ -182,6 +185,33 @@ impl SkinsView {
         cx.notify();
     }
 
+    /// Up and Down pick the skin above or below for the open part.
+    fn list_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let step = match event.keystroke.key.as_str() {
+            "up" => -1,
+            "down" => 1,
+            _ => return,
+        };
+        cx.stop_propagation();
+        self.step_skin(step, cx);
+    }
+
+    /// Picks the skin `step` rows away, stopping at both ends. With none picked
+    /// yet, it starts at the first.
+    fn step_skin(&mut self, step: isize, cx: &mut Context<Self>) {
+        let skins = &self.store.read(cx).library.skins;
+        let picked = self
+            .source(self.slot)
+            .and_then(|picked| skins.iter().position(|s| s.dir == picked.dir));
+        let last = skins.len().saturating_sub(1);
+        let ix = picked.map_or(0, |ix| ix.saturating_add_signed(step).min(last));
+        let Some(skin) = skins.get(ix).cloned() else {
+            return;
+        };
+        self.pick(skin, cx);
+        self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+    }
+
     fn create(&mut self, cx: &mut Context<Self>) {
         let library = self.store.read(cx).library.clone();
         let (Some(dir), Some(base)) = (library.osu_dir.clone(), self.base.clone()) else {
@@ -233,8 +263,12 @@ impl SkinsView {
             (Some(_), None, _) => "Same as base".to_owned(),
         };
         let theme = cx.theme();
-        h_flex()
-            .id(label)
+        tab_stop(div().id(label), cx)
+            .role(Role::Button)
+            .aria_label(format!("{label}: {value}"))
+            .aria_selected(active)
+            .flex()
+            .items_center()
             .h(px(52.))
             .px_3()
             .gap_3()
@@ -254,15 +288,13 @@ impl SkinsView {
             )
             .child(
                 v_flex().flex_1().min_w_0().child(label).child(
-                    div()
+                    clipped((label, 1usize), value)
                         .text_xs()
-                        .truncate()
                         .text_color(if swapped.is_some() {
                             theme.primary
                         } else {
                             theme.muted_foreground
-                        })
-                        .child(value),
+                        }),
                 ),
             )
             .children(slot.filter(|_| swapped.is_some()).map(|part| {
@@ -302,6 +334,14 @@ impl SkinsView {
             .child(
                 h_flex()
                     .id(ix)
+                    .role(Role::ListBoxOption)
+                    .aria_label(match &detail {
+                        Some(detail) => format!("{}, {detail}", skin.name),
+                        None => skin.name.clone(),
+                    })
+                    .aria_selected(active)
+                    // What a screen reader follows as the arrows move.
+                    .when(active, |el| el.aria_active_descendant())
                     .h(px(64.))
                     .px_3()
                     .gap_4()
@@ -311,9 +351,11 @@ impl SkinsView {
                     .when(!active, |el| el.hover(|s| s.bg(theme.list_hover)))
                     .child(
                         v_flex()
+                            .debug_selector(move || format!("skin-name-{ix}"))
                             .flex_1()
-                            .min_w_0()
-                            .child(div().truncate().child(skin.name.clone()))
+                            // The thumbnails give way before the name does.
+                            .min_w(px(120.))
+                            .child(clipped(("skin", ix), skin.name.clone()))
                             .children(detail.map(|detail| {
                                 div()
                                     .text_xs()
@@ -375,9 +417,7 @@ impl SkinsView {
         panel(cx)
             .id("result")
             .overflow_y_scroll()
-            .w(relative(0.44))
-            .flex_shrink_0()
-            .h_full()
+            .size_full()
             .p_4()
             .gap_4()
             .child(preview)
@@ -421,7 +461,7 @@ fn picture(path: PathBuf, size: f32) -> Img {
         .object_fit(ObjectFit::Contain)
 }
 
-/// Samples of the part being chosen.
+/// Samples of the part being chosen. Without room, the last ones are cut off.
 fn thumbnails(skin: &Skin, slot: Slot) -> Div {
     let first = |names: &[&str]| names.iter().find_map(|name| skin.image(name));
     let pictures: Vec<Option<PathBuf>> = match slot {
@@ -451,7 +491,7 @@ fn thumbnails(skin: &Skin, slot: Slot) -> Div {
         Some(Part::Hud) => (0..5).map(|digit| skin.score_number(digit)).collect(),
         Some(Part::Sounds) => Vec::new(),
     };
-    h_flex().gap_2().flex_shrink_0().children(
+    h_flex().gap_2().min_w_0().overflow_hidden().children(
         pictures
             .into_iter()
             .flatten()
@@ -499,47 +539,149 @@ impl Render for SkinsView {
             .size_full()
             .into_any_element()
         };
-        h_flex()
+        let mix = panel(cx)
             .size_full()
-            .items_start()
-            .gap_2()
+            .child(panel_header("Mix", "", cx).child(reset.small()))
             .child(
-                panel(cx)
-                    .w(px(256.))
-                    .flex_shrink_0()
-                    .h_full()
-                    .child(panel_header("Mix", "", cx).child(reset.small()))
-                    .child(
-                        v_flex()
-                            .id("slots")
-                            .flex_1()
-                            .min_h_0()
-                            .px_2()
-                            .pb_2()
-                            .gap(px(2.))
-                            .overflow_y_scroll()
-                            .children(slots),
-                    ),
-            )
-            .child(
-                panel(cx)
+                v_flex()
+                    .id("slots")
                     .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .child(panel_header(
-                        format!("Choose: {}", slot_label(self.slot).0),
-                        count(total, "skin", "skins"),
-                        cx,
-                    ))
-                    .child(
-                        div()
-                            .relative()
-                            .flex_1()
-                            .min_h_0()
-                            .child(list)
-                            .vertical_scrollbar(&self.scroll),
-                    ),
-            )
-            .child(result)
+                    .min_h_0()
+                    .px_2()
+                    .pb_2()
+                    .gap(px(2.))
+                    .overflow_y_scroll()
+                    .children(slots),
+            );
+        let choices = panel(cx)
+            .size_full()
+            .child(panel_header(
+                format!("Choose: {}", slot_label(self.slot).0),
+                count(total, "skin", "skins"),
+                cx,
+            ))
+            .child(
+                tab_stop(div().id("skins-list"), cx)
+                    .track_focus(&self.list_focus)
+                    .role(Role::ListBox)
+                    .aria_label("Skins")
+                    .on_key_down(cx.listener(Self::list_key_down))
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(list)
+                    .vertical_scrollbar(&self.scroll),
+            );
+        split::row("skins")
+            .left(SidePanel::SkinMix, mix)
+            .main(360.0, choices)
+            .right(SidePanel::SkinResult, result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: it would replace #[test] with GPUI's own.
+    use gpui_kit::base::Root;
+    use gpui_kit::{
+        div, px, size, AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled,
+        TestAppContext, VisualTestContext, Window,
+    };
+
+    use super::{Part, SkinsView};
+    use crate::store::tests::FakeOsu;
+    use crate::ui::split;
+
+    /// The view, padded like a screen in the app.
+    struct Screen(Entity<SkinsView>);
+
+    impl Render for Screen {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .px(px(split::SCREEN_PADDING))
+                .child(self.0.clone())
+        }
+    }
+
+    /// The screen at the smallest window, with a skin of each name.
+    fn skins<'a>(
+        osu: &FakeOsu,
+        names: &[&str],
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<SkinsView>, &'a mut VisualTestContext) {
+        for name in names {
+            let folder = osu.0.join("Skins").join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            for file in [
+                "approachcircle",
+                "hitcircle",
+                "hitcircleoverlay",
+                "default-1",
+            ] {
+                std::fs::write(folder.join(format!("{file}.png")), []).unwrap();
+            }
+        }
+        cx.update(gpui_kit::init);
+        let store = cx.new(|_| osu.store());
+        let mut shown = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| SkinsView::new(store, window, cx));
+            shown = Some(view.clone());
+            let screen = cx.new(|_| Screen(view));
+            Root::new(screen, window, cx)
+        });
+        cx.update(|window, _| window.activate_window());
+        cx.simulate_resize(size(px(1080.), px(620.)));
+        cx.run_until_parked();
+        (shown.unwrap(), cx)
+    }
+
+    #[gpui_kit::test]
+    fn arrows_pick_skins_in_the_focused_list(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("skin-arrows");
+        let (view, cx) = skins(&osu, &["a", "b", "c"], cx);
+        let list_focused = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| view.read(cx).list_focus.is_focused(window))
+        };
+        for _ in 0..20 {
+            if !list_focused(cx) {
+                cx.simulate_keystrokes("tab");
+            }
+        }
+        assert!(list_focused(cx));
+
+        let steps = [
+            ("down", "a"),
+            ("down", "b"),
+            ("down", "c"),
+            ("down", "c"),
+            ("up", "b"),
+            ("up", "a"),
+            ("up", "a"),
+        ];
+        for (key, name) in steps {
+            cx.simulate_keystrokes(key);
+            let base = view.read_with(cx, |view, _| view.base.clone());
+            assert_eq!(base.unwrap().name, name, "{key}");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_long_name_keeps_its_room_in_the_smallest_window(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("skin-name-room");
+        let long = "A skin with a name far too long for the little room it gets";
+        let (view, cx) = skins(&osu, &[long], cx);
+        // The part with the most thumbnails.
+        view.update(cx, |view, cx| {
+            view.slot = Some(Part::Circles);
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        let list = cx.debug_bounds("split-main").unwrap().size.width;
+        assert_eq!(list, px(360.));
+        let name = cx.debug_bounds("skin-name-0").unwrap().size.width;
+        assert!(name >= px(120.), "{name:?}");
     }
 }

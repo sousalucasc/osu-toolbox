@@ -13,7 +13,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use image::Frame;
 
-use super::icon;
+use super::{clipped, icon};
 use crate::platform::HiddenPointer;
 use crate::preview::assets::{Assets, Options, Sources};
 use crate::preview::game::{Game, Sound, Who};
@@ -443,13 +443,10 @@ impl SkinPreview {
                     })),
             )
             .child(
-                div()
+                clipped("preview-hint", hint)
                     .flex_1()
-                    .min_w_0()
-                    .truncate()
                     .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(hint),
+                    .text_color(cx.theme().muted_foreground),
             )
     }
 
@@ -493,14 +490,21 @@ impl SkinPreview {
             .iter()
             .enumerate()
             .map(|(set, (name, _))| {
-                let buttons: Vec<_> = KINDS
+                let mut buttons: Vec<_> = KINDS
                     .iter()
                     .enumerate()
-                    .map(|(kind, (label, _))| {
+                    .map(|(kind, (label, sound_name))| {
                         let button = self.sound_button(label, Sample::Set(set, kind), cx);
-                        div().flex_1().child(button)
+                        div()
+                            .debug_selector(|| (*sound_name).into())
+                            .flex_1()
+                            .child(button)
                     })
                     .collect();
+                // In a narrow panel the second half goes under the first.
+                let second_half = buttons.split_off(KINDS.len() / 2);
+                let halves =
+                    [buttons, second_half].map(|half| h_flex().flex_1().gap_1().children(half));
                 h_flex()
                     .gap_1()
                     .child(
@@ -511,7 +515,14 @@ impl SkinPreview {
                             .text_color(muted)
                             .child(*name),
                     )
-                    .children(buttons)
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .flex_wrap()
+                            .gap_1()
+                            .children(halves),
+                    )
             })
             .collect();
         v_flex()
@@ -566,7 +577,47 @@ impl Render for SkinPreview {
 
 #[cfg(test)]
 mod tests {
-    use super::is_letter;
+    use gpui_kit::base::Root;
+    use gpui_kit::{
+        div, px, size, AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled,
+        TestAppContext, Window,
+    };
+
+    use super::{is_letter, SkinPreview, KINDS};
+
+    /// The inside of the result panel at its narrowest: 360 less its padding.
+    const NARROWEST: f32 = 328.0;
+
+    struct Narrow(Entity<SkinPreview>);
+
+    impl Render for Narrow {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().w(px(NARROWEST)).child(self.0.clone())
+        }
+    }
+
+    #[gpui_kit::test]
+    fn sound_buttons_fit_the_narrowest_panel(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let preview = cx.new(SkinPreview::new);
+            let narrow = cx.new(|_| Narrow(preview));
+            Root::new(narrow, window, cx)
+        });
+        cx.simulate_resize(size(px(800.), px(900.)));
+        cx.run_until_parked();
+
+        for (label, name) in KINDS {
+            let button = cx.debug_bounds(name).unwrap();
+            // The test font is 0.6em wide, and a small button pads 8px a side.
+            let needed = px(label.len() as f32 * 8.4 + 16.0);
+            assert!(button.size.width >= needed, "{label} is cut: {button:?}");
+            assert!(
+                button.right() <= px(NARROWEST),
+                "{label} is out: {button:?}"
+            );
+        }
+    }
 
     #[test]
     fn only_letters_hit() {

@@ -18,61 +18,27 @@ use super::art::{Art, Size};
 use super::confirm::{self, Request};
 use super::details::Cover;
 use super::map_list::{MapList, MapListEvent};
-use super::{duration, empty, icon, number, panel, star_pill};
+use super::split::{self, SidePanel};
+use super::trainer_locks::{differs, Lock, Locks, Setting};
+use super::{clipped, duration, empty, icon, number, panel, star_pill};
 use crate::osu::beatmap_file::{self, ar_at_rate, od_at_rate, Changes, Difficulty, DT};
 use crate::osu::import::{self, Created};
 use crate::osu::live::{Live, Picked, Watcher};
+use crate::osu::made_difficulty;
 use crate::osu::made_songs::{self, Leftover, Moved};
 use crate::osu::osu_db::Beatmap;
 use crate::osu::remix::Mirror;
 use crate::store::{Store, StoreEvent};
 use crate::trash::SystemTrash;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Setting {
-    Ar,
-    Od,
-    Cs,
-    Hp,
-}
-
-impl Setting {
-    const ALL: [Setting; 4] = [Setting::Ar, Setting::Od, Setting::Cs, Setting::Hp];
-
-    fn label(self) -> (&'static str, &'static str) {
-        match self {
-            Setting::Ar => ("AR", "Approach rate"),
-            Setting::Od => ("OD", "Accuracy required"),
-            Setting::Cs => ("CS", "Circle size"),
-            Setting::Hp => ("HP", "Health drain"),
-        }
-    }
-
-    /// DT takes the AR and OD past 10.
-    fn max(self) -> f32 {
-        match self {
-            Setting::Ar | Setting::Od => 11.0,
-            Setting::Cs | Setting::Hp => 10.0,
-        }
-    }
-
-    fn of(self, d: &Difficulty) -> f32 {
-        match self {
-            Setting::Ar => d.ar,
-            Setting::Od => d.od,
-            Setting::Cs => d.cs,
-            Setting::Hp => d.hp,
-        }
-    }
-
-    fn set(self, d: &mut Difficulty, value: f32) {
-        match self {
-            Setting::Ar => d.ar = value,
-            Setting::Od => d.od = value,
-            Setting::Cs => d.cs = value,
-            Setting::Hp => d.hp = value,
-        }
-    }
+/// The buttons above the sliders.
+#[derive(Debug, Clone, Copy)]
+enum Preset {
+    Original,
+    ArUp,
+    ArDown,
+    LikeHr,
+    LikeEz,
 }
 
 /// How often to check whether there is something to follow.
@@ -87,11 +53,23 @@ struct MapFile {
 }
 
 struct Chosen {
+    /// What changes start from: the original of `picked`, if this app made it.
     map: Beatmap,
+    picked: Beatmap,
+    /// `picked` was made here, from a difficulty that is not there anymore.
+    original_gone: bool,
     original: Difficulty,
     file: Option<MapFile>,
     original_stars: Option<f32>,
     new_stars: Option<f32>,
+}
+
+impl Chosen {
+    /// The folder matters because the same beatmap can be in two of them.
+    fn is_picked(&self, map: &Beatmap) -> bool {
+        let picked = &self.picked;
+        picked.md5 == map.md5 && picked.folder == map.folder && picked.file == map.file
+    }
 }
 
 enum Status {
@@ -106,6 +84,9 @@ pub struct TrainerView {
     cover: Cover,
     chosen: Option<Chosen>,
     changes: Changes,
+    locks: Locks,
+    /// Each lock button, to give it the focus when the reset beside it goes.
+    lock_focus: [FocusHandle; 4],
     sliders: [Entity<SliderState>; 4],
     rate_slider: Entity<SliderState>,
     status: Option<Status>,
@@ -158,7 +139,7 @@ impl TrainerView {
                 let library = this.store.read(cx).library.clone();
                 if let (MapListEvent::Selected, [ix]) = (event, &selected[..]) {
                     let map = &library.maps[*ix];
-                    let is_open = |c: &Chosen| c.map.md5 == map.md5;
+                    let is_open = |c: &Chosen| c.picked.md5 == map.md5;
                     if !this.chosen.as_ref().is_some_and(is_open) {
                         // What osu! has is older than this choice, even if it
                         // was not seen yet.
@@ -200,6 +181,8 @@ impl TrainerView {
                 },
                 0,
             ),
+            locks: Locks::default(),
+            lock_focus: Setting::ALL.map(|_| cx.focus_handle()),
             sliders,
             rate_slider,
             status: None,
@@ -316,14 +299,14 @@ impl TrainerView {
             })
             .collect();
         let request = Request {
-            warning: "Warning: this deletes files".into(),
+            title: format!("Move {} to the trash?", count_songs(found.len())),
             message: format!(
                 "{} no difficulty uses anymore. They go to the trash, so the space is free once \
                  you empty it.",
                 count_songs(found.len())
             ),
             rows,
-            action: format!("delete {}", megabytes(total)),
+            action: format!("move {} to the trash", megabytes(total)),
             run: Box::new(move |_, cx| {
                 view.update(cx, |this, cx| this.move_to_trash(found, cx));
             }),
@@ -422,19 +405,24 @@ impl TrainerView {
 
     fn show(&mut self, map: Beatmap, window: &mut Window, cx: &mut Context<Self>) {
         let md5 = map.md5.clone();
-        // Choosing it again would lose the changes made to it. The folder
-        // matters because the same beatmap can be in two of them.
-        let is_open = |c: &Chosen| {
-            (&c.map.md5, &c.map.folder, &c.map.file) == (&map.md5, &map.folder, &map.file)
-        };
-        if !self.chosen.as_ref().is_some_and(is_open) {
+        // Choosing it again would lose the changes made to it.
+        if !self.chosen.as_ref().is_some_and(|c| c.is_picked(&map)) {
             self.choose(map, window, cx);
         }
         self.list.update(cx, |list, cx| list.reveal(&md5, cx));
     }
 
-    fn choose(&mut self, map: Beatmap, window: &mut Window, cx: &mut Context<Self>) {
+    fn choose(&mut self, picked: Beatmap, window: &mut Window, cx: &mut Context<Self>) {
         self.open_task = None;
+        let library = self.store.read(cx).library.clone();
+        let made = library.original_of(&picked);
+        let original_gone = made.is_none()
+            && picked.made_here
+            && made_difficulty::recipe(&picked.difficulty).is_some();
+        let (map, recipe) = match made {
+            Some((original, recipe)) => (original.clone(), Some(recipe)),
+            None => (picked.clone(), None),
+        };
         let original = Difficulty {
             ar: map.ar,
             od: map.od,
@@ -444,19 +432,28 @@ impl TrainerView {
         // Some files have more than osu! allows.
         .limited(3);
         let unchanged = Changes::none(original, map.mode);
-        let path = self.store.read(cx).library.map_path(&map);
+        let start = match &recipe {
+            Some(recipe) => recipe.changes(original, map.mode),
+            None => unchanged,
+        };
+        let path = library.map_path(&map);
         self.cover.set(Some(path.clone()));
         self.store
             .update(cx, |store, cx| store.look_at(path.clone(), cx));
         self.status = None;
+        let mut shown = start;
+        let automatic = original.at_rate(start.rate, map.mode);
+        shown.difficulty = self.locks.choose(start.difficulty, automatic, map.mode);
         self.chosen = Some(Chosen {
             map,
+            picked,
+            original_gone,
             original,
             file: None,
             original_stars: None,
             new_stars: None,
         });
-        self.set_changes(unchanged, window, cx);
+        self.set_changes(shown, window, cx);
 
         self.stars_task = Some(cx.spawn(async move |this, cx| {
             let loaded = cx
@@ -489,6 +486,7 @@ impl TrainerView {
         }));
     }
 
+    /// The slider of `setting` was moved to `value`.
     fn set_setting(
         &mut self,
         setting: Setting,
@@ -496,18 +494,77 @@ impl TrainerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let shown = setting.of(&self.changes.difficulty);
         let mut changes = self.changes;
         setting.set(&mut changes.difficulty, value);
-        let limited = changes.difficulty.limited(changes.mode);
-        if limited != changes.difficulty {
-            // Not every mode goes past 10, so the slider goes back.
-            changes.difficulty = limited;
-            self.set_changes(changes, window, cx);
-        } else if (setting.of(&self.changes.difficulty) - value).abs() > 0.001 {
+        changes.difficulty = changes.difficulty.limited(changes.mode);
+        let new = setting.of(&changes.difficulty);
+        // A click without a drag sends the value shown, at the slider's step.
+        if differs(new, (shown * 10.0).round() / 10.0) {
+            self.locks.moved(setting, new);
             self.changes = changes;
             self.status = None;
             self.update_stars(cx);
         }
+        // Not every mode goes past 10, so the slider goes back.
+        if differs(new, value) {
+            self.set_changes(self.changes, window, cx);
+        }
+    }
+
+    fn click_lock(&mut self, setting: Setting, window: &mut Window, cx: &mut Context<Self>) {
+        let shown = setting.of(&self.changes.difficulty);
+        self.locks.click(setting, shown);
+        self.follow_locks(window, cx);
+    }
+
+    fn reset_setting(&mut self, setting: Setting, window: &mut Window, cx: &mut Context<Self>) {
+        self.locks.reset(setting);
+        self.follow_locks(window, cx);
+    }
+
+    /// Gives the values that are not held or locked what the speed gives.
+    fn follow_locks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(chosen) = &self.chosen else { return };
+        let mut changes = self.changes;
+        let automatic = chosen.original.at_rate(changes.rate, chosen.map.mode);
+        changes.difficulty = self
+            .locks
+            .values(changes.difficulty, automatic, changes.mode);
+        self.set_changes(changes, window, cx);
+    }
+
+    fn apply_preset(&mut self, preset: Preset, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(chosen) = &self.chosen else { return };
+        let (original, rate, mode) = (chosen.original, self.changes.rate, chosen.map.mode);
+        let all_of = |difficulty: Difficulty| {
+            let difficulty = difficulty.at_rate(rate, mode);
+            Setting::ALL
+                .map(|setting| (setting, setting.of(&difficulty)))
+                .to_vec()
+        };
+        let ar_step = |delta: f32| {
+            let base = original.at_rate(rate, mode);
+            let stepped = Difficulty {
+                ar: ((base.ar + delta) * 10.0).round() / 10.0,
+                ..base
+            };
+            vec![(Setting::Ar, stepped.limited(mode).ar)]
+        };
+        let wanted = match preset {
+            Preset::Original => {
+                self.locks = Locks::default();
+                self.set_changes(Changes::none(original, mode), window, cx);
+                return;
+            }
+            Preset::ArUp => ar_step(0.5),
+            Preset::ArDown => ar_step(-0.5),
+            Preset::LikeHr => all_of(original.hard_rock()),
+            Preset::LikeEz => all_of(original.easy()),
+        };
+        let mut changes = self.changes;
+        changes.difficulty = self.locks.preset(changes.difficulty, &wanted);
+        self.set_changes(changes, window, cx);
     }
 
     fn set_changes(&mut self, changes: Changes, window: &mut Window, cx: &mut Context<Self>) {
@@ -524,22 +581,13 @@ impl TrainerView {
     }
 
     /// The AR and OD go along, so that it feels like the same beatmap. The
-    /// ones that were changed by hand stay.
+    /// ones that are held or locked stay.
     fn set_rate(&mut self, rate: f32, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(chosen) = &self.chosen else { return };
-        let mut changes = self.changes;
-        if (changes.rate - rate).abs() < 0.001 {
+        if self.chosen.is_none() || (self.changes.rate - rate).abs() < 0.001 {
             return;
         }
-        let before = chosen.original.at_rate(changes.rate, chosen.map.mode);
-        let after = chosen.original.at_rate(rate, chosen.map.mode);
-        for setting in [Setting::Ar, Setting::Od] {
-            if (setting.of(&changes.difficulty) - setting.of(&before)).abs() < 0.001 {
-                setting.set(&mut changes.difficulty, setting.of(&after));
-            }
-        }
-        changes.rate = rate;
-        self.set_changes(changes, window, cx);
+        self.changes.rate = rate;
+        self.follow_locks(window, cx);
     }
 
     fn update_stars(&mut self, cx: &mut Context<Self>) {
@@ -579,9 +627,31 @@ impl TrainerView {
         (!changes.is_empty()).then(|| format!("{} ({changes})", chosen.map.difficulty))
     }
 
+    /// The name of the difficulty to create. `None` when there is nothing to
+    /// create: no changes, or the ones of the difficulty that was picked.
+    fn new_version(&self, chosen: &Chosen) -> Option<String> {
+        self.version(chosen)
+            .filter(|name| *name != chosen.picked.difficulty)
+    }
+
+    /// What the footer says while there is nothing to report.
+    fn footer_note(&self, chosen: &Chosen) -> String {
+        if let Some(name) = self.new_version(chosen) {
+            return format!("Will create [{name}]. The original beatmap stays the same.");
+        }
+        let note = if self.version(chosen).is_some() {
+            "This is the difficulty you opened. Change a value to create another one."
+        } else if chosen.original_gone {
+            "The original of this difficulty is gone, so changes start from this one."
+        } else {
+            "Change a value to create a new difficulty."
+        };
+        note.to_owned()
+    }
+
     fn create(&mut self, cx: &mut Context<Self>) {
         let Some(chosen) = &self.chosen else { return };
-        let (Some(file), Some(version)) = (&chosen.file, self.version(chosen)) else {
+        let (Some(file), Some(version)) = (&chosen.file, self.new_version(chosen)) else {
             return;
         };
         if self.create_task.is_some() {
@@ -679,13 +749,10 @@ impl TrainerView {
                         ),
                 )
                 .child(
-                    div()
+                    clipped("follow-note", note)
                         .flex_1()
-                        .min_w_0()
-                        .truncate()
                         .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(note),
+                        .text_color(theme.muted_foreground),
                 )
                 .child(self.render_clean_up(cx)),
         )
@@ -729,17 +796,20 @@ impl TrainerView {
                     .right_5()
                     .text_color(white())
                     .child(
-                        div()
+                        clipped("banner-title", title)
                             .text_2xl()
-                            .font_weight(FontWeight::BOLD)
-                            .truncate()
-                            .child(title),
+                            .font_weight(FontWeight::BOLD),
                     )
-                    .child(div().truncate().child(note)),
+                    .child(clipped("banner-note", note)),
             )
     }
 
-    fn render_setting(&self, ix: usize, chosen: &Chosen, cx: &App) -> impl IntoElement {
+    fn render_setting(
+        &self,
+        ix: usize,
+        chosen: &Chosen,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let setting = Setting::ALL[ix];
         let (short, long) = setting.label();
         let (value, original) = (
@@ -747,16 +817,63 @@ impl TrainerView {
             setting.of(&chosen.original),
         );
         let slider = Slider::new(&self.sliders[ix]).accessibility_label(long);
-        let changed = (value - original).abs() > 0.001;
-        let old = changed.then(|| number(original));
-        row(short, long, slider, cx).child(new_value(old, number(value), cx))
+        let old = differs(value, original).then(|| number(original));
+        let reset = (self.locks.of(setting) == Lock::Held).then(|| self.render_reset(setting, cx));
+        let lock = self.render_lock(setting, cx);
+        row(short, long, slider, cx)
+            .child(new_value(old, number(value), cx))
+            .child(lock_slots(reset, Some(lock)))
+    }
+
+    fn render_lock(&self, setting: Setting, cx: &mut Context<Self>) -> AnyElement {
+        let (short, long) = setting.label();
+        let lock = self.locks.of(setting);
+        let tip = lock_tip(setting, lock);
+        let theme = cx.theme();
+        let (name, color) = match lock {
+            Lock::Automatic => ("lock-open", theme.muted_foreground),
+            Lock::Held => ("lock", theme.foreground),
+            Lock::Locked(_) => ("lock", theme.primary),
+        };
+        let tint = theme.primary.opacity(0.1);
+        Button::new(SharedString::from(format!("lock-{short}")))
+            .ghost()
+            .small()
+            .icon(icon(name).text_color(color))
+            .tooltip(tip)
+            .accessibility_label(format!("{long}: {tip}"))
+            .track_focus(&self.lock_focus[setting as usize])
+            .when(matches!(lock, Lock::Locked(_)), |button| button.bg(tint))
+            .debug_selector(move || format!("lock-{short}"))
+            .on_click(cx.listener(move |this, _, window, cx| this.click_lock(setting, window, cx)))
+            .into_any_element()
+    }
+
+    fn render_reset(&self, setting: Setting, cx: &mut Context<Self>) -> AnyElement {
+        let (short, long) = setting.label();
+        let tip = reset_tip(setting);
+        Button::new(SharedString::from(format!("reset-{short}")))
+            .ghost()
+            .small()
+            .icon(icon("rotate-ccw").text_color(cx.theme().muted_foreground))
+            .tooltip(tip)
+            .accessibility_label(format!("{long}: {tip}"))
+            .debug_selector(move || format!("reset-{short}"))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                // This button goes away, so the keyboard moves to the lock.
+                this.lock_focus[setting as usize].focus(window, cx);
+                this.reset_setting(setting, window, cx);
+            }))
+            .into_any_element()
     }
 
     fn render_rate(&self, cx: &App) -> impl IntoElement {
         let (short, long) = ("Speed", "Song and beatmap");
         let slider = Slider::new(&self.rate_slider).accessibility_label(short);
         let old = self.changes.has_rate().then(|| "1x".to_owned());
-        row(short, long, slider, cx).child(new_value(old, format!("{}x", self.changes.rate), cx))
+        row(short, long, slider, cx)
+            .child(new_value(old, format!("{}x", self.changes.rate), cx))
+            .child(lock_slots(None, None))
     }
 
     fn render_options(&self, chosen: &Chosen, cx: &mut Context<Self>) -> impl IntoElement {
@@ -879,72 +996,51 @@ impl TrainerView {
             })
     }
 
-    fn render_presets(&self, chosen: &Chosen, cx: &mut Context<Self>) -> impl IntoElement {
-        let original = chosen.original;
-        let (rate, mode) = (self.changes.rate, chosen.map.mode);
-        let with = |difficulty| Changes {
-            difficulty,
-            ..self.changes
-        };
-        let step = |delta: f32| {
-            let base = original.at_rate(rate, mode);
-            let stepped = Difficulty {
-                ar: ((base.ar + delta) * 10.0).round() / 10.0,
-                ..base
-            };
-            with(stepped.limited(mode))
-        };
+    fn render_presets(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let presets = [
-            ("Original", Changes::none(original, mode)),
-            ("AR +0.5", step(0.5)),
-            ("AR -0.5", step(-0.5)),
-            ("Like HR", with(original.hard_rock().at_rate(rate, mode))),
-            ("Like EZ", with(original.easy().at_rate(rate, mode))),
+            ("Original", Preset::Original),
+            ("AR +0.5", Preset::ArUp),
+            ("AR -0.5", Preset::ArDown),
+            ("Like HR", Preset::LikeHr),
+            ("Like EZ", Preset::LikeEz),
         ];
         h_flex().gap_2().children(presets.map(|(label, preset)| {
             Button::new(label).small().outline().label(label).on_click(
-                cx.listener(move |this, _, window, cx| this.set_changes(preset, window, cx)),
+                cx.listener(move |this, _, window, cx| this.apply_preset(preset, window, cx)),
             )
         }))
     }
 
     fn render_footer(&self, chosen: &Chosen, cx: &mut Context<Self>) -> impl IntoElement {
-        let version = self.version(chosen);
         let creating = self.create_task.is_some();
-        let ready = version.is_some() && chosen.file.is_some() && !creating;
+        let ready = self.new_version(chosen).is_some() && chosen.file.is_some() && !creating;
         let theme = cx.theme();
-        let message =
-            match (&self.status, version) {
-                (Some(Status::Created(message)), _) => h_flex()
-                    .gap_2()
-                    .child(
-                        icon("check")
-                            .size_4()
-                            .flex_shrink_0()
-                            .text_color(theme.primary),
-                    )
-                    .child(div().flex_1().min_w_0().child(message.clone())),
-                (Some(Status::Failed(error)), _) => h_flex()
-                    .gap_2()
-                    .child(
-                        icon("triangle-alert")
-                            .size_4()
-                            .flex_shrink_0()
-                            .text_color(theme.danger),
-                    )
-                    .child(div().flex_1().min_w_0().child(error.clone())),
-                _ if creating => h_flex()
-                    .text_color(theme.muted_foreground)
-                    .child("Creating the difficulty. A new song takes a few seconds…"),
-                (None, Some(name)) => h_flex().text_color(theme.muted_foreground).child(
-                    div().flex_1().min_w_0().child(format!(
-                        "Will create [{name}]. The original beatmap stays the same."
-                    )),
-                ),
-                (None, None) => h_flex()
-                    .text_color(theme.muted_foreground)
-                    .child("Change a value to create a new difficulty."),
-            };
+        let message = match &self.status {
+            Some(Status::Created(message)) => h_flex()
+                .gap_2()
+                .child(
+                    icon("check")
+                        .size_4()
+                        .flex_shrink_0()
+                        .text_color(theme.primary),
+                )
+                .child(div().flex_1().min_w_0().child(message.clone())),
+            Some(Status::Failed(error)) => h_flex()
+                .gap_2()
+                .child(
+                    icon("triangle-alert")
+                        .size_4()
+                        .flex_shrink_0()
+                        .text_color(theme.danger),
+                )
+                .child(div().flex_1().min_w_0().child(error.clone())),
+            _ if creating => h_flex()
+                .text_color(theme.muted_foreground)
+                .child("Creating the difficulty. A new song takes a few seconds…"),
+            None => h_flex()
+                .text_color(theme.muted_foreground)
+                .child(div().flex_1().min_w_0().child(self.footer_note(chosen))),
+        };
         h_flex()
             .flex_shrink_0()
             .px_5()
@@ -986,8 +1082,11 @@ impl TrainerView {
                 ))
                 .into_any_element();
         };
-        let presets = self.render_presets(chosen, cx).into_any_element();
+        let presets = self.render_presets(cx).into_any_element();
         let options = self.render_options(chosen, cx).into_any_element();
+        let rows: Vec<_> = (0..4)
+            .map(|ix| self.render_setting(ix, chosen, cx).into_any_element())
+            .collect();
         let footer = self.render_footer(chosen, cx).into_any_element();
         card.child(banner)
             .child(
@@ -999,12 +1098,7 @@ impl TrainerView {
                         .gap_5()
                         .child(self.render_summary(chosen, cx))
                         .child(presets)
-                        .child(
-                            v_flex()
-                                .gap_1()
-                                .child(self.render_rate(cx))
-                                .children((0..4).map(|ix| self.render_setting(ix, chosen, cx))),
-                        )
+                        .child(v_flex().gap_1().child(self.render_rate(cx)).children(rows))
                         .child(options)
                         .overflow_y_scrollbar(),
                 ),
@@ -1032,6 +1126,33 @@ fn row(short: &'static str, long: &'static str, slider: Slider, cx: &App) -> Div
                 ),
         )
         .child(div().flex_1().child(slider))
+}
+
+/// Room for the reset and the lock, taken even while empty so nothing moves.
+fn lock_slots(reset: Option<AnyElement>, lock: Option<AnyElement>) -> Div {
+    let slot = |button: Option<AnyElement>| div().size(px(24.)).flex_shrink_0().children(button);
+    h_flex()
+        .flex_shrink_0()
+        .child(slot(reset))
+        .child(slot(lock))
+}
+
+fn lock_tip(setting: Setting, lock: Lock) -> &'static str {
+    match lock {
+        Lock::Automatic if matches!(setting, Setting::Ar | Setting::Od) => {
+            "Follows the speed. Click to lock it for every beatmap"
+        }
+        Lock::Automatic => "Same as the original. Click to lock it for every beatmap",
+        Lock::Held => "Kept for this beatmap. Click to lock it for every beatmap",
+        Lock::Locked(_) => "Locked for every beatmap. Click to unlock",
+    }
+}
+
+fn reset_tip(setting: Setting) -> &'static str {
+    match setting {
+        Setting::Ar | Setting::Od => "Follow the speed again",
+        Setting::Cs | Setting::Hp => "Back to the original",
+    }
 }
 
 /// `old` is only there when the value changed.
@@ -1110,26 +1231,14 @@ impl Render for TrainerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let editor = self.render_editor(window, cx);
         let follow = self.render_follow(cx).into_any_element();
-        h_flex()
+        let workspace = v_flex()
             .size_full()
-            .items_start()
             .gap_2()
-            .child(
-                div()
-                    .w(px(420.))
-                    .flex_shrink_0()
-                    .h_full()
-                    .child(self.list.clone()),
-            )
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .gap_2()
-                    .child(follow)
-                    .child(div().flex_1().min_h_0().child(editor)),
-            )
+            .child(follow)
+            .child(div().flex_1().min_h_0().child(editor));
+        split::row("trainer")
+            .left(SidePanel::TrainerBeatmaps, self.list.clone())
+            .main(520.0, workspace)
     }
 }
 
@@ -1137,12 +1246,16 @@ impl Render for TrainerView {
 mod tests {
     use std::sync::Arc;
 
-    use gpui_kit::{AppContext, Entity, TestAppContext, VisualTestContext};
+    use gpui_kit::base::Root;
+    use gpui_kit::{
+        px, size, AppContext, Entity, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers,
+        TestAppContext, VisualTestContext,
+    };
 
     use super::{count_songs, megabytes, trashed_message, Leftover, Moved};
     use super::{
-        Art, Beatmap, Changes, Live, Mirror, Picked, Setting, Status, Store, StoreEvent,
-        TrainerView, IDLE, READS,
+        Art, Beatmap, Changes, Live, Lock, Locks, Mirror, Picked, Preset, Setting, Status, Store,
+        StoreEvent, TrainerView, IDLE, READS,
     };
     use crate::store::tests::FakeOsu;
     use crate::store::Library;
@@ -1165,15 +1278,35 @@ mod tests {
         &'a mut VisualTestContext,
     ) {
         let maps = ["a", "b"].map(|name| Beatmap {
-            md5: name.into(),
             title: name.into(),
+            ar: 9.0,
+            ..map(name)
+        });
+        trainer_with(maps.into(), osu, cx)
+    }
+
+    /// A beatmap whose md5 and file are called `name`.
+    fn map(name: &str) -> Beatmap {
+        Beatmap {
+            md5: name.into(),
             folder: "folder".into(),
             file: format!("{name}.osu"),
-            ar: 9.0,
             ..Default::default()
-        });
+        }
+    }
+
+    /// The Trainer open, with these beatmaps in the database.
+    fn trainer_with<'a>(
+        maps: Vec<Beatmap>,
+        osu: &FakeOsu,
+        cx: &'a mut TestAppContext,
+    ) -> (
+        Entity<Store>,
+        Entity<TrainerView>,
+        &'a mut VisualTestContext,
+    ) {
         let mut store = osu.store();
-        let mut library = Library::with_maps(maps.into());
+        let mut library = Library::with_maps(maps);
         library.songs_dir = osu.0.join("Songs");
         store.library = Arc::new(library);
         cx.update(gpui_kit::init);
@@ -1373,8 +1506,8 @@ mod tests {
         };
         // 600 ms becomes 500 ms.
         assert_eq!(set_rate(1.2, cx).ar, 9.7);
-        view.update(cx, |view, _| {
-            Setting::Ar.set(&mut view.changes.difficulty, 9.0);
+        view.update_in(cx, |view, window, cx| {
+            view.set_setting(Setting::Ar, 9.0, window, cx);
         });
         let faster = set_rate(1.4, cx);
         assert_eq!(faster.ar, 9.0);
@@ -1426,6 +1559,240 @@ mod tests {
         }
         let new = std::fs::read_to_string(folder.join("a [(mirror V)].osu")).unwrap();
         assert!(new.contains("100,334,1000,1,0"));
+    }
+
+    /// `Hard`, and the difficulty the app made from it at 0.9x.
+    fn hard_and_made() -> [Beatmap; 2] {
+        let hard = Beatmap {
+            difficulty: "Hard".into(),
+            ar: 10.0,
+            od: 10.0,
+            ..map("hard")
+        };
+        let made = Beatmap {
+            difficulty: "Hard (0.9x AR9.7 OD9.6)".into(),
+            ar: 9.7,
+            od: 9.6,
+            made_here: true,
+            ..map("made")
+        };
+        [hard, made]
+    }
+
+    fn footer(view: &Entity<TrainerView>, cx: &mut VisualTestContext) -> String {
+        view.update(cx, |view, _| {
+            view.footer_note(view.chosen.as_ref().unwrap())
+        })
+    }
+
+    #[gpui_kit::test]
+    fn a_made_difficulty_opens_as_its_original(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("trainer-made");
+        let (_, view, cx) = trainer_with(hard_and_made().into(), &osu, cx);
+        see(&view, picked("made"), cx);
+        view.update(cx, |view, cx| {
+            let chosen = view.chosen.as_ref().unwrap();
+            assert_eq!(chosen.map.difficulty, "Hard");
+            assert_eq!(chosen.original.ar, 10.0);
+            let changes = view.changes;
+            assert_eq!(changes.rate, 0.9);
+            assert_eq!((changes.difficulty.ar, changes.difficulty.od), (9.7, 9.6));
+            assert_eq!(view.list.read(cx).selected_md5s(cx), ["made"]);
+            assert_eq!(view.new_version(view.chosen.as_ref().unwrap()), None);
+        });
+        assert_eq!(
+            footer(&view, cx),
+            "This is the difficulty you opened. Change a value to create another one."
+        );
+
+        // Choosing the same one again keeps the changes.
+        view.update_in(cx, |view, window, cx| {
+            view.set_rate(0.8, window, cx);
+            let [_, made] = hard_and_made();
+            view.show(made, window, cx);
+            let version = view.new_version(view.chosen.as_ref().unwrap()).unwrap();
+            assert!(version.starts_with("Hard (0.8x "), "{version}");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn without_its_original_a_made_difficulty_opens_itself(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("trainer-made-alone");
+        let [_, made] = hard_and_made();
+        let (_, view, cx) = trainer_with(vec![made], &osu, cx);
+        see(&view, picked("made"), cx);
+        view.update(cx, |view, _| {
+            let chosen = view.chosen.as_ref().unwrap();
+            assert_eq!(chosen.map.difficulty, "Hard (0.9x AR9.7 OD9.6)");
+            assert_eq!(view.changes, Changes::none(chosen.original, 0));
+        });
+        assert_eq!(
+            footer(&view, cx),
+            "The original of this difficulty is gone, so changes start from this one."
+        );
+    }
+
+    #[gpui_kit::test]
+    fn what_was_just_created_opens_as_its_original(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("trainer-made-new");
+        let folder = osu.0.join("Songs").join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        let source = "osu file format v14\n\n[Metadata]\nTitle:a\nVersion:Hard\n\n\
+                      [Difficulty]\nOverallDifficulty:8\n\n[HitObjects]\n100,50,1000,1,0\n";
+        std::fs::write(folder.join("hard.osu"), source).unwrap();
+        let hard = Beatmap {
+            title: "a".into(),
+            difficulty: "Hard".into(),
+            ar: 8.0,
+            od: 8.0,
+            cs: 5.0,
+            hp: 5.0,
+            ..map("hard")
+        };
+        let (_, view, cx) = trainer_with(vec![hard], &osu, cx);
+        see(&view, picked("hard"), cx);
+        view.update(cx, |view, cx| {
+            view.changes.mirror = Mirror::Vertical;
+            view.create(cx);
+        });
+        cx.run_until_parked();
+
+        let file = "hard [Hard (mirror V)].osu";
+        let bytes = std::fs::read(folder.join(file)).unwrap();
+        let new = crate::osu::beatmap_file::describe(&bytes, "folder", file).unwrap();
+        see(
+            &view,
+            Live::SongSelect(Some(Picked {
+                md5: new.md5,
+                folder: "folder".into(),
+                file: file.into(),
+            })),
+            cx,
+        );
+        wait(cx);
+        view.update(cx, |view, _| {
+            let chosen = view.chosen.as_ref().unwrap();
+            assert_eq!(chosen.map.difficulty, "Hard");
+            assert_eq!(view.changes.mirror, Mirror::Vertical);
+            assert_eq!(view.new_version(chosen), None);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_preset_moves_a_locked_value_and_original_unlocks(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("trainer-presets");
+        let (_, view, cx) = trainer(&osu, cx);
+        see(&view, picked("a"), cx);
+        view.update_in(cx, |view, window, cx| {
+            view.click_lock(Setting::Ar, window, cx);
+            view.set_setting(Setting::Od, 5.0, window, cx);
+            view.apply_preset(Preset::ArUp, window, cx);
+            assert_eq!(view.locks.of(Setting::Ar), Lock::Locked(9.5));
+            assert_eq!(view.changes.difficulty.ar, 9.5);
+            // AR +0.5 is only about the AR.
+            assert_eq!(view.changes.difficulty.od, 5.0);
+
+            view.set_rate(1.2, window, cx);
+            assert_eq!(view.changes.difficulty.ar, 9.5);
+            view.click_lock(Setting::Ar, window, cx);
+            assert_eq!(view.changes.difficulty.ar, 9.7);
+
+            view.click_lock(Setting::Cs, window, cx);
+            view.apply_preset(Preset::Original, window, cx);
+            let original = view.chosen.as_ref().unwrap().original;
+            assert_eq!(view.changes, Changes::none(original, 0));
+            assert_eq!(view.locks, Locks::default());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_locked_ar_outlasts_the_beatmap_and_wins_over_a_recipe(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("trainer-locked-made");
+        let [hard, made] = hard_and_made();
+        let (_, view, cx) = trainer_with(vec![hard.clone(), made], &osu, cx);
+        see(&view, picked("hard"), cx);
+        view.update_in(cx, |view, window, cx| {
+            view.set_setting(Setting::Ar, 8.0, window, cx);
+            view.click_lock(Setting::Ar, window, cx);
+        });
+        see(&view, picked("made"), cx);
+        view.update(cx, |view, _| {
+            assert_eq!(view.changes.difficulty.ar, 8.0);
+            assert_eq!(view.changes.difficulty.od, 9.6);
+            assert_eq!(view.locks.of(Setting::Ar), Lock::Locked(8.0));
+            assert_eq!(view.locks.of(Setting::Od), Lock::Automatic);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_locks_work_with_the_pointer_and_the_keyboard(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("trainer-lock-window");
+        cx.update(gpui_kit::init);
+        cx.update(|cx| crate::ui::split::init(osu.0.join("settings.json"), cx));
+        let maps = [("a", 8.0), ("b", 5.0)].map(|(name, od)| Beatmap { od, ..map(name) });
+        let mut store = osu.store();
+        store.library = Arc::new(Library::with_maps(maps.into()));
+        let store = cx.new(|_| store);
+        let art = cx.new(|_| Art::default());
+        let mut shown = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let home = cx.focus_handle();
+            let view = cx.new(|cx| TrainerView::new(store.clone(), art, home, window, cx));
+            shown = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = shown.unwrap();
+        cx.update(|window, _| window.activate_window());
+        cx.simulate_resize(size(px(1400.), px(900.)));
+        let choose = |name: &str, cx: &mut VisualTestContext| {
+            let ix = store.read_with(cx, |store, _| store.library.map(name).unwrap());
+            view.update_in(cx, |view, window, cx| {
+                let map = view.store.read(cx).library.maps[ix].clone();
+                view.choose(map, window, cx);
+            });
+            cx.run_until_parked();
+        };
+        choose("a", cx);
+
+        let lock = cx.debug_bounds("lock-OD").unwrap().center();
+        cx.simulate_click(lock, Modifiers::default());
+        choose("b", cx);
+        view.update(cx, |view, _| assert_eq!(view.changes.difficulty.od, 8.0));
+
+        // Holding the CS shows its reset, which leaves the focus on the lock.
+        view.update_in(cx, |view, window, cx| {
+            view.set_setting(Setting::Cs, 6.0, window, cx)
+        });
+        cx.run_until_parked();
+        let reset = cx.debug_bounds("reset-CS").unwrap().center();
+        cx.simulate_click(reset, Modifiers::default());
+        view.update(cx, |view, _| {
+            assert_eq!(view.locks.of(Setting::Cs), Lock::Automatic);
+            assert_eq!(view.changes.difficulty.cs, 0.0);
+        });
+
+        let od = view.read_with(cx, |view, _| view.lock_focus[Setting::Od as usize].clone());
+        let mut reached = false;
+        for _ in 0..60 {
+            cx.simulate_keystrokes("tab");
+            if cx.update(|window, _| od.is_focused(window)) {
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached, "Tab never reaches the lock of OD");
+        // A button is pressed when the key comes back up.
+        let space = Keystroke::parse("space").unwrap();
+        cx.simulate_event(KeyDownEvent {
+            keystroke: space.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        cx.simulate_event(KeyUpEvent { keystroke: space });
+        view.update(cx, |view, _| {
+            assert_eq!(view.locks.of(Setting::Od), Lock::Automatic);
+            assert_eq!(view.changes.difficulty.od, 5.0);
+        });
     }
 
     fn leftover(name: &str, bytes: u64) -> Leftover {

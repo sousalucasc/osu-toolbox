@@ -13,6 +13,28 @@ use super::remix::{Change, Lines, Mirror};
 /// Added to the tags of created beatmaps, to find them all in osu!'s search.
 pub const TAG: &str = "osu-toolbox";
 
+/// The tag of osu-trainer and cosu-trainer. Created beatmaps get it too, so
+/// one search finds the ones from any of them.
+const TRAINER_TAG: &str = "osutrainer";
+
+/// Whether the tags say this app created the beatmap.
+pub fn has_tag(tags: &str) -> bool {
+    // Looking for the text first is much faster, and this runs for every
+    // beatmap of the database.
+    tags.contains(TAG) && tags.split_whitespace().any(|tag| tag == TAG)
+}
+
+/// `tags` with the ones of created beatmaps, each only once.
+fn with_our_tags(tags: &str) -> String {
+    let mut all: Vec<&str> = tags.split_whitespace().collect();
+    for tag in [TAG, TRAINER_TAG] {
+        if !all.contains(&tag) {
+            all.push(tag);
+        }
+    }
+    all.join(" ")
+}
+
 /// How much faster DT is.
 pub const DT: f32 = 1.5;
 /// The highest AR and OD without mods.
@@ -291,12 +313,7 @@ pub fn retune(source: &str, changes: &Changes, version: &str) -> String {
             ("[Metadata]", "BeatmapID") => out.push_str(&format!("BeatmapID:0{newline}")),
             ("[Metadata]", "Tags") => {
                 tagged = true;
-                let tags = line.strip_prefix("Tags:").unwrap_or("").trim();
-                let tags = if tags.split_whitespace().any(|t| t == TAG) {
-                    tags.to_owned()
-                } else {
-                    format!("{tags} {TAG}").trim().to_owned()
-                };
+                let tags = with_our_tags(line.strip_prefix("Tags:").unwrap_or(""));
                 out.push_str(&format!("Tags:{tags}{newline}"));
             }
             ("[General]", "AudioFilename") if changes.needs_song() => {
@@ -311,7 +328,8 @@ pub fn retune(source: &str, changes: &Changes, version: &str) -> String {
         }
     }
     if !tagged {
-        out = out.replacen("[Metadata]", &format!("[Metadata]{newline}Tags:{TAG}"), 1);
+        let tags = with_our_tags("");
+        out = out.replacen("[Metadata]", &format!("[Metadata]{newline}Tags:{tags}"), 1);
     }
     out
 }
@@ -469,6 +487,7 @@ pub fn describe(bytes: &[u8], folder: &str, file: &str) -> io::Result<Beatmap> {
         length_secs: (length_ms / 1000.0) as u32,
         map_id: field("BeatmapID").parse().unwrap_or(0),
         set_id: field("BeatmapSetID").parse().unwrap_or(-1),
+        made_here: has_tag(&field("Tags")),
         ..Default::default()
     })
 }
@@ -513,6 +532,31 @@ mod tests {
             ("45 Song", "song.osu")
         );
         assert_eq!((map.md5.len(), map.length_secs), (32, 1));
+        assert!(!map.made_here);
+        let made = retune(MAP, &changed(), "Insane (AR9.5)");
+        assert!(
+            describe(made.as_bytes(), "45 Song", "made.osu")
+                .unwrap()
+                .made_here
+        );
+    }
+
+    #[test]
+    fn created_beatmaps_get_each_search_tag_once() {
+        assert_eq!(with_our_tags(""), "osu-toolbox osutrainer");
+        assert_eq!(with_our_tags("fast"), "fast osu-toolbox osutrainer");
+        assert_eq!(
+            with_our_tags("osutrainer fast"),
+            "osutrainer fast osu-toolbox"
+        );
+        assert_eq!(
+            with_our_tags("osu-toolbox osutrainer"),
+            "osu-toolbox osutrainer"
+        );
+
+        let untagged = MAP.replace("Tags:stream fast\r\n", "");
+        let out = retune(&untagged, &changed(), "Insane (AR9.5)");
+        assert!(out.contains("Tags:osu-toolbox osutrainer\r\n"));
     }
 
     #[test]
@@ -522,7 +566,7 @@ mod tests {
             "Version:Insane (AR9.5 OD9)\r\n",
             "BeatmapID:0\r\n",
             "BeatmapSetID:45\r\n",
-            "Tags:stream fast osu-toolbox\r\n",
+            "Tags:stream fast osu-toolbox osutrainer\r\n",
             "Title:Song: Remix\r\n",
             "SliderMultiplier:1.8\r\n",
             "256,192,1000,1,0\r\n",

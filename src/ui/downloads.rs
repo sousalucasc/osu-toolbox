@@ -12,7 +12,8 @@ use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::{count, empty, icon, panel, panel_header, thousands};
+use super::split::{self, SidePanel};
+use super::{clipped, count, empty, icon, panel, panel_header, thousands};
 use crate::download::finder::Finder;
 use crate::download::queue::{self, Job, Queue, State};
 use crate::download::server::Server;
@@ -317,11 +318,8 @@ impl DownloadsView {
                                     .h(px(24.))
                                     .gap_3()
                                     .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .child(collection.name.clone()),
+                                        clipped(("collection", ix), collection.name.clone())
+                                            .flex_1(),
                                     )
                                     .when(state.online > 0, |el| {
                                         el.child(
@@ -562,48 +560,61 @@ impl DownloadsView {
             .border_color(theme.border)
             .child(
                 div()
+                    .flex_shrink_0()
                     .text_color(theme.muted_foreground)
                     .child("Add pasted links to"),
             )
+            // Takes the room left over, and no more: a long name is cut off.
             .child(
-                Button::new("destination")
-                    .outline()
-                    .small()
-                    .label(label)
-                    .dropdown_caret(true)
-                    .dropdown_menu(move |menu, _, cx| {
-                        let library = view.read(cx).store.read(cx).library.clone();
-                        let choice = |label: String, destination: Destination| {
-                            let view = view.clone();
-                            PopupMenuItem::new(label).on_click(move |_, _, cx| {
-                                view.update(cx, |this, cx| {
-                                    this.destination = destination.clone();
-                                    cx.notify();
+                h_flex().flex_1().min_w_0().child(
+                    div().min_w_0().child(
+                        Button::new("destination")
+                            .outline()
+                            .small()
+                            .max_w_full()
+                            .debug_selector(|| "destination".into())
+                            .accessibility_label(label.clone())
+                            .child(clipped("destination-name", label))
+                            .dropdown_caret(true)
+                            .dropdown_menu(move |menu, _, cx| {
+                                let library = view.read(cx).store.read(cx).library.clone();
+                                let choice = |label: String, destination: Destination| {
+                                    let view = view.clone();
+                                    PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                                        view.update(cx, |this, cx| {
+                                            this.destination = destination.clone();
+                                            cx.notify();
+                                        })
+                                    })
+                                };
+                                let menu = menu
+                                    .scrollable(true)
+                                    .max_h(px(360.))
+                                    .item(choice("No collection".into(), Destination::None))
+                                    .item(choice("A new collection".into(), Destination::New))
+                                    .separator();
+                                library.collections().iter().fold(menu, |menu, c| {
+                                    menu.item(choice(
+                                        c.name.clone(),
+                                        Destination::Existing(c.name.clone()),
+                                    ))
                                 })
-                            })
-                        };
-                        let menu = menu
-                            .scrollable(true)
-                            .max_h(px(360.))
-                            .item(choice("No collection".into(), Destination::None))
-                            .item(choice("A new collection".into(), Destination::New))
-                            .separator();
-                        library.collections().iter().fold(menu, |menu, c| {
-                            menu.item(choice(
-                                c.name.clone(),
-                                Destination::Existing(c.name.clone()),
-                            ))
-                        })
-                    }),
+                            }),
+                    ),
+                ),
             )
-            .child(div().flex_1())
             .when(ready, |el| {
                 el.child(
-                    Button::new("collect")
-                        .primary()
-                        .small()
-                        .label("Add now")
-                        .on_click(cx.listener(|this, _, _, cx| this.collect(cx))),
+                    div()
+                        .debug_selector(|| "add-now".into())
+                        .flex_shrink_0()
+                        .child(
+                            Button::new("collect")
+                                .primary()
+                                .small()
+                                .label("Add now")
+                                .on_click(cx.listener(|this, _, _, cx| this.collect(cx))),
+                        ),
                 )
             })
     }
@@ -674,35 +685,27 @@ impl Render for DownloadsView {
                 )))
         });
 
-        h_flex()
+        let missing_panel = panel(cx)
             .size_full()
-            .items_start()
-            .gap_2()
-            .child(
-                panel(cx)
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .child(finder)
-                    .child(div().flex_1().min_h_0().child(missing_list)),
-            )
-            .child(
-                panel(cx)
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .child(queue_header)
-                    .children(import)
-                    .child(div().flex_1().min_h_0().child(queue))
-                    .child(destination),
-            )
+            .child(finder)
+            .child(div().flex_1().min_h_0().child(missing_list));
+        let queue_panel = panel(cx)
+            .size_full()
+            .child(queue_header)
+            .children(import)
+            .child(div().flex_1().min_h_0().child(queue))
+            .child(destination);
+        split::row("downloads")
+            .left(SidePanel::MissingBeatmaps, missing_panel)
+            .main(440.0, queue_panel)
     }
 }
 
 #[cfg(test)]
 mod tests {
     // Not `super::*`: it would replace #[test] with GPUI's own.
-    use gpui_kit::{AppContext, ClipboardItem, TestAppContext};
+    use gpui_kit::base::Root;
+    use gpui_kit::{px, size, AppContext, ClipboardItem, TestAppContext};
 
     use super::Server;
     use super::{Destination, DownloadsView, MapLink};
@@ -746,5 +749,41 @@ mod tests {
             assert_eq!(osu.saved()[1].1, ["bb", "cc", "dd"]);
             assert!(view.to_collect.is_empty());
         });
+    }
+
+    #[gpui_kit::test]
+    fn a_long_collection_name_leaves_add_now_in_the_panel(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("long-destination");
+        cx.update(gpui_kit::init);
+        let store = cx.new(|_| osu.store());
+        let mut shown = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| DownloadsView::new(store, cx));
+            shown = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        // The narrowest the queue's panel gets.
+        cx.simulate_resize(size(px(808.), px(620.)));
+        cx.write_to_clipboard(ClipboardItem::new_string(
+            "https://osu.ppy.sh/beatmapsets/39804".into(),
+        ));
+        shown.unwrap().update(cx, |view, cx| {
+            // Paused, so that the test does not use the network.
+            view.queue.pause();
+            view.paste(cx);
+            view.queue
+                .finish_for_test(MapLink::Set(39804), Server::Bbd, &["bb"]);
+            let long = "A collection name far too long for the little room it gets".repeat(2);
+            view.destination = Destination::Existing(long);
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        let panel = cx.debug_bounds("split-main").unwrap();
+        assert_eq!(panel.size.width, px(440.));
+        let button = cx.debug_bounds("add-now").unwrap();
+        assert!(button.right() <= panel.right(), "{button:?} {panel:?}");
+        let name = cx.debug_bounds("destination").unwrap();
+        assert!(name.right() <= button.left(), "{name:?} {button:?}");
     }
 }

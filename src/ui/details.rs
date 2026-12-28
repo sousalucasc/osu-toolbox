@@ -9,7 +9,7 @@ use gpui_kit::*;
 
 use super::art::{Art, Size};
 use super::motion::{self, Tween};
-use super::{count, duration, number, star_pill};
+use super::{clipped, count, duration, number, star_pill};
 use crate::osu::osu_db::Beatmap;
 
 const STATS: [&str; 4] = ["Circle size", "Approach rate", "Accuracy", "HP drain"];
@@ -172,19 +172,15 @@ impl Details {
                     .bottom_3()
                     .text_color(white())
                     .child(
-                        div()
+                        clipped("details-title", title)
                             .text_lg()
-                            .font_weight(FontWeight::BOLD)
-                            .truncate()
-                            .child(title),
+                            .font_weight(FontWeight::BOLD),
                     )
-                    .child(div().truncate().child(subtitle))
+                    .child(clipped("details-subtitle", subtitle))
                     .child(
-                        div()
-                            .truncate()
+                        clipped("details-note", note)
                             .text_xs()
-                            .text_color(white().opacity(0.75))
-                            .child(note),
+                            .text_color(white().opacity(0.75)),
                     ),
             );
 

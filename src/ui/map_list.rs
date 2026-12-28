@@ -740,6 +740,7 @@ impl MapList {
                 )))
         });
         self.row_card(row, glow, cx)
+            .debug_selector(|| format!("map-{}", map.md5))
             .children(art)
             .children(Self::row_highlight(glow, cx))
             .child(

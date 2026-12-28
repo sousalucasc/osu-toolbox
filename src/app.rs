@@ -13,6 +13,7 @@ use crate::settings;
 use crate::store::{Notice, NoticeAction, NoticeKind, Store, StoreEvent};
 use crate::ui::art::{Art, Size};
 use crate::ui::cleaner::CleanerView;
+use crate::ui::collections::cancel_drag_on_escape;
 use crate::ui::collections::CollectionsView;
 use crate::ui::confirm::Confirm;
 use crate::ui::details::Cover;
@@ -352,6 +353,10 @@ impl Toolbox {
             return;
         }
         let key = &event.keystroke;
+        if cancel_drag_on_escape(key, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         let modifiers = key.modifiers;
         if self.section == Section::Collections && self.collections.read(cx).is_naming() {
             let used = self

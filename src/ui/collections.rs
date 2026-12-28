@@ -12,6 +12,10 @@ use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
+mod drag;
+
+pub use drag::cancel_on_escape as cancel_drag_on_escape;
+
 use super::art::Art;
 use super::confirm::{self, Question, Request};
 use super::details::Details;
@@ -45,6 +49,7 @@ pub struct CollectionsView {
     chosen: Vec<usize>,
     naming: Option<Naming>,
     name: Entity<InputState>,
+    drag: drag::Drag,
     /// How dark the screen is behind the name box.
     dim: Tween,
     list_scroll: UniformListScrollHandle,
@@ -71,6 +76,7 @@ impl CollectionsView {
         let subscriptions = vec![
             cx.subscribe(&store, |this: &mut Self, _, event, cx| {
                 if let StoreEvent::Loaded | StoreEvent::CollectionsChanged = event {
+                    this.forget_drag();
                     this.collections_changed(cx);
                 }
             }),
@@ -95,6 +101,7 @@ impl CollectionsView {
             chosen: Vec::new(),
             naming: None,
             name,
+            drag: drag::Drag::default(),
             dim: Tween::at(0.0),
             list_scroll: UniformListScrollHandle::new(),
             list_focus: cx.focus_handle().tab_stop(true),
@@ -639,11 +646,10 @@ impl CollectionsView {
         })
     }
 
-    /// Row 0 is "All beatmaps"; the others are the collections.
-    fn render_collection(&self, row: usize, cx: &mut Context<Self>) -> AnyElement {
-        let library = self.store.read(cx).library.clone();
-        let target = row.checked_sub(1);
-        let (name, total) = match target {
+    /// The name of a row and how many beatmaps it has.
+    fn row_text(&self, target: Option<usize>, cx: &App) -> (String, String) {
+        let library = &self.store.read(cx).library;
+        match target {
             None => ("All beatmaps".to_owned(), thousands(library.maps.len())),
             Some(ix) => {
                 let c = &library.collections()[ix];
@@ -656,7 +662,13 @@ impl CollectionsView {
                 };
                 (c.name.clone(), total)
             }
-        };
+        }
+    }
+
+    /// Row 0 is "All beatmaps"; the others are the collections.
+    fn render_collection(&self, row: usize, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let target = row.checked_sub(1);
+        let (name, total) = self.row_text(target, cx);
         let active = match target {
             None => self.chosen.is_empty(),
             Some(ix) => self.chosen.contains(&ix),
@@ -716,7 +728,8 @@ impl CollectionsView {
                 } else {
                     vec![ix]
                 };
-                item.drag_over::<DraggedMaps>(move |style, _, _, _| style.bg(accent.opacity(0.45)))
+                self.draggable_collection(item, ix, window, cx)
+                    .drag_over::<DraggedMaps>(move |style, _, _, _| style.bg(accent.opacity(0.45)))
                     .on_drop(
                         cx.listener(move |this, _: &DraggedMaps, _, cx| this.add_marked_to(ix, cx)),
                     )
@@ -781,7 +794,9 @@ impl CollectionsView {
                     .on_key_down(cx.listener(Self::list_key_down))
                     // The pointer leaves the keyboard to the screen, where
                     // typing searches.
+                    .on_mouse_move(cx.listener(Self::arm_drag))
                     .capture_any_mouse_down(cx.listener(|this, _, window, cx| {
+                        this.forget_press(cx);
                         this.home.focus(window, cx);
                         window.prevent_default();
                     }))
@@ -792,8 +807,10 @@ impl CollectionsView {
                         uniform_list(
                             "collections",
                             total + 1,
-                            cx.processor(|this, range: Range<usize>, _, cx| {
-                                range.map(|row| this.render_collection(row, cx)).collect()
+                            cx.processor(|this, range: Range<usize>, window, cx| {
+                                range
+                                    .map(|row| this.render_collection(row, window, cx))
+                                    .collect()
                             }),
                         )
                         .track_scroll(&self.list_scroll)
@@ -808,7 +825,7 @@ impl CollectionsView {
                     .py_3()
                     .text_xs()
                     .text_color(muted)
-                    .child("Drag beatmaps here to add them. Ctrl+click chooses several."),
+                    .child("Drag beatmaps here to add them. Drop a collection on another to merge them."),
             )
     }
 
@@ -1014,20 +1031,27 @@ fn pick<'a>(library: &'a Library, targets: &[usize]) -> Vec<&'a Collection> {
 
 impl Render for CollectionsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.notice_drag_end(window, cx);
         let dim = self.dim.animate(window);
         let collections = self.render_collections(cx).into_any_element();
         let details = self.render_details(window, cx).into_any_element();
         let naming = self.render_naming(dim, cx);
+        let leaving_copy = self.render_leaving_copy(window, cx);
         let row = split::row("collections")
             .left(SidePanel::Collections, collections)
             .main(480.0, self.list.clone())
             .right(SidePanel::BeatmapDetails, details);
-        div().relative().size_full().child(row).children(naming)
+        div()
+            .relative()
+            .size_full()
+            .child(row)
+            .children(leaving_copy)
+            .children(naming)
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     // Not `super::*`: it would replace #[test] with GPUI's own.
     use std::cell::Cell;
     use std::rc::Rc;
@@ -1050,7 +1074,7 @@ mod tests {
     use crate::ui::split;
 
     /// The view, padded like a screen in the app.
-    struct Screen(Entity<CollectionsView>);
+    pub(super) struct Screen(pub(super) Entity<CollectionsView>);
 
     impl Render for Screen {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {

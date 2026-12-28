@@ -425,8 +425,12 @@ impl CleanerView {
     fn backgrounds_extra(&self, kinds: &[Kind], is_everything: bool) -> Extra {
         let total = self.totals[Kind::Background.index()];
         let how_many = count(total.files, "background", "backgrounds");
+        let verb = match is_everything {
+            true => "Delete",
+            false => "Also delete",
+        };
         Extra {
-            label: format!("Also delete {how_many} ({})", file_size(total.bytes)),
+            label: format!("{verb} {how_many} ({})", file_size(total.bytes)),
             question: self.files_question(kinds),
             is_everything,
         }

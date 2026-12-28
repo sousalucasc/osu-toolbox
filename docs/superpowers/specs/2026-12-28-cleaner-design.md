@@ -101,7 +101,7 @@ Click, Ctrl+click and Shift+click select. ...
 - With Backgrounds chosen, the delete question has a tick under the list of what goes: "Also delete 2,310 backgrounds (1.2 GB)". It starts off every time the question opens.
 - Off: everything else goes and the backgrounds stay. The title, the message, the list and the button leave them out.
 - On: all four include them, right away.
-- If backgrounds are the only thing chosen, the hold button is disabled until the tick is on.
+- If backgrounds are the only thing chosen, the hold button is disabled until the tick is on. The tick then says "Delete 2,310 backgrounds (1.2 GB)".
 - Changing the tick while the button is held lets go of it.
 - The tick is a real checkbox in the Tab order, between the list and Cancel. The hold button still has the focus first.
 - The question stays general: any screen can add such a tick, and the ones without it look and work as they do now.

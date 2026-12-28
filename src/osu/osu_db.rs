@@ -30,6 +30,8 @@ pub struct Beatmap {
     pub length_secs: u32,
     pub map_id: i32,
     pub set_id: i32,
+    /// Whether osu! says it was played. It misses some that have scores.
+    pub marked_played: bool,
     /// Whether this app created it, going by the tags.
     pub made_here: bool,
     /// Everything in lowercase, for the search.
@@ -82,7 +84,8 @@ fn beatmap(r: &mut Reader) -> io::Result<Beatmap> {
     let tags = r.string()?;
     r.take(2)?; // online offset
     r.string()?; // title font
-    r.take(1 + 8 + 1)?; // unplayed, last played, osz2
+    let marked_unplayed = r.u8()? != 0;
+    r.take(8 + 1)?; // last played, osz2
     let folder = r.string()?;
     r.take(8 + 5 + 4 + 1)?; // last checked, visual options, modified, scroll
 
@@ -116,6 +119,7 @@ fn beatmap(r: &mut Reader) -> io::Result<Beatmap> {
         length_secs: u32::try_from(length_ms).unwrap_or(0) / 1000,
         map_id,
         set_id,
+        marked_played: !marked_unplayed,
         made_here: has_tag(&tags),
         search,
     })
@@ -208,13 +212,14 @@ mod tests {
         out.extend(text.as_bytes());
     }
 
-    /// An `osu!.db` with one beatmap for each of the `tags`.
+    /// An `osu!.db` with one beatmap for each of the `tags`, unplayed and played
+    /// in turn.
     fn database(tags: &[&str]) -> Vec<u8> {
         let mut out = OLDEST_SUPPORTED.to_le_bytes().to_vec();
         out.extend([0; 4 + 1 + 8]);
         string(&mut out, "player");
         out.extend((tags.len() as i32).to_le_bytes());
-        for tags in tags {
+        for (tags, unplayed) in tags.iter().zip([1, 0].into_iter().cycle()) {
             for text in ["a", "a", "t", "t", "c", "Hard", "a.ogg", "md5", "a.osu"] {
                 string(&mut out, text);
             }
@@ -225,7 +230,8 @@ mod tests {
             string(&mut out, tags);
             out.extend([0; 2]);
             string(&mut out, "font");
-            out.extend([0; 1 + 8 + 1]);
+            out.push(unplayed);
+            out.extend([0; 8 + 1]);
             string(&mut out, "folder");
             out.extend([0; 8 + 5 + 4 + 1]);
         }
@@ -238,6 +244,13 @@ mod tests {
         let maps = parse(&database(&tags)).unwrap();
         let made = maps.iter().map(|m| m.made_here).collect::<Vec<_>>();
         assert_eq!(made, [true, false, false]);
+    }
+
+    #[test]
+    fn knows_what_osu_marked_as_played() {
+        let maps = parse(&database(&["", ""])).unwrap();
+        let played = maps.iter().map(|m| m.marked_played).collect::<Vec<_>>();
+        assert_eq!(played, [false, true]);
     }
 
     /// Checks the real install: `cargo test -- --ignored`.

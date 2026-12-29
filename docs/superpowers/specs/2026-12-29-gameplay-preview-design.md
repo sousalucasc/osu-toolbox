@@ -24,7 +24,7 @@ The stage is big now (layout B), and the demo loop only shows three circles and 
   - new combos and combo colour offsets
 - **Colors:** the skin's combo colours. Ignore the map's colours, since the point is to see the skin.
 - **Drawing:** follow the osu! wiki skinning docs (osu! stable): positions, scales, origins, animations and fades for hit circles and overlays, approach circles, numbers, sliders and their parts, the reverse arrow, ticks, follow points, the spinner (old and new styles), judgements (including the 300g/100k variants), hit lighting, the cursor and its trail, combo bursts if the skin has them, and the countdown, section pass/fail, pass and fail.
-- **Sliders:** draw them as accurately as osu!lazer's legacy slider body (`LegacySliderBody`). That covers border and track colours, the track gradient, and snaking in and out as stable does it. danser-go is a second reference. Draw them on the existing GPU painter (`src/preview/raster/gpu*`); the CPU fallback stays working, even if it's simpler.
+- **Sliders:** draw them as accurately as osu!lazer's legacy slider body (`LegacySliderBody`). That covers border and track colours, the track gradient, and snaking in and out as stable does it. Draw them on the existing GPU painter (`src/preview/raster/gpu*`); the CPU fallback stays working, even if it's simpler.
 - **HUD:** always shown, like real gameplay:
   - score, combo and accuracy in the skin's fonts
   - the health bar (scorebar-bg, colour, ki/marker), draining and filling by HP
@@ -34,7 +34,7 @@ The stage is big now (layout B), and the demo loop only shows three circles and 
 
 ## Autoplay
 
-- **Cursor:** a smooth, human-looking cursor in the style of danser, not instant snaps. It eases between objects with a natural curve, follows the slider ball, and circles during spinners.
+- **Cursor:** a smooth cursor, not instant snaps, written from scratch. It eases between objects, follows the slider ball, and circles during spinners.
 - **Mistakes:** it mostly hits 300s, but mixes in a few 100s and 50s and a rare miss. Seed them from the map so every run is the same. That way judgements, combo breaks and the health bar actually show. Use roughly 90% 300s, 7% 100s, 2% 50s and 1% misses, spread out, never two misses close together.
 - **Rules:** it goes through the same game rules the preview uses today (`src/preview/game.rs`). The difficulty comes from the map instead of the constants, and "Play it yourself" keeps working on the real map.
 
@@ -67,7 +67,7 @@ The stage is big now (layout B), and the demo loop only shows three circles and 
 ## Tests
 
 - **Parser:** known maps (write small `.osu` fixtures), every curve type, inherited timing, stacking, and a broken file that fails cleanly.
-- **Positions:** slider paths and ball positions at given times against known values (for example from lazer's or danser's math). Ticks and repeat times.
+- **Positions:** slider paths and ball positions at given times against known values (for example from lazer's math). Ticks and repeat times.
 - **Autoplay:** the seeded mistakes come out the same on every run, the share of each judgement, and no two misses close together.
 - **Seek:** the state at time T is the same whether you seek there or play there.
 - **Fallbacks:** osu! closed → the Trainer's map → the demo map. A non-standard map falls back.

@@ -21,7 +21,7 @@
 - Times are `f64` milliseconds from the start of the song; positions are osu! pixels (`Point = (f32, f32)`, playfield 512x384).
 - Performance: 60 fps at about 4% of a core on the GPU path (today: 4.0%, 0.23 ms CPU per picture, 103 MB). Cull objects outside their visible window. Build slider bodies once per slider, not per frame.
 - No Co-Authored-By lines in commits. Never push.
-- Primary sources over memory: osu! wiki skinning pages (stable), ppy/osu (`osu.Game/Rulesets/Objects/SliderPath.cs`, `osu.Framework/Utils/PathApproximator.cs`, `osu.Game.Rulesets.Osu/Skinning/Legacy/LegacySliderBody.cs`, `OsuBeatmapProcessor.cs` stacking, `SliderEventGenerator.cs`, `LegacyBeatmapDecoder.cs`), danser-go (`app/dance/movers/`). Cite the file a number comes from in a short comment when it isn't obvious.
+- Primary sources over memory: osu! wiki skinning pages (stable), ppy/osu (`osu.Game/Rulesets/Objects/SliderPath.cs`, `osu.Framework/Utils/PathApproximator.cs`, `osu.Game.Rulesets.Osu/Skinning/Legacy/LegacySliderBody.cs`, `OsuBeatmapProcessor.cs` stacking, `SliderEventGenerator.cs`, `LegacyBeatmapDecoder.cs`). Cite the file a number comes from in a short comment when it isn't obvious.
 
 ## Review Focus
 
@@ -115,7 +115,7 @@
 **Interfaces — Produces:**
 - `pub struct Plan { pub intents: Vec<Intent>, presses: Vec<(f64, f64)>, ... }`; `pub enum Intent { Perfect, Off(f64 /* signed ms */), Miss }`; `Plan::new(map: &PlayMap) -> Plan`; `Plan::cursor_at(&self, t: f64) -> Point`; `Plan::is_pressed(&self, t: f64) -> bool`.
 - Mistakes seeded from `map.seed` (hash of the file bytes): ~90% 300, 7% 100, 2% 50, 1% miss over circles and slider heads; misses at least 20 objects and 5 s apart; never two non-300s in a row. A 100/50 is a press off by a time inside that window; a miss is the cursor stopping short and not pressing. Sliders: a few release one tick early (slider 100).
-- Cursor: port danser-go's momentum mover (`app/dance/movers/momentum.go`) — a cubic bezier between objects whose handles keep the previous movement's direction; follows the slider ball; circles the spinner centre at radius 50 at ~ 400 rpm, easing in. `cursor_at` is a pure function of `t` (precomputed segments, binary search), so seek is free.
+- Cursor: written from scratch — waits, then glides to the next object with an ease in and out; follows the slider ball; circles the spinner centre at radius 50 at ~ 400 rpm, easing in. `cursor_at` is a pure function of `t` (precomputed segments, binary search), so seek is free.
 
 - [ ] Tests: `mistakes_are_the_same_every_run`, `the_mix_is_about_90_7_2_1` (a generated 1000-object map: 300s in 87..93%, misses 0.5..2%), `misses_are_never_close`, `the_cursor_never_jumps` (max step at 1 ms < 6 px on the fixture map), `the_cursor_is_on_each_object_at_its_time` (perfect intents → within radius/3), `a_recorded_bot_play_gets_the_planned_judgements`.
 - [ ] Commit: "A human-looking autoplay with a few seeded mistakes".

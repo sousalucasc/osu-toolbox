@@ -2,7 +2,7 @@
 //!
 //! It hits every note on time, unless [`AutoplaySettings`] ask for mistakes:
 //! then they are spread out and the same on every run, since they come from
-//! a seed. The cursor moves like a hand (see `mover`), and where it is and
+//! a seed. The cursor glides from object to object (see `mover`), and where it is and
 //! whether its keys are down are pure functions of time, so seeking costs
 //! nothing.
 
@@ -87,7 +87,7 @@ impl Plan {
         let presses = presses_for(map, &intents);
         let changes = changes_of(&presses);
         let waypoints = waypoints_for(map, &intents);
-        let cursor = CursorPath::new(&waypoints, map.rules.preempt);
+        let cursor = CursorPath::new(&waypoints);
         Self {
             intents,
             expected,

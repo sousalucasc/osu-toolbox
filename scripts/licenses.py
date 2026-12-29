@@ -44,8 +44,47 @@ for package in packages:
     for text in found or {f"No license file. See {package['repository']}"}:
         texts.setdefault(text, []).append(title)
 
+# Code ported by hand rather than used as a package.
+LAZER_FILES = [
+    "src/osu/beatmap/{curve,mod,parse,path,slider_events,stacking,timing}.rs",
+    "src/preview/map.rs, src/preview/map/health.rs",
+    "src/preview/play.rs, src/preview/play/score.rs, src/preview/hitsounds.rs",
+    "src/preview/raster/body.rs, src/preview/raster/gpu/pipelines.rs",
+    "src/preview/assets/{hud,spinner}.rs",
+    "src/preview/scene/{mod,hud,judgements,objects,screens,slider,spinner,stage}.rs",
+]
+MIT_PPY = """MIT License
+
+Copyright (c) ppy Pty Ltd <contact@ppy.sh>.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE."""
+
 line = "=" * 80
 parts = ["osu-toolbox includes the software below."]
+parts.append("\n".join([
+    line,
+    "osu!lazer and osu-framework (https://github.com/ppy/osu, MIT), ported in:",
+    *LAZER_FILES,
+    line,
+    "",
+    MIT_PPY,
+]))
 for text, titles in sorted(texts.items(), key=lambda item: item[1]):
     parts.append("\n".join([line, *sorted(set(titles)), line, "", text]))
 Path(sys.argv[1]).write_text("\n\n".join(parts) + "\n", encoding="utf-8")

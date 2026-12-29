@@ -467,6 +467,77 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "measurement: 100 skins of 400 files"]
+    fn times_listing_100_skins() {
+        let root = tempfile::tempdir().unwrap();
+        let names = [
+            "cursor",
+            "cursortrail",
+            "hitcircle",
+            "hitcircleoverlay",
+            "approachcircle",
+            "hit300",
+            "hit100-0",
+            "sliderb0",
+            "sliderfollowcircle",
+            "spinner-circle",
+            "scorebar-bg",
+            "count1",
+            "inputoverlay-key",
+            "menu-background",
+            "selection-mod-hidden",
+            "ranking-a-small",
+            "ranking-panel",
+            "default-1",
+            "score-1",
+            "readme",
+        ];
+        for skin in 0..100 {
+            let folder = root.path().join("Skins").join(format!("skin {skin}"));
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("skin.ini"), "[General]\nName: x\n").unwrap();
+            for copy in 0..10 {
+                for name in names {
+                    let suffix = if copy == 0 {
+                        String::new()
+                    } else {
+                        format!("-{copy}")
+                    };
+                    std::fs::write(folder.join(format!("{name}{suffix}.png")), []).unwrap();
+                    std::fs::write(folder.join(format!("{name}{suffix}.wav")), []).unwrap();
+                }
+            }
+        }
+        let resident_kb = || {
+            let statm = std::fs::read_to_string("/proc/self/statm").unwrap_or_default();
+            statm
+                .split(' ')
+                .nth(1)
+                .and_then(|n| n.parse::<u64>().ok())
+                .unwrap_or(0)
+                * 4
+        };
+        // Once to warm the disk cache, so both runs measure the same thing.
+        drop(list(root.path()).unwrap());
+        let before = resident_kb();
+        let mut times = Vec::new();
+        let mut kept = Vec::new();
+        for _ in 0..7 {
+            let started = std::time::Instant::now();
+            let skins = list(root.path()).unwrap();
+            times.push(started.elapsed());
+            kept = skins;
+        }
+        times.sort();
+        println!(
+            "list 100 skins: median {:?}, {} KB more resident",
+            times[3],
+            resident_kb().saturating_sub(before)
+        );
+        assert_eq!(kept.len(), 100);
+    }
+
+    #[test]
     #[ignore = "needs osu! installed"]
     fn lists_the_real_skins() {
         let dir = crate::osu::install::find().expect("osu! installed");

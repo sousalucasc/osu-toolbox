@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::live_region::LiveRegion;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -13,6 +14,7 @@ use crate::settings;
 use crate::store::{Notice, NoticeAction, NoticeKind, Store, StoreEvent};
 use crate::ui::art::{Art, Size};
 use crate::ui::cleaner::CleanerView;
+use crate::ui::collections::cancel_drag_on_escape;
 use crate::ui::collections::CollectionsView;
 use crate::ui::confirm::Confirm;
 use crate::ui::details::Cover;
@@ -26,6 +28,36 @@ use crate::ui::{self, focus_home_after_pointer, icon, slant, tab_stop, thousands
 use crate::update::{self, SharedReleases};
 
 const TAB_WIDTH: f32 = 150.0;
+/// A tab that only has its icon.
+const ICON_TAB_WIDTH: f32 = 48.0;
+/// Narrower windows drop the name of the app and the number of beatmaps.
+const ROOM_FOR_NAME: f32 = 1000.0;
+/// Narrower windows drop the names of the tabs.
+const ROOM_FOR_TAB_NAMES: f32 = 820.0;
+
+/// What the top bar shows in a window of one width.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct BarFit {
+    name_and_count: bool,
+    tab_names: bool,
+}
+
+impl BarFit {
+    fn of(window_width: f32) -> Self {
+        Self {
+            name_and_count: window_width >= ROOM_FOR_NAME,
+            tab_names: window_width >= ROOM_FOR_TAB_NAMES,
+        }
+    }
+
+    fn tab_width(self) -> f32 {
+        if self.tab_names {
+            TAB_WIDTH
+        } else {
+            ICON_TAB_WIDTH
+        }
+    }
+}
 /// How long good news stays on screen.
 const NOTICE_TIME: Duration = Duration::from_secs(7);
 
@@ -154,6 +186,7 @@ impl Toolbox {
                 .new(|cx| CleanerView::new(store.clone(), art.clone(), home.clone(), window, cx)),
             confirm: Confirm::shared(store.clone(), window, cx),
             _subscriptions: vec![
+                focus_home_when_lost(&home, window, cx),
                 cx.observe(&store, |this, _, cx| this.store_changed(cx)),
                 cx.observe(&art, |_, _, cx| cx.notify()),
                 cx.subscribe(&store, |this, _, event, cx| {
@@ -335,8 +368,20 @@ impl Toolbox {
         }
     }
 
+    /// Brings the list of beatmaps into view, in a window that shows one part
+    /// at a time.
+    fn show_map_list(&self, cx: &mut Context<Self>) {
+        match self.section {
+            Section::Collections => CollectionsView::show_list(cx),
+            Section::Trainer => TrainerView::show_list(cx),
+            Section::Cleaner => CleanerView::show_list(cx),
+            Section::Downloads | Section::Skins => {}
+        }
+    }
+
     fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(list) = self.map_list(cx) {
+            self.show_map_list(cx);
             let search = list.read(cx).search.clone();
             search.update(cx, |search, cx| {
                 search.focus(window, cx);
@@ -352,7 +397,10 @@ impl Toolbox {
             return;
         }
         let key = &event.keystroke;
-        let modifiers = key.modifiers;
+        if cancel_drag_on_escape(key, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         if self.section == Section::Collections && self.collections.read(cx).is_naming() {
             let used = self
                 .collections
@@ -374,6 +422,23 @@ impl Toolbox {
             return;
         }
 
+        let used = self.list_key_down(key, &list, searching, window, cx)
+            || !searching && self.type_into_search(key, &list, window, cx);
+        if used {
+            cx.stop_propagation();
+        }
+    }
+
+    /// The keys that act on the list and on what is chosen in it. Returns
+    /// whether the key was used.
+    fn list_key_down(
+        &mut self,
+        key: &Keystroke,
+        list: &Entity<MapList>,
+        searching: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let step = match key.key.as_str() {
             "up" => Some(-1),
             "down" => Some(1),
@@ -382,10 +447,11 @@ impl Toolbox {
             _ => None,
         };
         if let Some(step) = step {
-            list.update(cx, |list, cx| list.move_cursor(step, modifiers.shift, cx));
-            cx.stop_propagation();
-            return;
+            let extend = key.modifiers.shift;
+            list.update(cx, |list, cx| list.move_cursor(step, extend, cx));
+            return true;
         }
+        let search = list.read(cx).search.clone();
         if key.key == "escape" {
             if search.read(cx).value().is_empty() {
                 list.update(cx, |list, cx| list.clear_selection(cx));
@@ -394,18 +460,16 @@ impl Toolbox {
                 list.update(cx, |list, cx| list.refresh(cx));
             }
             self.home.focus(window, cx);
-            cx.stop_propagation();
-            return;
+            return true;
         }
         if searching {
-            if key.key == "enter" {
+            let leaves_the_search = key.key == "enter";
+            if leaves_the_search {
                 self.home.focus(window, cx);
-                cx.stop_propagation();
             }
-            return;
+            return leaves_the_search;
         }
-
-        let used = match self.section {
+        match self.section {
             Section::Collections => self
                 .collections
                 .update(cx, |view, cx| view.key(key, window, cx)),
@@ -413,11 +477,18 @@ impl Toolbox {
                 .cleaner
                 .update(cx, |view, cx| view.key(key, window, cx)),
             _ => false,
-        };
-        if used {
-            cx.stop_propagation();
-            return;
         }
+    }
+
+    /// Starts a search with what was typed. Returns whether it was text.
+    fn type_into_search(
+        &mut self,
+        key: &Keystroke,
+        list: &Entity<MapList>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let modifiers = key.modifiers;
         let typed = key.key_char.as_ref().filter(|text| {
             !modifiers.control
                 && !modifiers.alt
@@ -425,21 +496,29 @@ impl Toolbox {
                 && !text.trim().is_empty()
                 && !text.chars().any(char::is_control)
         });
-        if let Some(text) = typed.cloned() {
-            search.update(cx, |search, cx| {
-                search.focus(window, cx);
-                search.select_all(window, cx);
-                search.insert(text, window, cx);
-            });
-            cx.stop_propagation();
-        }
+        let Some(text) = typed.cloned() else {
+            return false;
+        };
+        self.show_map_list(cx);
+        let search = list.read(cx).search.clone();
+        search.update(cx, |search, cx| {
+            search.focus(window, cx);
+            search.select_all(window, cx);
+            search.insert(text, window, cx);
+        });
+        true
     }
 
-    fn render_tab(&self, section: Section, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_tab(
+        &self,
+        section: Section,
+        fit: BarFit,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let library = &self.store.read(cx).library;
         let badge = match section {
             Section::Collections => library.collections().len(),
-            Section::Downloads => self.downloads.read(cx).badge(cx),
+            Section::Downloads => self.downloads.read(cx).badge(),
             Section::Trainer => 0,
             Section::Skins => library.skins.len(),
             Section::Cleaner => 0,
@@ -453,7 +532,7 @@ impl Toolbox {
             .role(Role::Tab)
             .aria_label(section.label())
             .aria_selected(active)
-            .w(px(TAB_WIDTH))
+            .w(px(fit.tab_width()))
             .h_full()
             .gap_2()
             .justify_center()
@@ -469,9 +548,14 @@ impl Toolbox {
                 el.focus_visible(move |s| s.border_color(ring_on_highlight))
             })
             .child(icon(section.icon()).size_4())
-            .child(section.label())
-            .when(badge > 0, |el| {
-                el.child(div().text_xs().child(thousands(badge)))
+            .map(|el| {
+                if fit.tab_names {
+                    el.child(section.label()).when(badge > 0, |el| {
+                        el.child(div().text_xs().child(thousands(badge)))
+                    })
+                } else {
+                    el.tooltip(move |window, cx| Tooltip::new(section.label()).build(window, cx))
+                }
             })
             .on_click(cx.listener(move |this, click, window, cx| {
                 focus_home_after_pointer(click, &this.home, window, cx);
@@ -482,14 +566,17 @@ impl Toolbox {
     fn render_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let store = self.store.read(cx);
         let loading = store.loading;
+        let fit = BarFit::of(f32::from(window.viewport_size().width));
         let status = match loading {
-            true => "Reading osu!…".to_owned(),
-            false => format!("{} beatmaps", thousands(store.library.maps.len())),
+            true => Some("Reading osu!…".to_owned()),
+            false => fit
+                .name_and_count
+                .then(|| format!("{} beatmaps", thousands(store.library.maps.len()))),
         };
         let position = self.highlight.animate(window);
         let tabs: Vec<_> = Section::ALL
             .into_iter()
-            .map(|section| self.render_tab(section, cx).into_any_element())
+            .map(|section| self.render_tab(section, fit, cx).into_any_element())
             .collect();
         let theme = cx.theme();
         h_flex()
@@ -497,13 +584,15 @@ impl Toolbox {
             .h(px(52.))
             .px_4()
             .bg(theme.background.opacity(0.75))
-            .child(
-                div()
-                    .w(px(140.))
-                    .text_lg()
-                    .font_weight(FontWeight::BOLD)
-                    .child("osu-toolbox"),
-            )
+            .when(fit.name_and_count, |bar| {
+                bar.child(
+                    div()
+                        .w(px(140.))
+                        .text_lg()
+                        .font_weight(FontWeight::BOLD)
+                        .child("osu-toolbox"),
+                )
+            })
             .child(
                 h_flex()
                     .id("tabs")
@@ -515,20 +604,20 @@ impl Toolbox {
                             .absolute()
                             .top_0()
                             .bottom_0()
-                            .left(px(position * TAB_WIDTH))
-                            .w(px(TAB_WIDTH))
+                            .left(px(position * fit.tab_width()))
+                            .w(px(fit.tab_width()))
                             .child(slant(theme.primary, 10.0)),
                     )
                     .children(tabs),
             )
             .child(div().flex_1())
-            .child(
+            .children(status.map(|status| {
                 div()
                     .mr_2()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(status),
-            )
+                    .child(status)
+            }))
             .child(
                 Button::new("reload")
                     .ghost()
@@ -586,7 +675,7 @@ impl Toolbox {
                         .on_click(cx.listener(|this, _, _, cx| this.install_update(cx))),
                 )
             })
-            .when(notice.can_undo, |el| {
+            .when(notice.undo.is_some(), |el| {
                 el.child(
                     Button::new("undo")
                         .primary()
@@ -618,6 +707,17 @@ impl Toolbox {
             .child(card);
         Some(place.into_any_element())
     }
+}
+
+/// Gives the keyboard back to the screen when what had it goes out of sight,
+/// such as a list on a tab that was left. Otherwise no shortcut would work.
+fn focus_home_when_lost<V: 'static>(
+    home: &FocusHandle,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) -> Subscription {
+    let home = home.clone();
+    cx.on_focus_lost(window, move |_, window, cx| home.focus(window, cx))
 }
 
 /// What screen readers are told about a notice: what to say at once, for
@@ -726,10 +826,10 @@ mod tests {
     use gpui_kit::{
         div, AppContext, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
         KeyUpEvent, Keystroke, ParentElement, Render, StatefulInteractiveElement, Styled,
-        TestAppContext, VisualTestContext, Window,
+        Subscription, TestAppContext, VisualTestContext, Window,
     };
 
-    use super::announcements;
+    use super::{announcements, focus_home_when_lost, BarFit, ICON_TAB_WIDTH, TAB_WIDTH};
     use crate::store::{Notice, NoticeKind};
     use crate::ui::{focus_home_after_pointer, tab_stop};
 
@@ -806,13 +906,74 @@ mod tests {
         assert!(at_home(&bar, cx));
     }
 
+    /// A screen with a list that goes away, as when another tab is opened.
+    struct Screens {
+        home: FocusHandle,
+        list: FocusHandle,
+        list_shown: bool,
+        _focus_lost: Subscription,
+    }
+
+    impl Render for Screens {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let list = self
+                .list_shown
+                .then(|| div().track_focus(&self.list).size_10());
+            div().track_focus(&self.home).size_full().children(list)
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_keyboard_comes_home_when_its_element_goes_away(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let mut shown = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                let home = cx.focus_handle();
+                Screens {
+                    _focus_lost: focus_home_when_lost(&home, window, cx),
+                    home,
+                    list: cx.focus_handle(),
+                    list_shown: true,
+                }
+            });
+            shown = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let screens = shown.unwrap();
+        cx.update(|window, _| window.activate_window());
+        cx.update(|window, cx| screens.read(cx).list.clone().focus(window, cx));
+        cx.run_until_parked();
+
+        screens.update(cx, |screens, cx| {
+            screens.list_shown = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.update(|window, cx| screens.read(cx).home.is_focused(window)));
+    }
+
+    #[test]
+    fn the_bar_drops_words_as_the_window_narrows() {
+        let shown = |width| {
+            let fit = BarFit::of(width);
+            (fit.name_and_count, fit.tab_names, fit.tab_width())
+        };
+        assert_eq!(shown(1080.0), (true, true, TAB_WIDTH));
+        assert_eq!(shown(1000.0), (true, true, TAB_WIDTH));
+        assert_eq!(shown(999.0), (false, true, TAB_WIDTH));
+        assert_eq!(shown(820.0), (false, true, TAB_WIDTH));
+        assert_eq!(shown(819.0), (false, false, ICON_TAB_WIDTH));
+        assert_eq!(shown(640.0), (false, false, ICON_TAB_WIDTH));
+    }
+
     #[test]
     fn errors_are_announced_apart_from_the_rest() {
         let notice = |kind| Notice {
             id: 0,
             text: "Saved".into(),
             kind,
-            can_undo: false,
+            undo: None,
             action: None,
         };
         let said = |notice: Option<&Notice>| {

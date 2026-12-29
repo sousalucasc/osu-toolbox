@@ -1,11 +1,17 @@
 //! Draws images into a picture, in parallel.
 
 use std::path::Path;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use image::RgbaImage;
 use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
+
+mod body;
+#[cfg(target_os = "linux")]
+pub mod gpu;
+
+pub use body::{Body, BodyCache, BodyPath};
 
 pub type Color = [f32; 3];
 
@@ -86,6 +92,10 @@ impl Texture {
     pub fn width(&self) -> f32 {
         self.levels[0].width as f32 / self.density
     }
+
+    pub fn height(&self) -> f32 {
+        self.levels[0].height as f32 / self.density
+    }
 }
 
 #[derive(Clone)]
@@ -102,6 +112,23 @@ pub struct Sprite {
     pub tint: Color,
     pub additive: bool,
     pub top_left: bool,
+    pub crop: Crop,
+}
+
+/// The part of a sprite's image that shows, as shares of its size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Crop {
+    /// How much of the width shows, from the left.
+    pub keep_width: f32,
+    /// How much of the height is cut off at the top.
+    pub cut_top: f32,
+}
+
+impl Crop {
+    pub const NONE: Self = Self {
+        keep_width: 1.0,
+        cut_top: 0.0,
+    };
 }
 
 impl Sprite {
@@ -116,6 +143,7 @@ impl Sprite {
             tint: WHITE,
             additive: false,
             top_left: false,
+            crop: Crop::NONE,
         }
     }
 
@@ -126,7 +154,77 @@ impl Sprite {
     pub fn rotated(self, rotation: f32) -> Self {
         Self { rotation, ..self }
     }
+
+    /// `None` if nothing of the sprite would show.
+    fn placement(&self) -> Option<Placement<'_>> {
+        let alpha = self.alpha.clamp(0.0, 1.0);
+        let mut step = self.scale / self.texture.density;
+        if alpha <= 0.0 || step <= 0.0001 {
+            return None;
+        }
+        // The copy that is closest in size without being too small.
+        let levels = &self.texture.levels;
+        let mut level = 0;
+        while step <= 0.5 && level + 1 < levels.len() {
+            step *= 2.0;
+            level += 1;
+        }
+        let image = &levels[level];
+        let origin = if self.top_left {
+            (0.0, 0.0)
+        } else {
+            (image.width as f32 / 2.0, image.height as f32 / 2.0)
+        };
+        let (width, height) = (image.width as f32, image.height as f32);
+        // Half a texel around the image, where it fades to nothing, except
+        // where it is cut.
+        let right_edge = if self.crop.keep_width < 1.0 {
+            self.crop.keep_width.max(0.0) * width
+        } else {
+            width + 0.5
+        };
+        let top_edge = if self.crop.cut_top > 0.0 {
+            self.crop.cut_top.min(1.0) * height
+        } else {
+            -0.5
+        };
+        Some(Placement {
+            level,
+            image,
+            step,
+            origin,
+            flip: if self.flip { -1.0 } else { 1.0 },
+            alpha,
+            right_edge,
+            top_edge,
+        })
+    }
 }
+
+/// How a sprite lands on the picture, the same for both painters.
+struct Placement<'a> {
+    /// Which of the texture's copies `image` is.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    level: usize,
+    image: &'a Level,
+    /// Pixels of the picture per pixel of the image.
+    step: f32,
+    /// The pixel of the image that goes at the sprite's `at`.
+    origin: (f32, f32),
+    /// -1 mirrors the image.
+    flip: f32,
+    alpha: f32,
+    /// Where the shown part of the image ends on the right and starts at
+    /// the top, in its texels.
+    right_edge: f32,
+    top_edge: f32,
+}
+
+/// The depths a [`DepthMap`] tells apart, one color for each.
+pub const DEPTH_STEPS: usize = 256;
+
+/// The color of each depth, already multiplied by its alpha.
+pub type DepthColors = [[f32; 4]; DEPTH_STEPS];
 
 /// A shape given by how deep each pixel is in it, from 0 (outside) to 255.
 pub struct DepthMap {
@@ -138,8 +236,8 @@ pub struct DepthMap {
 
 pub enum Draw {
     Sprite(Sprite),
-    /// The colors, already multiplied by their alpha, are given by depth.
-    Shape(Arc<DepthMap>, Box<[[f32; 4]; 256]>),
+    /// A slider body, colored by how deep each pixel is in it.
+    Body(Body),
 }
 
 /// Rows drawn by one thread at a time.
@@ -154,8 +252,26 @@ static THREADS: LazyLock<Option<ThreadPool>> = LazyLock::new(|| {
         .ok()
 });
 
+/// The depth maps of the bodies drawn lately. Kept for the whole process so
+/// that [`render`] stays a plain function its callers need not change.
+static BODY_MAPS: LazyLock<Mutex<BodyCache>> = LazyLock::new(|| Mutex::new(BodyCache::new()));
+
+/// The depth map of each body among the draws, in their order.
+fn body_maps(draws: &[Draw]) -> Vec<Option<Arc<DepthMap>>> {
+    let mut cache = BODY_MAPS.lock().unwrap_or_else(PoisonError::into_inner);
+    cache.forget_unused();
+    draws
+        .iter()
+        .map(|draw| match draw {
+            Draw::Body(body) => cache.map_of(body),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Draws everything in order and returns it ready for GPUI, as BGRA.
 pub fn render(width: usize, height: usize, background: Color, draws: &[Draw]) -> RgbaImage {
+    let maps = body_maps(draws);
     let mut out = vec![0u8; width * height * 4];
     let mut paint = || {
         out.par_chunks_mut(width * 4 * BAND)
@@ -163,12 +279,13 @@ pub fn render(width: usize, height: usize, background: Color, draws: &[Draw]) ->
             .for_each(|(band, out)| {
                 let top = band * BAND;
                 let mut pixels = vec![background; out.len() / 4];
-                for draw in draws {
-                    match draw {
-                        Draw::Sprite(sprite) => draw_sprite(&mut pixels, width, top, sprite),
-                        Draw::Shape(map, colors) => {
-                            draw_shape(&mut pixels, width, top, map, colors)
+                for (draw, body_map) in draws.iter().zip(&maps) {
+                    match (draw, body_map) {
+                        (Draw::Sprite(sprite), _) => draw_sprite(&mut pixels, width, top, sprite),
+                        (Draw::Body(body), Some(map)) => {
+                            draw_shape(&mut pixels, width, top, map, &body.colors)
                         }
+                        (Draw::Body(_), None) => {}
                     }
                 }
                 for (out, [r, g, b]) in out.as_chunks_mut::<4>().0.iter_mut().zip(pixels) {
@@ -185,27 +302,21 @@ pub fn render(width: usize, height: usize, background: Color, draws: &[Draw]) ->
 }
 
 fn draw_sprite(pixels: &mut [Color], width: usize, top: usize, sprite: &Sprite) {
-    let alpha = sprite.alpha.clamp(0.0, 1.0);
-    let texture = &sprite.texture;
-    let mut step = sprite.scale / texture.density;
-    if alpha <= 0.0 || step <= 0.0001 {
+    let Some(Placement {
+        image: level,
+        step,
+        origin,
+        flip,
+        alpha,
+        right_edge,
+        top_edge,
+        ..
+    }) = sprite.placement()
+    else {
         return;
-    }
-    // The copy that is closest in size without being too small.
-    let mut level = 0;
-    while step <= 0.5 && level + 1 < texture.levels.len() {
-        step *= 2.0;
-        level += 1;
-    }
-    let level = &texture.levels[level];
-    let (w, h) = (level.width as f32, level.height as f32);
-    let origin = if sprite.top_left {
-        (0.0, 0.0)
-    } else {
-        (w / 2.0, h / 2.0)
     };
+    let (w, h) = (level.width as f32, level.height as f32);
     let (sin, cos) = sprite.rotation.sin_cos();
-    let flip = if sprite.flip { -1.0 } else { 1.0 };
 
     // The box around the four corners.
     let corners = [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)].map(|(x, y)| {
@@ -233,7 +344,7 @@ fn draw_sprite(pixels: &mut [Color], width: usize, top: usize, sprite: &Sprite) 
         let mut v = (dy * cos - dx * sin) / step + origin.1 - 0.5;
         let row = (y - top) * width;
         for pixel in &mut pixels[(row + x0).min(row + x1)..row + x1] {
-            if u > -1.0 && v > -1.0 && u < w && v < h {
+            if u > -1.0 && v > top_edge - 0.5 && u < right_edge - 0.5 && v < h {
                 let [r, g, b, a] = sample(level, u, v);
                 if a > 0.0 || r + g + b > 0.0 {
                     let keep = 1.0 - a * cover;
@@ -277,7 +388,7 @@ fn draw_shape(
     width: usize,
     top: usize,
     map: &DepthMap,
-    colors: &[[f32; 4]; 256],
+    colors: &DepthColors,
 ) {
     let rows = pixels.len() / width;
     for (y, line) in map.depth.chunks_exact(map.width).enumerate() {
@@ -325,6 +436,21 @@ mod tests {
         assert_eq!(at(&image, 41, 59), [255, 0, 0]);
         assert_eq!(at(&image, 38, 50), [0, 0, 0]);
         assert_eq!(at(&image, 50, 62), [0, 0, 0]);
+    }
+
+    #[test]
+    fn a_cropped_sprite_shows_only_its_part() {
+        let sprite = Sprite {
+            crop: Crop {
+                keep_width: 0.5,
+                cut_top: 0.25,
+            },
+            ..Sprite::new(&square([255, 0, 0, 255], 40, 1.0), (20.0, 20.0), 1.0, 1.0)
+        };
+        let image = render(40, 40, [0.0; 3], &[Draw::Sprite(sprite)]);
+        assert_eq!(at(&image, 5, 30), [255, 0, 0]);
+        assert_eq!(at(&image, 25, 30), [0, 0, 0], "right half cut");
+        assert_eq!(at(&image, 5, 5), [0, 0, 0], "top quarter cut");
     }
 
     #[test]

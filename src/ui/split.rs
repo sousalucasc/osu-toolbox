@@ -1,11 +1,14 @@
 //! Side panels around a main part, with handles in the gaps to resize them.
-//! The widths are remembered between launches.
+//! The widths are remembered between launches. In a window too small for them
+//! side by side, a switch at the top chooses which part to show.
 
-use std::collections::BTreeMap;
+use super::NoPreview;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme};
+use gpui_kit::component::button::{Button, ButtonGroup};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Selectable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
@@ -26,8 +29,7 @@ pub enum SidePanel {
     Collections,
     BeatmapDetails,
     TrainerBeatmaps,
-    SkinMix,
-    SkinResult,
+    SkinParts,
     CleanerChoices,
     MissingBeatmaps,
 }
@@ -56,8 +58,7 @@ impl SidePanel {
             SidePanel::Collections => "collections",
             SidePanel::BeatmapDetails => "beatmap-details",
             SidePanel::TrainerBeatmaps => "trainer-beatmaps",
-            SidePanel::SkinMix => "skin-mix",
-            SidePanel::SkinResult => "skin-result",
+            SidePanel::SkinParts => "skin-mix", // the old name, so saved widths still apply
             SidePanel::CleanerChoices => "cleaner-choices",
             SidePanel::MissingBeatmaps => "missing-beatmaps",
         }
@@ -68,11 +69,15 @@ impl SidePanel {
             SidePanel::Collections => "Collections",
             SidePanel::BeatmapDetails => "Beatmap details",
             SidePanel::TrainerBeatmaps => "Trainer beatmaps",
-            SidePanel::SkinMix => "Skin mix",
-            SidePanel::SkinResult => "Skin result",
+            SidePanel::SkinParts => "Skin parts",
             SidePanel::CleanerChoices => "Cleaner choices",
             SidePanel::MissingBeatmaps => "Missing beatmaps",
         }
+    }
+
+    /// The narrowest it gets, whatever the room.
+    fn min_width(self) -> f32 {
+        self.limits(0.0).min
     }
 
     /// `available` is the width of the screen without the gaps.
@@ -81,8 +86,7 @@ impl SidePanel {
             SidePanel::Collections => Limits::new(248.0, 200.0, 420.0),
             SidePanel::BeatmapDetails => Limits::new(304.0, 260.0, 480.0),
             SidePanel::TrainerBeatmaps => Limits::new(420.0, 320.0, 640.0),
-            SidePanel::SkinMix => Limits::new(256.0, 200.0, 400.0),
-            SidePanel::SkinResult => Limits::new(available * 0.44, 360.0, 900.0),
+            SidePanel::SkinParts => Limits::new(240.0, 200.0, 360.0),
             SidePanel::CleanerChoices => Limits::new(320.0, 300.0, 480.0),
             SidePanel::MissingBeatmaps => Limits::new(available * 0.5, 360.0, 1200.0),
         }
@@ -97,6 +101,9 @@ struct Shared {
     settings_file: Option<PathBuf>,
     /// Replaced on every change, so only the last one is written.
     save: Option<Task<()>>,
+    /// What each row shows when its parts don't fit side by side. Kept only
+    /// while the app runs.
+    shown_parts: HashMap<ElementId, Part>,
 }
 
 impl Global for Shared {}
@@ -107,6 +114,7 @@ pub fn init(settings_file: PathBuf, cx: &mut App) {
         widths: Settings::load_from(&settings_file).panel_widths,
         settings_file: Some(settings_file),
         save: None,
+        shown_parts: HashMap::new(),
     });
 }
 
@@ -168,6 +176,152 @@ fn fit(wanted: &[f32], limits: &[Limits], main_min: f32, available: f32) -> Vec<
         *width -= (*width - limits.min) * share;
     }
     widths
+}
+
+/// How many parts a row can have.
+const PART_COUNT: usize = 3;
+
+/// One of the parts of a row, in the order they are shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Part {
+    Left,
+    Main,
+    Right,
+}
+
+/// Shows `part` of a row, for when the player is done with another one. It
+/// changes nothing on screen while everything is side by side.
+pub fn show(row: &RowSpec, part: Part, cx: &mut App) {
+    show_part(row.id.into(), part, cx);
+}
+
+fn show_part(row: ElementId, part: Part, cx: &mut App) {
+    let shown_parts = &mut cx.default_global::<Shared>().shown_parts;
+    if shown_parts.insert(row, part) != Some(part) {
+        cx.refresh_windows();
+    }
+}
+
+/// How the parts of a row are laid out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    SideBySide,
+    /// The right panel takes the place of the main part, on a switch.
+    DetailsSwitched,
+    OneAtATime,
+}
+
+/// The layout for a row this wide, from the narrowest each part gets.
+fn layout_for(
+    row_width: f32,
+    main_min: f32,
+    left_min: Option<f32>,
+    right_min: Option<f32>,
+) -> Layout {
+    let left = left_min.map_or(0.0, |width| width + GAP);
+    let right = right_min.map_or(0.0, |width| GAP + width);
+    if left + main_min + right <= row_width {
+        Layout::SideBySide
+    } else if right_min.is_some() && left + main_min <= row_width {
+        Layout::DetailsSwitched
+    } else {
+        Layout::OneAtATime
+    }
+}
+
+fn row_width(window: &Window) -> f32 {
+    f32::from(window.viewport_size().width) - 2.0 * SCREEN_PADDING
+}
+
+/// Whether the row shows only one of its parts, for text that points at
+/// another one.
+pub fn shows_one_part_at_a_time(window: &Window, row: &RowSpec) -> bool {
+    let layout = layout_for(
+        row_width(window),
+        row.main.min_width,
+        row.left.map(|(panel, _)| panel.min_width()),
+        row.right.map(|(panel, _)| panel.min_width()),
+    );
+    layout == Layout::OneAtATime
+}
+
+/// A part that can be put on a switch, with its name there.
+type NamedPart = (Part, &'static str, AnyElement);
+
+/// One of `parts`, under a switch that chooses which.
+fn render_switched_parts(
+    row: &ElementId,
+    parts: Vec<NamedPart>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Div {
+    let chosen = cx.default_global::<Shared>().shown_parts.get(row).copied();
+    let shown_ix = parts
+        .iter()
+        .position(|(part, ..)| Some(*part) == chosen)
+        .unwrap_or(0);
+    let names: Vec<(Part, &'static str)> =
+        parts.iter().map(|(part, name, _)| (*part, *name)).collect();
+    let content = parts
+        .into_iter()
+        .nth(shown_ix)
+        .map(|(_, _, content)| content);
+    v_flex()
+        .size_full()
+        .gap_2()
+        .child(render_switch(row, names, shown_ix, window, cx))
+        .child(div().flex_1().min_h_0().children(content))
+}
+
+/// The switch over a part. Tab reaches the chosen option, and Left and Right
+/// move from there.
+fn render_switch(
+    row: &ElementId,
+    names: Vec<(Part, &'static str)>,
+    shown_ix: usize,
+    window: &mut Window,
+    cx: &mut App,
+) -> impl IntoElement {
+    let key = SharedString::from(format!("{row}-switch"));
+    let focus = window.use_keyed_state(key.clone(), cx, |_, cx| {
+        [(); PART_COUNT].map(|_| cx.focus_handle())
+    });
+    let focus = focus.read(cx).clone();
+    let options = names.iter().enumerate().map(|(ix, &(_, name))| {
+        Button::new(name)
+            .label(name)
+            .selected(ix == shown_ix)
+            .tab_stop(ix == shown_ix)
+            .track_focus(&focus[ix])
+            .debug_selector(move || format!("switch-{name}"))
+    });
+    let (row_clicked, row_typed) = (row.clone(), row.clone());
+    let names_typed = names.clone();
+    h_flex()
+        .id(key.clone())
+        .debug_selector(|| "split-switch".into())
+        .flex_none()
+        .child(
+            ButtonGroup::new(key)
+                .small()
+                .outline()
+                .children(options)
+                .on_click(move |picked: &Vec<usize>, _, cx| {
+                    if let Some(&(part, _)) = picked.first().and_then(|&ix| names.get(ix)) {
+                        show_part(row_clicked.clone(), part, cx);
+                    }
+                }),
+        )
+        .on_key_down(move |event, window, cx| {
+            let next_ix = match event.keystroke.key.as_str() {
+                "left" => shown_ix.saturating_sub(1),
+                "right" => (shown_ix + 1).min(names_typed.len() - 1),
+                _ => return,
+            };
+            focus[next_ix].focus(window, cx);
+            show_part(row_typed.clone(), names_typed[next_ix].0, cx);
+            cx.stop_propagation();
+        })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -232,15 +386,6 @@ impl Resize {
 struct DraggedHandle {
     row: ElementId,
     panel: SidePanel,
-}
-
-/// Nothing follows the pointer: the panel itself does.
-pub(super) struct NoPreview;
-
-impl Render for NoPreview {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        Empty
-    }
 }
 
 struct HandleState {
@@ -325,19 +470,37 @@ fn handle(row: &ElementId, resize: Resize, window: &mut Window, cx: &mut App) ->
         .on_key_down(move |event, window, cx| resize.key_down(&event.keystroke.key, window, cx))
 }
 
+/// What the parts of a screen's row are.
+pub struct RowSpec {
+    pub id: &'static str,
+    /// The panels and their names on the switch of a small window.
+    pub left: Option<(SidePanel, &'static str)>,
+    pub main: MainPart,
+    pub right: Option<(SidePanel, &'static str)>,
+}
+
+pub struct MainPart {
+    pub name: &'static str,
+    /// It never gets narrower than this for the sake of the panels.
+    pub min_width: f32,
+}
+
 /// A main part with up to one panel on each side. It fills its parent, which
 /// is as wide as the window less [`SCREEN_PADDING`] on both sides.
 #[derive(IntoElement)]
 pub struct Row {
+    spec: &'static RowSpec,
     id: ElementId,
-    left: Option<(SidePanel, AnyElement)>,
-    main: Option<(f32, AnyElement)>,
-    right: Option<(SidePanel, AnyElement)>,
+    left: Option<(SidePanel, &'static str, AnyElement)>,
+    main: Option<(f32, &'static str, AnyElement)>,
+    right: Option<(SidePanel, &'static str, AnyElement)>,
 }
 
-pub fn row(id: impl Into<ElementId>) -> Row {
+/// Lays out a row. Each part the spec has needs its content.
+pub fn row(spec: &'static RowSpec) -> Row {
     Row {
-        id: id.into(),
+        spec,
+        id: spec.id.into(),
         left: None,
         main: None,
         right: None,
@@ -345,33 +508,66 @@ pub fn row(id: impl Into<ElementId>) -> Row {
 }
 
 impl Row {
-    pub fn left(mut self, panel: SidePanel, content: impl IntoElement) -> Self {
-        self.left = Some((panel, content.into_any_element()));
+    pub fn left(mut self, content: impl IntoElement) -> Self {
+        let panel = self.spec.left;
+        self.left = panel.map(|(panel, name)| (panel, name, content.into_any_element()));
         self
     }
 
-    pub fn right(mut self, panel: SidePanel, content: impl IntoElement) -> Self {
-        self.right = Some((panel, content.into_any_element()));
+    pub fn right(mut self, content: impl IntoElement) -> Self {
+        let panel = self.spec.right;
+        self.right = panel.map(|(panel, name)| (panel, name, content.into_any_element()));
         self
     }
 
-    /// The part between the panels, which never gets narrower than `min_width`
-    /// for their sake.
-    pub fn main(mut self, min_width: f32, content: impl IntoElement) -> Self {
-        self.main = Some((min_width, content.into_any_element()));
+    pub fn main(mut self, content: impl IntoElement) -> Self {
+        let MainPart { name, min_width } = self.spec.main;
+        self.main = Some((min_width, name, content.into_any_element()));
         self
+    }
+
+    fn main_min(&self) -> f32 {
+        self.main.as_ref().map_or(0.0, |(min_width, ..)| *min_width)
+    }
+
+    /// Moves the parts that don't fit side by side under a switch, so that
+    /// only real columns are left.
+    fn arrange(&mut self, window: &mut Window, cx: &mut App) {
+        let left_min = self.left.as_ref().map(|(panel, ..)| panel.min_width());
+        let right_min = self.right.as_ref().map(|(panel, ..)| panel.min_width());
+        let main_min = self.main_min();
+        let layout = layout_for(row_width(window), main_min, left_min, right_min);
+        if layout == Layout::SideBySide {
+            return;
+        }
+
+        let mut parts = Vec::new();
+        if layout == Layout::OneAtATime {
+            if let Some((_, name, content)) = self.left.take() {
+                parts.push((Part::Left, name, content));
+            }
+        }
+        if let Some((_, name, content)) = self.main.take() {
+            parts.push((Part::Main, name, content));
+        }
+        if let Some((_, name, content)) = self.right.take() {
+            parts.push((Part::Right, name, content));
+        }
+        // The switched parts take the main column.
+        let content = render_switched_parts(&self.id, parts, window, cx).into_any_element();
+        self.main = Some((main_min, "", content));
     }
 
     /// How each panel is shown and resized, the left one first.
     fn resizes(&self, window: &Window, cx: &mut App) -> Vec<Resize> {
         let mut panels = Vec::new();
-        if let Some((panel, _)) = &self.left {
+        if let Some((panel, ..)) = &self.left {
             panels.push((*panel, Side::Left));
         }
-        if let Some((panel, _)) = &self.right {
+        if let Some((panel, ..)) = &self.right {
             panels.push((*panel, Side::Right));
         }
-        let main_min = self.main.as_ref().map_or(0.0, |(min_width, _)| *min_width);
+        let main_min = self.main_min();
         let gaps = GAP * panels.len() as f32;
         let available = f32::from(window.viewport_size().width) - 2.0 * SCREEN_PADDING - gaps;
 
@@ -405,7 +601,8 @@ impl Row {
 }
 
 impl RenderOnce for Row {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        self.arrange(window, cx);
         let resizes = self.resizes(window, cx);
         let resize_of = |side| resizes.iter().copied().find(|resize| resize.side == side);
         let (left_resize, right_resize) = (resize_of(Side::Left), resize_of(Side::Right));
@@ -424,11 +621,14 @@ impl RenderOnce for Row {
         h_flex()
             .id(self.id)
             .size_full()
-            .when_some(left_resize.zip(self.left), |row, (resize, (_, content))| {
-                row.child(side_panel(resize, content, "split-left"))
-            })
+            .when_some(
+                left_resize.zip(self.left),
+                |row, (resize, (_, _, content))| {
+                    row.child(side_panel(resize, content, "split-left"))
+                },
+            )
             .children(left_handle)
-            .when_some(self.main, |row, (_, content)| {
+            .when_some(self.main, |row, (_, _, content)| {
                 row.child(
                     v_flex()
                         .debug_selector(|| "split-main".into())
@@ -441,7 +641,9 @@ impl RenderOnce for Row {
             .children(right_handle)
             .when_some(
                 right_resize.zip(self.right),
-                |row, (resize, (_, content))| row.child(side_panel(resize, content, "split-right")),
+                |row, (resize, (_, _, content))| {
+                    row.child(side_panel(resize, content, "split-right"))
+                },
             )
             .on_drag_move::<DraggedHandle>(move |event, window, cx| {
                 let dragged = event.drag(cx);
@@ -471,15 +673,28 @@ mod tests {
 
     use gpui_kit::base::Root;
     use gpui_kit::{
-        div, point, px, size, AppContext, Context, IntoElement, Modifiers, MouseButton,
-        MouseDownEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, Styled, TestAppContext,
-        VisualTestContext, Window,
+        div, point, px, size, AppContext, Context, InteractiveElement, IntoElement, Modifiers,
+        MouseButton, MouseDownEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, Styled,
+        TestAppContext, VisualTestContext, Window,
     };
 
-    use super::{fit, init, row, Limits, SidePanel, SCREEN_PADDING};
+    use super::{
+        fit, init, layout_for, row, show, Layout, Limits, MainPart, Part, RowSpec, SidePanel,
+        SCREEN_PADDING,
+    };
     use crate::settings::Settings;
 
     const MAIN_MIN: f32 = 480.0;
+
+    const TEST_ROW: RowSpec = RowSpec {
+        id: "test",
+        left: Some((SidePanel::Collections, "Collections")),
+        main: MainPart {
+            name: "Beatmaps",
+            min_width: MAIN_MIN,
+        },
+        right: Some((SidePanel::BeatmapDetails, "Details")),
+    };
 
     fn two_panels() -> [Limits; 2] {
         [SidePanel::Collections, SidePanel::BeatmapDetails].map(|panel| panel.limits(1700.0))
@@ -514,11 +729,13 @@ mod tests {
 
     impl Render for Screen {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let content =
+                |name: &'static str| div().size_full().debug_selector(move || name.into());
             div().size_full().px(px(SCREEN_PADDING)).child(
-                row("test")
-                    .left(SidePanel::Collections, div())
-                    .main(MAIN_MIN, div())
-                    .right(SidePanel::BeatmapDetails, div()),
+                row(&TEST_ROW)
+                    .left(content("in-left"))
+                    .main(content("in-main"))
+                    .right(content("in-right")),
             )
         }
     }
@@ -533,9 +750,27 @@ mod tests {
             Root::new(screen, window, cx)
         });
         cx.update(|window, _| window.activate_window());
+        resize(width, cx);
+        cx
+    }
+
+    fn resize(width: f32, cx: &mut VisualTestContext) {
         cx.simulate_resize(size(px(width), px(700.)));
         cx.run_until_parked();
-        cx
+    }
+
+    /// Which of the parts of the test screen are painted.
+    fn painted(cx: &mut VisualTestContext) -> Vec<&'static str> {
+        ["in-left", "in-main", "in-right"]
+            .into_iter()
+            .filter(|part| cx.debug_bounds(part).is_some())
+            .collect()
+    }
+
+    fn click(part: &'static str, cx: &mut VisualTestContext) {
+        let at = center_of(part, cx);
+        cx.simulate_click(at, Modifiers::default());
+        cx.run_until_parked();
     }
 
     fn settings_with(widths: &[(&str, f32)]) -> (tempfile::TempDir, PathBuf) {
@@ -667,5 +902,70 @@ mod tests {
         drag("split-handle-left", 60.0, cx);
         cx.simulate_keystrokes("right");
         assert_eq!(width_of("split-left", cx), 308.0);
+    }
+
+    #[test]
+    fn the_layout_follows_the_room() {
+        let collections = |row_width| layout_for(row_width, 480.0, Some(200.0), Some(260.0));
+        // 200 + 8 + 480 + 8 + 260
+        assert_eq!(collections(956.0), Layout::SideBySide);
+        assert_eq!(collections(955.0), Layout::DetailsSwitched);
+        assert_eq!(collections(688.0), Layout::DetailsSwitched);
+        assert_eq!(collections(687.0), Layout::OneAtATime);
+        // Without a right panel there are no details to put on a switch.
+        let trainer = |row_width| layout_for(row_width, 440.0, Some(320.0), None);
+        assert_eq!(trainer(768.0), Layout::SideBySide);
+        assert_eq!(trainer(767.0), Layout::OneAtATime);
+    }
+
+    #[gpui_kit::test]
+    fn a_window_of_900_puts_the_details_on_a_switch(cx: &mut TestAppContext) {
+        let (_dir, file) = settings_with(&[]);
+        let cx = shown(&file, 900.0, cx);
+        assert_eq!(painted(cx), ["in-left", "in-main"]);
+        assert!(cx.debug_bounds("split-handle-left").is_some());
+        assert!(cx.debug_bounds("split-handle-right").is_none());
+        click("switch-Details", cx);
+        assert_eq!(painted(cx), ["in-left", "in-right"]);
+        // Growing back shows everything.
+        resize(1080.0, cx);
+        assert_eq!(painted(cx), ["in-left", "in-main", "in-right"]);
+        assert!(cx.debug_bounds("switch-Details").is_none());
+        // The choice is still there when the window shrinks again.
+        resize(760.0, cx);
+        assert_eq!(painted(cx), ["in-left", "in-right"]);
+    }
+
+    #[gpui_kit::test]
+    fn a_window_of_640_shows_one_part_at_a_time(cx: &mut TestAppContext) {
+        let (_dir, file) = settings_with(&[]);
+        let cx = shown(&file, 640.0, cx);
+        assert_eq!(painted(cx), ["in-left"]);
+        assert!(cx.debug_bounds("split-handle-left").is_none());
+        let full = 640.0 - 2.0 * SCREEN_PADDING;
+        assert_eq!(width_of("in-left", cx), full);
+        click("switch-Beatmaps", cx);
+        assert_eq!(painted(cx), ["in-main"]);
+        cx.update(|_, cx| show(&TEST_ROW, Part::Right, cx));
+        cx.run_until_parked();
+        assert_eq!(painted(cx), ["in-right"]);
+        // The switch is 8px above the part, at the left.
+        let switch = cx.debug_bounds("split-switch").unwrap();
+        let part = cx.debug_bounds("in-right").unwrap();
+        assert_eq!(part.top() - switch.bottom(), px(8.));
+        assert_eq!(switch.left(), part.left());
+    }
+
+    #[gpui_kit::test]
+    fn the_switch_works_with_the_keyboard(cx: &mut TestAppContext) {
+        let (_dir, file) = settings_with(&[]);
+        let cx = shown(&file, 640.0, cx);
+        cx.simulate_keystrokes("tab right");
+        assert_eq!(painted(cx), ["in-main"]);
+        // The focus went along, and the ends stop.
+        cx.simulate_keystrokes("right right");
+        assert_eq!(painted(cx), ["in-right"]);
+        cx.simulate_keystrokes("left");
+        assert_eq!(painted(cx), ["in-main"]);
     }
 }

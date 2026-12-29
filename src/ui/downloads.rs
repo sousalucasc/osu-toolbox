@@ -1,7 +1,7 @@
 //! Downloads: finds what is missing from the collections and downloads it,
 //! along with any pasted links.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -12,15 +12,16 @@ use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::split::{self, SidePanel};
+use super::confirm::{self, Question, Request};
+use super::split::{self, Part, SidePanel};
 use super::{clipped, count, empty, icon, panel, panel_header, thousands};
-use crate::download::finder::Finder;
+use crate::download::finder::{self, Finder};
 use crate::download::queue::{self, Job, Queue, State};
 use crate::download::server::Server;
 use crate::links::{self, MapLink};
-use crate::osu::collection_db::{free_name, Collection};
+use crate::osu::collection_db::{free_name, remove_beatmaps, Collection};
 use crate::platform;
-use crate::store::{Store, StoreEvent};
+use crate::store::{Library, Store, StoreEvent};
 
 /// Where the beatmaps of pasted links go besides the Songs folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,9 +44,96 @@ struct Availability {
     offline: usize,
 }
 
+/// The row that holds the screen.
+const SPLIT: split::RowSpec = split::RowSpec {
+    id: "downloads",
+    left: Some((SidePanel::MissingBeatmaps, "Missing")),
+    main: split::MainPart {
+        name: "Queue",
+        min_width: 440.0,
+    },
+    right: None,
+};
+
+/// A collection with missing beatmaps.
+struct MissingRow {
+    collection: usize,
+    missing: usize,
+    state: Availability,
+}
+
+/// What the last search says about what is missing. Worked out when the search
+/// or the collections change, not on every frame.
+#[derive(Default)]
+struct Found {
+    searching: bool,
+    searched: bool,
+    error: Option<String>,
+    /// The sets missing from the collections that can be downloaded.
+    missing_sets: HashSet<i32>,
+    /// The missing beatmaps that the search found on no server.
+    missing_on_no_server: HashSet<String>,
+    rows: Vec<MissingRow>,
+}
+
+impl Found {
+    fn new(progress: finder::Progress, library: &Library) -> Self {
+        let missing = library.all_missing();
+        let missing_sets = missing
+            .iter()
+            .filter_map(|md5| progress.sets.get(*md5).copied())
+            .filter(|set| !library.has(MapLink::Set(*set)))
+            .collect();
+        let mut missing_on_no_server = HashSet::new();
+        if progress.done && !progress.running {
+            let nowhere = missing
+                .iter()
+                .filter(|md5| progress.not_in_index.contains(**md5));
+            missing_on_no_server = nowhere.map(|md5| (*md5).clone()).collect();
+        }
+        Self {
+            searching: progress.running,
+            searched: progress.done,
+            missing_sets,
+            missing_on_no_server,
+            rows: missing_rows(&progress.sets, library),
+            error: progress.error,
+        }
+    }
+}
+
+/// The ones with the most to download first.
+fn missing_rows(sets: &HashMap<String, i32>, library: &Library) -> Vec<MissingRow> {
+    let collections = library.collections().iter().enumerate();
+    let mut rows: Vec<_> = collections
+        .filter(|(ix, _)| library.missing(*ix) > 0)
+        .map(|(ix, c)| {
+            let mut state = Availability::default();
+            for md5 in library.missing_md5s(c) {
+                match sets.get(md5) {
+                    None => state.offline += 1,
+                    Some(set) if library.has(MapLink::Set(*set)) => state.other_version += 1,
+                    Some(set) => {
+                        state.online += 1;
+                        state.sets.insert(*set);
+                    }
+                }
+            }
+            MissingRow {
+                collection: ix,
+                missing: library.missing(ix),
+                state,
+            }
+        })
+        .collect();
+    rows.sort_by_key(|row| std::cmp::Reverse((row.state.online, row.missing)));
+    rows
+}
+
 pub struct DownloadsView {
     store: Entity<Store>,
     finder: Finder,
+    found: Found,
     queue: Queue,
     destination: Destination,
     /// Pasted links whose beatmaps still have to go to the destination.
@@ -58,7 +146,7 @@ pub struct DownloadsView {
 
 impl DownloadsView {
     pub fn new(store: Entity<Store>, cx: &mut Context<Self>) -> Self {
-        Self {
+        let mut view = Self {
             _subscription: cx.subscribe(&store, |this: &mut Self, _, event, cx| {
                 if let StoreEvent::Loaded = event {
                     this.count_waiting(cx);
@@ -66,34 +154,69 @@ impl DownloadsView {
                         this.find(cx);
                     }
                 }
+                if let StoreEvent::Loaded | StoreEvent::CollectionsChanged = event {
+                    this.refresh_found(cx);
+                }
                 cx.notify();
             }),
             store,
             finder: Finder::new(&platform::data_dir()),
+            found: Found::default(),
             queue: Queue::default(),
             destination: Destination::None,
             to_collect: Vec::new(),
             waiting_for_import: 0,
             message: None,
             watching: None,
-        }
+        };
+        view.refresh_found(cx);
+        view
     }
 
-    /// The sets missing from the collections that can be downloaded.
-    fn missing_sets(&self, cx: &App) -> HashSet<i32> {
-        let found = self.finder.progress().sets;
+    fn refresh_found(&mut self, cx: &App) {
         let library = &self.store.read(cx).library;
-        library
-            .all_missing()
-            .into_iter()
-            .filter_map(|md5| found.get(md5).copied())
-            .filter(|set| !library.has(MapLink::Set(*set)))
-            .collect()
+        self.found = Found::new(self.finder.progress(), library);
+    }
+
+    fn ask_to_remove_missing_on_no_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let md5s = self.found.missing_on_no_server.clone();
+        if md5s.is_empty() {
+            return;
+        }
+        let subject = if md5s.len() == 1 { "It is" } else { "They are" };
+        let view = cx.entity();
+        let request = Request {
+            question: Question {
+                title: format!(
+                    "Remove {} from every collection?",
+                    count(md5s.len(), "beatmap", "beatmaps")
+                ),
+                message: format!("{subject} not on any server. You can undo this."),
+                rows: Vec::new(),
+                action: "remove".to_owned(),
+            },
+            extra: None,
+            run: Box::new(move |_, _, cx| {
+                view.update(cx, |this, cx| this.remove_from_every_collection(&md5s, cx));
+            }),
+        };
+        confirm::ask(request, window, cx);
+    }
+
+    fn remove_from_every_collection(&mut self, md5s: &HashSet<String>, cx: &mut Context<Self>) {
+        self.store.update(cx, |store, cx| {
+            let done = format!(
+                "Removed {} from every collection",
+                count(md5s.len(), "missing beatmap", "missing beatmaps")
+            );
+            let change = |collections: &mut Vec<Collection>| remove_beatmaps(collections, md5s);
+            store.edit_collections(done, change, cx);
+        });
     }
 
     /// For the sidebar.
-    pub fn badge(&self, cx: &App) -> usize {
-        self.missing_sets(cx).len()
+    pub fn badge(&self) -> usize {
+        self.found.missing_sets.len()
     }
 
     fn count_waiting(&mut self, cx: &mut Context<Self>) {
@@ -113,9 +236,10 @@ impl DownloadsView {
                 .await;
             let more = this.update(cx, |this, cx| {
                 cx.notify();
-                let running = this.queue.is_running() || this.finder.progress().running;
+                let running = this.queue.is_running() || this.finder.is_running();
                 if !running {
                     this.watching = None;
+                    this.refresh_found(cx);
                     this.count_waiting(cx);
                     this.collect(cx);
                 }
@@ -131,6 +255,7 @@ impl DownloadsView {
         let missing = self.store.read(cx).library.all_missing();
         let missing = missing.into_iter().cloned().collect();
         self.finder.start(missing);
+        self.refresh_found(cx);
         self.watch(cx);
     }
 
@@ -245,29 +370,7 @@ impl DownloadsView {
     }
 
     fn render_missing(&self, cx: &mut Context<Self>) -> AnyElement {
-        let library = self.store.read(cx).library.clone();
-        let found = self.finder.progress();
-        let mut rows: Vec<_> = library
-            .collections()
-            .iter()
-            .enumerate()
-            .filter(|(ix, _)| library.missing(*ix) > 0)
-            .map(|(ix, c)| {
-                let mut state = Availability::default();
-                for md5 in library.missing_md5s(c) {
-                    match found.sets.get(md5) {
-                        None => state.offline += 1,
-                        Some(set) if library.has(MapLink::Set(*set)) => state.other_version += 1,
-                        Some(set) => {
-                            state.online += 1;
-                            state.sets.insert(*set);
-                        }
-                    }
-                }
-                (c, library.missing(ix), state)
-            })
-            .collect();
-        if rows.is_empty() {
+        if self.found.rows.is_empty() {
             return empty(
                 "check",
                 "Nothing missing",
@@ -276,124 +379,183 @@ impl DownloadsView {
             )
             .into_any_element();
         }
-        rows.sort_by_key(|(_, missing, s)| std::cmp::Reverse((s.online, *missing)));
+        let library = self.store.read(cx).library.clone();
         let jobs = self.queue.jobs();
-        let theme = cx.theme();
+        let rows: Vec<_> = self
+            .found
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(ix, row)| {
+                let collection = library.collections().get(row.collection)?;
+                Some(self.render_missing_row(ix, row, collection, &jobs, cx))
+            })
+            .collect();
         v_flex()
             .id("missing")
             .size_full()
             .px_5()
             .pb_5()
             .gap_5()
-            .children(
-                rows.into_iter()
-                    .enumerate()
-                    .map(|(ix, (collection, missing, state))| {
-                        let total = collection.beatmap_md5s.len();
-                        let mut details = vec![format!(
-                            "{} of {} installed",
-                            thousands(total - missing),
-                            thousands(total)
-                        )];
-                        if !found.done {
-                            details.push(format!("{} missing", thousands(missing)));
-                        } else {
-                            for (n, what) in [
-                                (state.other_version, "in another version"),
-                                (state.offline, "not online"),
-                            ] {
-                                if n > 0 {
-                                    details.push(format!("{} {what}", thousands(n)));
-                                }
-                            }
-                        }
-                        let queued = state
-                            .sets
-                            .iter()
-                            .all(|id| jobs.iter().any(|j| j.link == MapLink::Set(*id)));
-                        v_flex()
-                            .gap_2()
-                            .child(
-                                h_flex()
-                                    .h(px(24.))
-                                    .gap_3()
-                                    .child(
-                                        clipped(("collection", ix), collection.name.clone())
-                                            .flex_1(),
-                                    )
-                                    .when(state.online > 0, |el| {
-                                        el.child(
-                                            Button::new(("download", ix))
-                                                .outline()
-                                                .small()
-                                                .label(if queued {
-                                                    "In queue".to_owned()
-                                                } else {
-                                                    format!("Download {}", state.online)
-                                                })
-                                                .disabled(queued)
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.download_sets(&state.sets, cx)
-                                                })),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                Progress::new(ix)
-                                    .h(px(4.))
-                                    .value((total - missing) as f32 / total as f32 * 100.0)
-                                    .accessibility_label(format!("{}: installed", collection.name)),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(details.join(" · ")),
-                            )
-                    }),
-            )
+            .children(rows)
             .overflow_y_scrollbar()
             .into_any_element()
     }
 
-    /// Checks the server for what is missing and downloads it.
-    fn render_finder(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let progress = self.finder.progress();
+    fn render_missing_row(
+        &self,
+        ix: usize,
+        row: &MissingRow,
+        collection: &Collection,
+        jobs: &[Job],
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let MissingRow { missing, state, .. } = row;
+        let total = collection.beatmap_md5s.len();
+        let mut details = vec![format!(
+            "{} of {} installed",
+            thousands(total - missing),
+            thousands(total)
+        )];
+        if !self.found.searched {
+            details.push(format!("{} missing", thousands(*missing)));
+        } else {
+            for (n, what) in [
+                (state.other_version, "in another version"),
+                (state.offline, "not online"),
+            ] {
+                if n > 0 {
+                    details.push(format!("{} {what}", thousands(n)));
+                }
+            }
+        }
+        let queued = state
+            .sets
+            .iter()
+            .all(|id| jobs.iter().any(|j| j.link == MapLink::Set(*id)));
+        let download = (state.online > 0).then(|| {
+            let sets = state.sets.clone();
+            Button::new(("download", ix))
+                .outline()
+                .small()
+                .label(if queued {
+                    "In queue".to_owned()
+                } else {
+                    format!("Download {}", state.online)
+                })
+                .disabled(queued)
+                .on_click(cx.listener(move |this, click, _, cx| {
+                    this.download_sets(&sets, cx);
+                    show_queue_after(click, cx);
+                }))
+        });
+        v_flex()
+            .gap_2()
+            .child(
+                h_flex()
+                    .h(px(24.))
+                    .gap_3()
+                    .child(clipped(("collection", ix), collection.name.clone()).flex_1())
+                    .children(download),
+            )
+            .child(
+                Progress::new(ix)
+                    .h(px(4.))
+                    .value((total - missing) as f32 / total as f32 * 100.0)
+                    .accessibility_label(format!("{}: installed", collection.name)),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(details.join(" · ")),
+            )
+    }
+
+    /// Downloads what the search found, or searches.
+    fn render_finder_action(&self, cx: &mut Context<Self>) -> Button {
         let jobs = self.queue.jobs();
-        let missing = self.missing_sets(cx);
-        let mut sets = missing.clone();
+        let mut sets = self.found.missing_sets.clone();
         sets.retain(|id| !jobs.iter().any(|j| j.link == MapLink::Set(*id)));
-        let note = match (&progress, missing.len()) {
-            (p, _) if p.running => "Checking…".to_owned(),
-            (p, _) if !p.done => String::new(),
-            (_, 0) => "Everything the server has is installed".to_owned(),
-            (_, n) => format!("{} available", count(n, "set", "sets")),
-        };
-        let action = if progress.done && !sets.is_empty() {
-            Button::new("download-all")
+        if self.found.searched && !sets.is_empty() {
+            return Button::new("download-all")
                 .primary()
                 .icon(icon("download"))
                 .label("Download all")
-                .on_click(cx.listener(move |this, _, _, cx| this.download_sets(&sets, cx)))
-        } else {
-            Button::new("find")
-                .map(|b| {
-                    if progress.done {
-                        b.outline()
-                    } else {
-                        b.primary()
-                    }
-                })
-                .icon(icon("search"))
-                .label("Check collections")
-                .loading(progress.running)
-                .on_click(cx.listener(|this, _, _, cx| this.find(cx)))
+                .on_click(cx.listener(move |this, click, _, cx| {
+                    this.download_sets(&sets, cx);
+                    show_queue_after(click, cx);
+                }));
+        }
+        Button::new("find")
+            .debug_selector(|| "find".into())
+            .map(|b| {
+                if self.found.searched {
+                    b.outline()
+                } else {
+                    b.primary()
+                }
+            })
+            .icon(icon("search"))
+            .label("Check collections")
+            .loading(self.found.searching)
+            .on_click(cx.listener(|this, _, _, cx| this.find(cx)))
+    }
+
+    /// Checks the server for what is missing and downloads it.
+    fn render_finder(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let note = match self.found.missing_sets.len() {
+            _ if self.found.searching => "Checking…".to_owned(),
+            _ if !self.found.searched => String::new(),
+            0 => "Everything the server has is installed".to_owned(),
+            n => format!("{} available", count(n, "set", "sets")),
         };
-        let warning = cx.theme().warning;
+        let action = self.render_finder_action(cx);
+        let missing_on_no_server = self.found.missing_on_no_server.len();
+        let remove = (missing_on_no_server > 0).then(|| {
+            Button::new("remove-missing-on-no-server")
+                .debug_selector(|| "remove-missing-on-no-server".into())
+                .outline()
+                .small()
+                .label(format!(
+                    "Remove {} not on any server",
+                    thousands(missing_on_no_server)
+                ))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.ask_to_remove_missing_on_no_server(window, cx)
+                }))
+        });
+        // The wrapper has its own selector, so that it does not replace the
+        // button's.
+        let actions = h_flex()
+            .ml_auto()
+            .min_w_0()
+            .flex_wrap()
+            .justify_end()
+            .gap_2()
+            .children(remove)
+            .child(
+                div()
+                    .debug_selector(|| "finder-action".into())
+                    .child(action.small()),
+            );
+        // In a narrow panel the actions go under the title. The note gets its
+        // own line, so the buttons never cut it short.
+        let header = panel_header("Missing from collections", "", cx)
+            .h_auto()
+            .min_h(px(48.))
+            .py_2()
+            .flex_wrap()
+            .child(actions);
+        let theme = cx.theme();
+        let (warning, muted) = (theme.warning, theme.muted_foreground);
+        let note =
+            (!note.is_empty()).then(|| div().px_4().pb_2().text_xs().text_color(muted).child(note));
         v_flex()
             .flex_shrink_0()
-            .child(panel_header("Missing from collections", note, cx).child(action.small()))
-            .children(progress.error.map(|error| {
+            .child(header)
+            .children(note)
+            .children(self.found.error.clone().map(|error| {
                 div()
                     .px_4()
                     .pb_2()
@@ -644,6 +806,14 @@ impl DownloadsView {
     }
 }
 
+/// Shows the queue after a click that added to it. Not after a key press: the
+/// button may go out of sight, and the keyboard would go with it.
+fn show_queue_after(click: &ClickEvent, cx: &mut App) {
+    if !click.is_keyboard() {
+        split::show(&SPLIT, Part::Main, cx);
+    }
+}
+
 fn megabytes(bytes: u64) -> String {
     format!("{:.1} MB", bytes as f64 / 1_000_000.0)
 }
@@ -654,6 +824,7 @@ impl Render for DownloadsView {
         let finder = self.render_finder(cx).into_any_element();
         let missing_list = self.render_missing(cx);
         let paste = Button::new("paste")
+            .debug_selector(|| "paste".into())
             .primary()
             .small()
             .icon(icon("clipboard-paste"))
@@ -695,9 +866,7 @@ impl Render for DownloadsView {
             .children(import)
             .child(div().flex_1().min_h_0().child(queue))
             .child(destination);
-        split::row("downloads")
-            .left(SidePanel::MissingBeatmaps, missing_panel)
-            .main(440.0, queue_panel)
+        split::row(&SPLIT).left(missing_panel).main(queue_panel)
     }
 }
 
@@ -705,11 +874,31 @@ impl Render for DownloadsView {
 mod tests {
     // Not `super::*`: it would replace #[test] with GPUI's own.
     use gpui_kit::base::Root;
-    use gpui_kit::{px, size, AppContext, ClipboardItem, TestAppContext};
+    use gpui_kit::{
+        div, px, size, AppContext, ClipboardItem, Context, Entity, IntoElement, Modifiers,
+        MouseButton, ParentElement, Render, Styled, TestAppContext, VisualTestContext, Window,
+    };
+
+    use std::time::Duration;
 
     use super::Server;
-    use super::{Destination, DownloadsView, MapLink};
+    use super::{Collection, Destination, DownloadsView, Finder, MapLink, Store};
+    use crate::settings::Settings;
     use crate::store::tests::FakeOsu;
+    use crate::ui::confirm::{Confirm, HOLD_TIME};
+    use crate::ui::split;
+
+    /// The view, padded like a screen in the app.
+    struct Screen(Entity<DownloadsView>);
+
+    impl Render for Screen {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .px(px(split::SCREEN_PADDING))
+                .child(self.0.clone())
+        }
+    }
 
     #[gpui_kit::test]
     fn pasted_links_go_to_the_chosen_collection(cx: &mut TestAppContext) {
@@ -760,10 +949,11 @@ mod tests {
         let (_, cx) = cx.add_window_view(|window, cx| {
             let view = cx.new(|cx| DownloadsView::new(store, cx));
             shown = Some(view.clone());
-            Root::new(view, window, cx)
+            let screen = cx.new(|_| Screen(view));
+            Root::new(screen, window, cx)
         });
-        // The narrowest the queue's panel gets.
-        cx.simulate_resize(size(px(808.), px(620.)));
+        // The narrowest the queue's panel gets beside the other one.
+        cx.simulate_resize(size(px(824.), px(620.)));
         cx.write_to_clipboard(ClipboardItem::new_string(
             "https://osu.ppy.sh/beatmapsets/39804".into(),
         ));
@@ -785,5 +975,229 @@ mod tests {
         assert!(button.right() <= panel.right(), "{button:?} {panel:?}");
         let name = cx.debug_bounds("destination").unwrap();
         assert!(name.right() <= button.left(), "{name:?} {button:?}");
+    }
+
+    struct WithConfirm {
+        view: Entity<DownloadsView>,
+        confirm: Entity<Confirm>,
+    }
+
+    impl Render for WithConfirm {
+        fn render(&mut self, _: &mut gpui_kit::Window, _: &mut Context<Self>) -> impl IntoElement {
+            let content = div().size_full().relative();
+            content.child(self.view.clone()).child(self.confirm.clone())
+        }
+    }
+
+    /// Nothing is installed. "Farm" has "aa" and "bb", "Jumps" has "bb" and
+    /// "cc", and the server only has "cc".
+    fn searched<'a>(
+        osu: &FakeOsu,
+        cx: &'a mut TestAppContext,
+    ) -> (
+        Entity<DownloadsView>,
+        Entity<Store>,
+        &'a mut VisualTestContext,
+    ) {
+        std::fs::create_dir_all(osu.0.join("data")).unwrap();
+        std::fs::write(osu.0.join("data/bbd-index.json"), r#"{"cc":[12,1]}"#).unwrap();
+        cx.update(gpui_kit::init);
+        let store = cx.new(|_| osu.store());
+        store.update(cx, |store, cx| {
+            let change = |c: &mut Vec<Collection>| {
+                c[0].beatmap_md5s.push("bb".into());
+                c.push(Collection {
+                    name: "Jumps".into(),
+                    beatmap_md5s: vec!["bb".into(), "cc".into()],
+                });
+            };
+            assert!(store.edit_collections("Added", change, cx));
+        });
+        let mut made = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let confirm = Confirm::shared(store.clone(), window, cx);
+            let view = cx.new(|cx| DownloadsView::new(store.clone(), cx));
+            made = Some(view.clone());
+            let screen = cx.new(|_| WithConfirm { view, confirm });
+            Root::new(screen, window, cx)
+        });
+        let view = made.unwrap();
+        let data = osu.0.join("data");
+        view.update(cx, |view, cx| {
+            view.finder = Finder::new(&data);
+            view.find(cx);
+        });
+        // The search is on its own thread, not on the test's clock.
+        while view.read_with(cx, |view, _| view.finder.progress().running) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Lets the view see that the search ended.
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        (view, store, cx)
+    }
+
+    #[gpui_kit::test]
+    fn what_no_server_has_is_removed_from_every_collection_after_asking(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("on-no-server");
+        let (view, store, cx) = searched(&osu, cx);
+        let before = osu.saved();
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.found.missing_on_no_server,
+                ["aa".into(), "bb".into()].into()
+            );
+        });
+
+        let remove = cx
+            .debug_bounds("remove-missing-on-no-server")
+            .unwrap()
+            .center();
+        cx.simulate_click(remove, Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(osu.saved(), before, "it asks first");
+
+        let button = cx.debug_bounds("hold-to-delete").unwrap().center();
+        cx.simulate_mouse_down(button, MouseButton::Left, Modifiers::default());
+        cx.executor().advance_clock(HOLD_TIME);
+        cx.run_until_parked();
+        assert!(osu.saved()[0].1.is_empty());
+        assert_eq!(osu.saved()[1].1, ["cc"]);
+        assert!(cx.debug_bounds("remove-missing-on-no-server").is_none());
+
+        store.update(cx, |store, cx| store.undo(cx));
+        assert_eq!(osu.saved(), before);
+    }
+
+    #[gpui_kit::test]
+    fn what_was_not_looked_up_is_not_said_to_be_nowhere(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("added-after-search");
+        let (view, store, cx) = searched(&osu, cx);
+        store.update(cx, |store, cx| {
+            let change = |c: &mut Vec<Collection>| c[0].beatmap_md5s.push("dd".into());
+            assert!(store.edit_collections("Added", change, cx));
+        });
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.found.missing_on_no_server,
+                ["aa".into(), "bb".into()].into()
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn both_actions_fit_in_the_narrowest_missing_panel(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("narrow-actions");
+        cx.update(|cx| {
+            let settings = Settings {
+                osu_dir: None,
+                panel_widths: [("missing-beatmaps".to_owned(), 360.0)].into(),
+            };
+            let file = osu.0.join("settings.json");
+            settings.save_to(&file).unwrap();
+            split::init(file, cx);
+        });
+        let (_, _, cx) = searched(&osu, cx);
+        cx.simulate_resize(size(px(1080.), px(620.)));
+        cx.run_until_parked();
+
+        let panel = cx.debug_bounds("split-left").unwrap();
+        assert_eq!(panel.size.width, px(360.));
+        for action in ["remove-missing-on-no-server", "finder-action"] {
+            let button = cx.debug_bounds(action).unwrap();
+            assert!(button.left() >= panel.left(), "{action} {button:?}");
+            assert!(button.right() <= panel.right(), "{action} {button:?}");
+        }
+    }
+
+    /// Run with `--release --ignored --nocapture`.
+    #[gpui_kit::test]
+    #[ignore = "a measurement, not a check"]
+    fn time_to_draw_downloads_with_many_missing(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("downloads-timing");
+        let md5 = |n: usize| format!("{n:032x}");
+        std::fs::create_dir_all(osu.0.join("data")).unwrap();
+        let entries: Vec<_> = (0..10_000)
+            .step_by(2)
+            .map(|n| format!(r#""{}":[{},1]"#, md5(n), n + 1))
+            .collect();
+        let index = format!("{{{}}}", entries.join(","));
+        std::fs::write(osu.0.join("data/bbd-index.json"), index).unwrap();
+        cx.update(gpui_kit::init);
+        let store = cx.new(|_| osu.store());
+        store.update(cx, |store, _| {
+            let collections = (0..20).map(|c| Collection {
+                name: format!("Big {c}"),
+                beatmap_md5s: (c * 500..c * 500 + 500).map(md5).collect(),
+            });
+            let library = std::sync::Arc::make_mut(&mut store.library);
+            library.set_collections(collections.collect());
+        });
+        let mut made = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| DownloadsView::new(store, cx));
+            made = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = made.unwrap();
+        let data = osu.0.join("data");
+        view.update(cx, |view, cx| {
+            view.finder = Finder::new(&data);
+            view.find(cx);
+        });
+        while view.read_with(cx, |view, _| view.finder.progress().running) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Lets the view see that the search ended.
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+
+        let median = |mut times: Vec<Duration>| {
+            times.sort();
+            times[times.len() / 2]
+        };
+        let draws = (0..51).map(|_| {
+            let start = std::time::Instant::now();
+            view.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+            start.elapsed()
+        });
+        println!("draw Downloads: median {:?}", median(draws.collect()));
+        let badges = (0..51).map(|_| {
+            view.read_with(cx, |view, _| {
+                let start = std::time::Instant::now();
+                assert_eq!(std::hint::black_box(view.badge()), 5_000);
+                start.elapsed()
+            })
+        });
+        println!("sidebar badge: median {:?}", median(badges.collect()));
+    }
+
+    #[gpui_kit::test]
+    fn the_buttons_stay_in_every_window(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("downloads-sizes");
+        cx.update(gpui_kit::init);
+        let store = cx.new(|_| osu.store());
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| DownloadsView::new(store, cx));
+            let screen = cx.new(|_| Screen(view));
+            Root::new(screen, window, cx)
+        });
+        let fits = |part: &'static str, width: f32, cx: &mut gpui_kit::VisualTestContext| {
+            let bounds = cx.debug_bounds(part).unwrap();
+            assert!(bounds.bottom() <= px(412.), "{part} {bounds:?}");
+            assert!(bounds.right() <= px(width), "{part} {bounds:?} in {width}");
+        };
+        for width in [1080., 900., 760., 640.] {
+            // What a window 480 tall leaves under the top bar.
+            cx.simulate_resize(size(px(width), px(412.)));
+            cx.update(|_, cx| split::show(&super::SPLIT, split::Part::Left, cx));
+            cx.run_until_parked();
+            fits("find", width, cx);
+            cx.update(|_, cx| split::show(&super::SPLIT, split::Part::Main, cx));
+            cx.run_until_parked();
+            fits("paste", width, cx);
+            fits("destination", width, cx);
+        }
     }
 }

@@ -1,6 +1,7 @@
 //! Access to osu! stable, shared by every tool in the app.
 
 pub mod audio;
+pub mod beatmap;
 pub mod beatmap_file;
 pub mod cleaner;
 pub mod collection_db;

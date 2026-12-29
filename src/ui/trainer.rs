@@ -8,6 +8,7 @@ use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     h_flex, v_flex, ActiveTheme, Disableable, Selectable, Sizable, WindowExt,
 };
@@ -18,9 +19,12 @@ use super::art::{Art, Size};
 use super::confirm::{self, Question, Request};
 use super::details::Cover;
 use super::map_list::{MapList, MapListEvent};
-use super::split::{self, SidePanel};
+use super::split::{self, Part, SidePanel};
 use super::trainer_locks::{differs, Lock, Locks, Setting};
-use super::{clipped, duration, empty, icon, number, panel, star_pill};
+use super::{
+    clipped, duration, empty, icon, is_short_window, number, panel, star_pill, watch_width,
+    SHORT_ART_HEIGHT,
+};
 use crate::osu::beatmap_file::{self, ar_at_rate, od_at_rate, Changes, Difficulty, DT};
 use crate::osu::import::{self, Created};
 use crate::osu::live::{Live, Picked, Watcher};
@@ -40,6 +44,20 @@ enum Preset {
     LikeHr,
     LikeEz,
 }
+
+/// Below this width the editor takes less room for the names of the sliders.
+const NARROW_EDITOR: f32 = 520.0;
+
+/// The row that holds the list and the editor.
+const SPLIT: split::RowSpec = split::RowSpec {
+    id: "trainer",
+    left: Some((SidePanel::TrainerBeatmaps, "Beatmaps")),
+    main: split::MainPart {
+        name: "Editor",
+        min_width: 440.0,
+    },
+    right: None,
+};
 
 /// How often to check whether there is something to follow.
 const IDLE: Duration = Duration::from_millis(300);
@@ -82,6 +100,8 @@ pub struct TrainerView {
     art: Entity<Art>,
     pub list: Entity<MapList>,
     cover: Cover,
+    /// How wide the editor was painted last. Wide until it has been.
+    editor_width: f32,
     chosen: Option<Chosen>,
     changes: Changes,
     locks: Locks,
@@ -114,6 +134,12 @@ pub struct TrainerView {
 }
 
 impl TrainerView {
+    /// Brings the list of beatmaps into view, in a window that shows one part
+    /// at a time.
+    pub fn show_list(cx: &mut App) {
+        split::show(&SPLIT, Part::Left, cx);
+    }
+
     pub fn new(
         store: Entity<Store>,
         art: Entity<Art>,
@@ -130,11 +156,15 @@ impl TrainerView {
             cx.subscribe_in(&store, window, |this, _, event, window, cx| {
                 if let StoreEvent::Train(map) = event {
                     this.keep_chosen = true;
+                    split::show(&SPLIT, Part::Main, cx);
                     this.choose((**map).clone(), window, cx);
                     this.list.update(cx, |list, cx| list.reveal(&map.md5, cx));
                 }
             }),
             cx.subscribe_in(&list, window, |this, list, event, window, cx| {
+                if let MapListEvent::Clicked = event {
+                    split::show(&SPLIT, Part::Main, cx);
+                }
                 let selected = list.read(cx).selected();
                 let library = this.store.read(cx).library.clone();
                 if let (MapListEvent::Selected, [ix]) = (event, &selected[..]) {
@@ -171,6 +201,7 @@ impl TrainerView {
             art,
             list,
             cover: Cover::new(Size::Cover),
+            editor_width: f32::MAX,
             chosen: None,
             changes: Changes::none(
                 Difficulty {
@@ -352,6 +383,7 @@ impl TrainerView {
             if self.picked.as_ref() != Some(&picked) {
                 self.picked = Some(picked.clone());
                 if !keep {
+                    split::show(&SPLIT, Part::Main, cx);
                     self.open(picked, window, cx);
                 }
             }
@@ -764,6 +796,7 @@ impl TrainerView {
     fn render_banner(&mut self, window: &Window, cx: &mut App) -> impl IntoElement {
         let art = self.art.clone();
         let cover = self.cover.render(&art, window, cx);
+        let short = is_short_window(window);
         let (title, note) = match &self.chosen {
             Some(Chosen { map, .. }) => (
                 map.title.clone(),
@@ -772,8 +805,9 @@ impl TrainerView {
             None => Default::default(),
         };
         div()
+            .debug_selector(|| "banner".into())
             .relative()
-            .h(px(160.))
+            .h(px(if short { SHORT_ART_HEIGHT } else { 160. }))
             .flex_shrink_0()
             .overflow_hidden()
             .rounded_t(px(10.))
@@ -794,13 +828,13 @@ impl TrainerView {
             .child(
                 v_flex()
                     .absolute()
-                    .bottom_4()
+                    .map(|el| if short { el.bottom_2() } else { el.bottom_4() })
                     .left_5()
                     .right_5()
                     .text_color(white())
                     .child(
                         clipped("banner-title", title)
-                            .text_2xl()
+                            .map(|el| if short { el.text_lg() } else { el.text_2xl() })
                             .font_weight(FontWeight::BOLD),
                     )
                     .child(clipped("banner-note", note)),
@@ -823,9 +857,13 @@ impl TrainerView {
         let old = differs(value, original).then(|| number(original));
         let reset = (self.locks.of(setting) == Lock::Held).then(|| self.render_reset(setting, cx));
         let lock = self.render_lock(setting, cx);
-        row(short, long, slider, cx)
+        row(short, long, slider, self.is_narrow(), cx)
             .child(new_value(old, number(value), cx))
             .child(lock_slots(reset, Some(lock)))
+    }
+
+    fn is_narrow(&self) -> bool {
+        self.editor_width < NARROW_EDITOR
     }
 
     fn render_lock(&self, setting: Setting, cx: &mut Context<Self>) -> AnyElement {
@@ -874,7 +912,7 @@ impl TrainerView {
         let (short, long) = ("Speed", "Song and beatmap");
         let slider = Slider::new(&self.rate_slider).accessibility_label(short);
         let old = self.changes.has_rate().then(|| "1x".to_owned());
-        row(short, long, slider, cx)
+        row(short, long, slider, self.is_narrow(), cx)
             .child(new_value(old, format!("{}x", self.changes.rate), cx))
             .child(lock_slots(None, None))
     }
@@ -898,6 +936,7 @@ impl TrainerView {
                 });
                 el.child(
                     h_flex()
+                        .flex_wrap()
                         .gap_4()
                         .child(div().font_weight(FontWeight::SEMIBOLD).child("Mirror"))
                         .child(
@@ -1007,17 +1046,40 @@ impl TrainerView {
             ("Like HR", Preset::LikeHr),
             ("Like EZ", Preset::LikeEz),
         ];
-        h_flex().gap_2().children(presets.map(|(label, preset)| {
-            Button::new(label).small().outline().label(label).on_click(
-                cx.listener(move |this, _, window, cx| this.apply_preset(preset, window, cx)),
-            )
-        }))
+        h_flex()
+            .flex_wrap()
+            .gap_2()
+            .children(presets.map(|(label, preset)| {
+                Button::new(label)
+                    .small()
+                    .outline()
+                    .label(label)
+                    .debug_selector(move || format!("preset-{label}"))
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| {
+                            this.apply_preset(preset, window, cx)
+                        }),
+                    )
+            }))
     }
 
-    fn render_footer(&self, chosen: &Chosen, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_footer(
+        &self,
+        chosen: &Chosen,
+        short: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let creating = self.create_task.is_some();
         let ready = self.new_version(chosen).is_some() && chosen.file.is_some() && !creating;
         let theme = cx.theme();
+        // A short window keeps it to one line, with the rest on hover.
+        let text = |text: String| {
+            if short {
+                clipped("footer-message", text).flex_1().into_any_element()
+            } else {
+                div().flex_1().min_w_0().child(text).into_any_element()
+            }
+        };
         let message = match &self.status {
             Some(Status::Created(message)) => h_flex()
                 .gap_2()
@@ -1027,7 +1089,7 @@ impl TrainerView {
                         .flex_shrink_0()
                         .text_color(theme.primary),
                 )
-                .child(div().flex_1().min_w_0().child(message.clone())),
+                .child(text(message.clone())),
             Some(Status::Failed(error)) => h_flex()
                 .gap_2()
                 .child(
@@ -1036,24 +1098,26 @@ impl TrainerView {
                         .flex_shrink_0()
                         .text_color(theme.danger),
                 )
-                .child(div().flex_1().min_w_0().child(error.clone())),
-            _ if creating => h_flex()
-                .text_color(theme.muted_foreground)
-                .child("Creating the difficulty. A new song takes a few seconds…"),
+                .child(text(error.clone())),
+            _ if creating => h_flex().text_color(theme.muted_foreground).child(text(
+                "Creating the difficulty. A new song takes a few seconds…".to_owned(),
+            )),
             None => h_flex()
                 .text_color(theme.muted_foreground)
-                .child(div().flex_1().min_w_0().child(self.footer_note(chosen))),
+                .child(text(self.footer_note(chosen))),
         };
         h_flex()
+            .debug_selector(|| "footer".into())
             .flex_shrink_0()
             .px_5()
-            .py_4()
+            .map(|el| if short { el.py_2() } else { el.py_4() })
             .gap_4()
             .border_t_1()
             .border_color(theme.border)
             .child(message.flex_1().min_w_0())
             .child(
                 Button::new("create")
+                    .debug_selector(|| "create".into())
                     .primary()
                     .label(if creating {
                         "Creating…"
@@ -1067,7 +1131,15 @@ impl TrainerView {
 
     fn render_editor(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let banner = self.render_banner(window, cx).into_any_element();
-        let card = panel(cx).size_full();
+        let width = watch_width(
+            cx.entity(),
+            |this: &Self| this.editor_width,
+            |this, width, cx| {
+                this.editor_width = width;
+                cx.notify();
+            },
+        );
+        let card = panel(cx).relative().size_full().child(width);
         let Some(chosen) = &self.chosen else {
             if let Some(Status::Failed(error)) = &self.status {
                 let title = "Could not open this beatmap";
@@ -1090,15 +1162,22 @@ impl TrainerView {
         let rows: Vec<_> = (0..4)
             .map(|ix| self.render_setting(ix, chosen, cx).into_any_element())
             .collect();
-        let footer = self.render_footer(chosen, cx).into_any_element();
+        let short = is_short_window(window);
+        let footer = self.render_footer(chosen, short, cx).into_any_element();
         card.child(banner)
             .child(
                 div().flex_1().min_h_0().child(
                     v_flex()
                         .id("editor")
                         .size_full()
-                        .p_5()
-                        .gap_5()
+                        // A short window needs the room for the sliders.
+                        .map(|el| {
+                            if short {
+                                el.p_3().gap_3()
+                            } else {
+                                el.p_5().gap_5()
+                            }
+                        })
                         .child(self.render_summary(chosen, cx))
                         .child(presets)
                         .child(v_flex().gap_1().child(self.render_rate(cx)).children(rows))
@@ -1111,24 +1190,31 @@ impl TrainerView {
     }
 }
 
-/// A slider with its name. The value goes at the end.
-fn row(short: &'static str, long: &'static str, slider: Slider, cx: &App) -> Div {
+/// A slider with its name. The value goes at the end. In a narrow editor the
+/// long name is only in the tooltip, so that the slider keeps some room.
+fn row(short: &'static str, long: &'static str, slider: Slider, narrow: bool, cx: &App) -> Div {
+    let name = v_flex()
+        .id(short)
+        .debug_selector(move || format!("name-{short}"))
+        .flex_shrink_0()
+        .child(div().font_weight(FontWeight::SEMIBOLD).child(short));
+    let name = if narrow {
+        name.w(px(112.))
+            .tooltip(move |window, cx| Tooltip::new(long).build(window, cx))
+    } else {
+        name.w(px(168.)).child(
+            div()
+                .debug_selector(move || format!("long-{short}"))
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(long),
+        )
+    };
     h_flex()
         .h(px(44.))
-        .gap_4()
-        .child(
-            v_flex()
-                .w(px(168.))
-                .flex_shrink_0()
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(short))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(long),
-                ),
-        )
-        .child(div().flex_1().child(slider))
+        .map(|row| if narrow { row.gap_2() } else { row.gap_4() })
+        .child(name)
+        .child(div().flex_1().min_w_0().child(slider))
 }
 
 /// Room for the reset and the lock, taken even while empty so nothing moves.
@@ -1239,9 +1325,7 @@ impl Render for TrainerView {
             .gap_2()
             .child(follow)
             .child(div().flex_1().min_h_0().child(editor));
-        split::row("trainer")
-            .left(SidePanel::TrainerBeatmaps, self.list.clone())
-            .main(520.0, workspace)
+        split::row(&SPLIT).left(self.list.clone()).main(workspace)
     }
 }
 
@@ -1251,8 +1335,9 @@ mod tests {
 
     use gpui_kit::base::Root;
     use gpui_kit::{
-        px, size, AppContext, Entity, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers,
-        TestAppContext, VisualTestContext,
+        div, px, size, AppContext, Context, Entity, IntoElement, KeyDownEvent, KeyUpEvent,
+        Keystroke, Modifiers, ParentElement, Render, Styled, TestAppContext, VisualTestContext,
+        Window,
     };
 
     use super::{count_songs, megabytes, trashed_message, Leftover, Moved};
@@ -1796,6 +1881,154 @@ mod tests {
             assert_eq!(view.locks.of(Setting::Od), Lock::Automatic);
             assert_eq!(view.changes.difficulty.od, 5.0);
         });
+    }
+
+    /// The Trainer as the app shows it, in a window of this size, with "a"
+    /// and "b" in the database.
+    fn window_of<'a>(
+        osu: &FakeOsu,
+        width: f32,
+        height: f32,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<TrainerView>, &'a mut VisualTestContext) {
+        cx.update(gpui_kit::init);
+        cx.update(|cx| crate::ui::split::init(osu.0.join("settings.json"), cx));
+        let maps = ["a", "b"].map(|name| Beatmap {
+            title: name.into(),
+            ar: 9.0,
+            ..map(name)
+        });
+        let mut store = osu.store();
+        store.library = Arc::new(Library::with_maps(maps.into()));
+        let store = cx.new(|_| store);
+        let art = cx.new(|_| Art::default());
+        let mut shown = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let home = cx.focus_handle();
+            let view = cx.new(|cx| TrainerView::new(store, art, home, window, cx));
+            view.update(cx, |view, cx| {
+                view.list.update(cx, |list, cx| list.refresh(cx));
+            });
+            shown = Some(view.clone());
+            let screen = cx.new(|_| Screen(view));
+            Root::new(screen, window, cx)
+        });
+        cx.update(|window, _| window.activate_window());
+        cx.simulate_resize(size(px(width), px(height)));
+        cx.run_until_parked();
+        (shown.unwrap(), cx)
+    }
+
+    /// The view, padded like a screen in the app.
+    struct Screen(Entity<TrainerView>);
+
+    impl Render for Screen {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .px(px(crate::ui::split::SCREEN_PADDING))
+                .child(self.0.clone())
+        }
+    }
+
+    /// The first beatmap of the list is clicked.
+    fn click_a_beatmap(cx: &mut VisualTestContext) {
+        let row = cx.debug_bounds("map-row-0").unwrap().center();
+        cx.simulate_click(row, Modifiers::default());
+        cx.run_until_parked();
+    }
+
+    fn fits_in(part: &'static str, width: f32, height: f32, cx: &mut VisualTestContext) {
+        let bounds = cx.debug_bounds(part).unwrap();
+        assert!(bounds.left() >= px(0.0), "{part} {bounds:?}");
+        assert!(bounds.right() <= px(width), "{part} {bounds:?} in {width}");
+        assert!(
+            bounds.bottom() <= px(height),
+            "{part} {bounds:?} in {height}"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn everything_fits_in_every_window(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("trainer-sizes");
+        let (view, cx) = window_of(&osu, 1080.0, 620.0, cx);
+        click_a_beatmap(cx);
+        for (width, height) in [
+            (1080.0, 620.0),
+            (900.0, 620.0),
+            (760.0, 480.0),
+            (640.0, 480.0),
+        ] {
+            cx.simulate_resize(size(px(width), px(height)));
+            cx.run_until_parked();
+            for part in [
+                "create",
+                "preset-Original",
+                "preset-Like EZ",
+                "lock-AR",
+                "lock-HP",
+            ] {
+                // The sliders scroll in a short window, so only the sides count.
+                let limit = if part == "create" { height } else { f32::MAX };
+                fits_in(part, width, limit, cx);
+            }
+        }
+        view.update(cx, |view, _| assert!(view.chosen.is_some()));
+    }
+
+    #[gpui_kit::test]
+    fn a_narrow_editor_keeps_the_long_names_for_the_tooltips(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("trainer-narrow");
+        let (_, cx) = window_of(&osu, 1280.0, 700.0, cx);
+        click_a_beatmap(cx);
+        assert!(cx.debug_bounds("long-AR").is_some());
+        assert_eq!(cx.debug_bounds("name-AR").unwrap().size.width, px(168.));
+
+        // Still side by side, with the editor at its narrowest.
+        cx.simulate_resize(size(px(820.), px(700.)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("switch-Editor").is_none());
+        assert!(cx.debug_bounds("long-AR").is_none());
+        assert_eq!(cx.debug_bounds("name-AR").unwrap().size.width, px(112.));
+    }
+
+    #[gpui_kit::test]
+    fn choosing_a_beatmap_in_a_small_window_shows_the_editor(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("trainer-jump");
+        let (view, cx) = window_of(&osu, 640.0, 480.0, cx);
+        assert!(cx.debug_bounds("create").is_none());
+        click_a_beatmap(cx);
+        assert!(cx.debug_bounds("create").is_some());
+
+        // Choosing the same one again from the list shows it again.
+        let back = cx.debug_bounds("switch-Beatmaps").unwrap().center();
+        cx.simulate_click(back, Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("create").is_none());
+        click_a_beatmap(cx);
+        assert!(cx.debug_bounds("create").is_some());
+        view.update(cx, |view, _| assert!(view.chosen.is_some()));
+    }
+
+    #[gpui_kit::test]
+    fn a_short_window_still_shows_the_speed_slider(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("trainer-short");
+        // 412 is what a window 480 tall leaves under the top bar.
+        let (view, cx) = window_of(&osu, 640.0, 412.0, cx);
+        click_a_beatmap(cx);
+        // A changed speed makes the summary longer.
+        view.update_in(cx, |view, window, cx| view.set_rate(1.2, window, cx));
+        for width in [640.0, 800.0] {
+            cx.simulate_resize(size(px(width), px(412.)));
+            cx.run_until_parked();
+            let speed = cx.debug_bounds("name-Speed").unwrap();
+            let footer = cx.debug_bounds("footer").unwrap();
+            assert!(speed.bottom() <= footer.top(), "{speed:?} {footer:?}");
+            assert_eq!(cx.debug_bounds("banner").unwrap().size.height, px(72.));
+        }
+        cx.simulate_resize(size(px(1280.), px(700.)));
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("banner").unwrap().size.height, px(160.));
     }
 
     fn leftover(name: &str, bytes: u64) -> Leftover {

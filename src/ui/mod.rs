@@ -4,6 +4,7 @@ pub mod art;
 pub mod cleaner;
 pub mod clipped;
 pub mod collections;
+pub(crate) mod color_picker;
 pub mod confirm;
 pub mod details;
 pub mod downloads;
@@ -20,6 +21,9 @@ pub use clipped::clipped;
 
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Icon, Theme, ThemeMode};
 use gpui_kit::*;
+
+use crate::osu::skin::color::Rgb;
+use crate::osu::skin::color_space;
 
 /// Dresses the whole app in one hue, from 0 to 360. Each tool has its own, so
 /// a glance tells which one is open.
@@ -85,6 +89,55 @@ pub fn panel(cx: &App) -> Div {
         .bg(theme.sidebar)
 }
 
+/// Shorter windows than this make the art headers small.
+const SHORT_WINDOW: f32 = 620.0;
+/// How tall an art header is in a short window.
+pub const SHORT_ART_HEIGHT: f32 = 72.0;
+
+pub fn is_short_window(window: &Window) -> bool {
+    f32::from(window.viewport_size().height) < SHORT_WINDOW
+}
+
+/// Covers its parent to learn how wide `view` is painted there.
+pub fn watch_width<V: 'static>(
+    view: Entity<V>,
+    known: impl Fn(&V) -> f32 + 'static,
+    learn: impl Fn(&mut V, f32, &mut Context<V>) + 'static,
+) -> impl IntoElement {
+    watch_size(view, known, |seen| seen.width, learn)
+}
+
+/// Covers its parent to learn something of the size `view` is painted at
+/// there: what `from_size` takes from it. `learn` runs only when that differs
+/// from what `known` says.
+pub fn watch_size<V: 'static, T: PartialEq + Copy + 'static>(
+    view: Entity<V>,
+    known: impl Fn(&V) -> T + 'static,
+    from_size: impl Fn(Size<f32>) -> T + 'static,
+    learn: impl Fn(&mut V, T, &mut Context<V>) + 'static,
+) -> impl IntoElement {
+    let learn = std::rc::Rc::new(learn);
+    let measure = move |bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App| {
+        let seen = from_size(size(
+            f32::from(bounds.size.width),
+            f32::from(bounds.size.height),
+        ));
+        if known(view.read(cx)) == seen {
+            return;
+        }
+        let (view, learn) = (view.clone(), learn.clone());
+        // A redraw can't be asked for while drawing.
+        window.defer(cx, move |_, cx| {
+            view.update(cx, |view, cx| learn(view, seen, cx));
+        });
+    };
+    canvas(measure, |_, _, _, _| {})
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+}
+
 /// A filled parallelogram, leaning like the panels in osu!.
 pub fn slant(color: Hsla, lean: f32) -> impl IntoElement {
     canvas(
@@ -109,6 +162,21 @@ pub fn slant(color: Hsla, lean: f32) -> impl IntoElement {
         },
     )
     .size_full()
+}
+
+/// A color of a skin, as GPUI takes it.
+pub fn hsla_of(rgb: Rgb) -> Hsla {
+    let [r, g, b] = color_space::to_floats(rgb);
+    Rgba { r, g, b, a: 1.0 }.into()
+}
+
+/// What follows the pointer in a drag that shows nothing being carried.
+pub(crate) struct NoPreview;
+
+impl Render for NoPreview {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
 }
 
 /// A Lucide icon by name.

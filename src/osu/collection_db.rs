@@ -182,6 +182,33 @@ pub fn combine(how: Combine, sources: &[&Collection]) -> Vec<String> {
         .collect()
 }
 
+/// Takes these beatmaps out of each of the collections.
+pub fn remove_beatmaps<'a>(
+    collections: impl IntoIterator<Item = &'a mut Collection>,
+    md5s: &HashSet<String>,
+) {
+    for collection in collections {
+        collection.beatmap_md5s.retain(|md5| !md5s.contains(md5));
+    }
+}
+
+/// Adds the beatmaps of the collections at `sources` to the one at `target`,
+/// which keeps its own first, and removes them. `sources` can't hold `target`.
+/// Returns where the target ends up.
+pub fn merge_into(collections: &mut Vec<Collection>, sources: &[usize], target: usize) -> usize {
+    let mut merged = vec![&collections[target]];
+    merged.extend(sources.iter().map(|ix| &collections[*ix]));
+    collections[target].beatmap_md5s = combine(Combine::Merge, &merged);
+
+    let mut ix = 0;
+    collections.retain(|_| {
+        let keep = !sources.contains(&ix);
+        ix += 1;
+        keep
+    });
+    target - sources.iter().filter(|source| **source < target).count()
+}
+
 /// `name`, or `name (2)` and so on if it is taken.
 pub fn free_name(name: &str, collections: &[Collection]) -> String {
     let taken = |name: &str| collections.iter().any(|c| c.name == name);
@@ -214,6 +241,23 @@ mod tests {
                 collection("", &[]),
             ],
         }
+    }
+
+    #[test]
+    fn merging_into_one_keeps_its_order_and_removes_the_others() {
+        let mut collections = vec![
+            collection("A", &["aa", "bb"]),
+            collection("B", &["bb", "cc"]),
+            collection("C", &["dd", "aa"]),
+            collection("D", &["ee"]),
+        ];
+        let target = merge_into(&mut collections, &[0, 2], 1);
+        assert_eq!(target, 0);
+        let expected = [
+            collection("B", &["bb", "cc", "aa", "dd"]),
+            collection("D", &["ee"]),
+        ];
+        assert_eq!(collections, expected);
     }
 
     #[test]

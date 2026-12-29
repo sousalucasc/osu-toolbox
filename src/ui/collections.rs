@@ -12,15 +12,19 @@ use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
+mod drag;
+
+pub use drag::cancel_on_escape as cancel_drag_on_escape;
+
 use super::art::Art;
 use super::confirm::{self, Question, Request};
 use super::details::Details;
 use super::map_list::{menu_item, DraggedMaps, MapList, MapListEvent};
 use super::motion::{self, Tween};
-use super::split::{self, SidePanel};
+use super::split::{self, Part, SidePanel};
 use super::{clipped, count, empty, icon, panel, panel_header, tab_stop, thousands, RING_WIDTH};
 use crate::links::MapLink;
-use crate::osu::collection_db::{combine, free_name, Collection, Combine};
+use crate::osu::collection_db::{combine, free_name, remove_beatmaps, Collection, Combine};
 use crate::store::{Library, Store, StoreEvent};
 
 type MenuAction = Box<dyn Fn(&mut CollectionsView, &mut Window, &mut Context<CollectionsView>)>;
@@ -32,6 +36,20 @@ enum Naming {
     /// A new collection with these beatmaps.
     New(Vec<String>),
 }
+
+/// The narrowest the list of beatmaps gets beside the panels.
+const LIST_MIN: f32 = 480.0;
+
+/// The row that holds the screen.
+const SPLIT: split::RowSpec = split::RowSpec {
+    id: "collections",
+    left: Some((SidePanel::Collections, "Collections")),
+    main: split::MainPart {
+        name: "Beatmaps",
+        min_width: LIST_MIN,
+    },
+    right: Some((SidePanel::BeatmapDetails, "Details")),
+};
 
 pub struct CollectionsView {
     store: Entity<Store>,
@@ -45,6 +63,7 @@ pub struct CollectionsView {
     chosen: Vec<usize>,
     naming: Option<Naming>,
     name: Entity<InputState>,
+    drag: drag::Drag,
     /// How dark the screen is behind the name box.
     dim: Tween,
     list_scroll: UniformListScrollHandle,
@@ -54,6 +73,12 @@ pub struct CollectionsView {
 }
 
 impl CollectionsView {
+    /// Brings the list of beatmaps into view, in a window that shows one part
+    /// at a time.
+    pub fn show_list(cx: &mut App) {
+        split::show(&SPLIT, Part::Main, cx);
+    }
+
     pub fn new(
         store: Entity<Store>,
         art: Entity<Art>,
@@ -65,18 +90,21 @@ impl CollectionsView {
             cx.new(|cx| MapList::new(store.clone(), art.clone(), home.clone(), false, window, cx));
         let view = cx.entity();
         list.update(cx, |list, _| {
+            list.set_empty_collection_hint(Self::empty_collection_hint);
             list.set_menu(move |menu, window, cx| Self::map_menu(menu, &view, window, cx))
         });
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("Collection name"));
         let subscriptions = vec![
             cx.subscribe(&store, |this: &mut Self, _, event, cx| {
                 if let StoreEvent::Loaded | StoreEvent::CollectionsChanged = event {
+                    this.forget_drag();
                     this.collections_changed(cx);
                 }
             }),
             cx.subscribe(&list, |this: &mut Self, _, event, cx| match event {
                 MapListEvent::Selected => this.show_selection(cx),
                 MapListEvent::Opened => this.open_in_trainer(cx),
+                MapListEvent::Clicked => {}
             }),
             cx.subscribe_in(&name, window, |this: &mut Self, _, event, window, cx| {
                 if let InputEvent::PressEnter { .. } = event {
@@ -95,10 +123,20 @@ impl CollectionsView {
             chosen: Vec::new(),
             naming: None,
             name,
+            drag: drag::Drag::default(),
             dim: Tween::at(0.0),
             list_scroll: UniformListScrollHandle::new(),
             list_focus: cx.focus_handle().tab_stop(true),
             _subscriptions: subscriptions,
+        }
+    }
+
+    /// Beatmaps can't be dragged from a part that is out of sight.
+    fn empty_collection_hint(window: &Window) -> &'static str {
+        if split::shows_one_part_at_a_time(window, &SPLIT) {
+            "Use Add to collection on a beatmap to add it here."
+        } else {
+            "Drag beatmaps onto it on the left to add them."
         }
     }
 
@@ -123,17 +161,13 @@ impl CollectionsView {
         if let Some(path) = path.clone() {
             self.store.update(cx, |store, cx| store.look_at(path, cx));
         }
-        self.found_in = match &maps[..] {
-            [map] => library
-                .collections()
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| c.beatmap_md5s.contains(&map.md5))
-                .map(|(ix, _)| ix)
-                .collect(),
-            _ => Vec::new(),
+        let unknown = self.list.read(cx).selected_unknown();
+        self.details.set(maps, unknown, path);
+        let single = self.details.single().map(|map| map.md5.as_str());
+        self.found_in = match single.or_else(|| self.details.single_unknown()) {
+            Some(md5) => collections_with(&library, md5),
+            None => Vec::new(),
         };
-        self.details.set(maps, path);
         cx.notify();
     }
 
@@ -412,16 +446,33 @@ impl CollectionsView {
         });
     }
 
+    /// One hash per line, of the selected beatmaps that are not installed.
+    fn copy_unknown_hashes(&mut self, cx: &mut Context<Self>) {
+        let hashes = self.list.read(cx).selected_unknown().join("\n");
+        cx.write_to_clipboard(ClipboardItem::new_string(hashes));
+    }
+
+    fn remove_label(&self) -> &'static str {
+        if self.chosen.len() == 1 {
+            "Remove from this collection"
+        } else {
+            "Remove from these collections"
+        }
+    }
+
+    /// Takes the selected beatmaps, installed or not, out of the chosen
+    /// collections.
     fn remove_marked(&mut self, cx: &mut Context<Self>) {
-        let md5s: HashSet<String> = self.marked_md5s(cx).into_iter().collect();
+        let mut md5s: HashSet<String> = self.marked_md5s(cx).into_iter().collect();
+        md5s.extend(self.list.read(cx).selected_unknown());
         let chosen = self.chosen.clone();
         self.store.update(cx, |store, cx| {
             store.edit_collections(
                 format!("Removed {}", count(md5s.len(), "beatmap", "beatmaps")),
-                |c| {
-                    for ix in chosen {
-                        c[ix].beatmap_md5s.retain(|md5| !md5s.contains(md5));
-                    }
+                |collections| {
+                    let collections = collections.iter_mut().enumerate();
+                    let chosen = collections.filter(|(ix, _)| chosen.contains(ix));
+                    remove_beatmaps(chosen.map(|(_, c)| c), &md5s)
                 },
                 cx,
             );
@@ -532,6 +583,21 @@ impl CollectionsView {
         cx: &mut Context<PopupMenu>,
     ) -> PopupMenu {
         let this = view.read(cx);
+        if this.details.only_unknown() {
+            let remove = this.remove_label();
+            let copy = if this.details.single_unknown().is_some() {
+                "Copy hash"
+            } else {
+                "Copy hashes"
+            };
+            return menu
+                .item(menu_item(copy, "copy", view, |this, _, cx| {
+                    this.copy_unknown_hashes(cx)
+                }))
+                .item(menu_item(remove, "trash", view, |this, _, cx| {
+                    this.remove_marked(cx)
+                }));
+        }
         let single = this.details.single().cloned();
         let in_collection = !this.chosen.is_empty();
         let library = this.store.read(cx).library.clone();
@@ -611,11 +677,10 @@ impl CollectionsView {
         })
     }
 
-    /// Row 0 is "All beatmaps"; the others are the collections.
-    fn render_collection(&self, row: usize, cx: &mut Context<Self>) -> AnyElement {
-        let library = self.store.read(cx).library.clone();
-        let target = row.checked_sub(1);
-        let (name, total) = match target {
+    /// The name of a row and how many beatmaps it has.
+    fn row_text(&self, target: Option<usize>, cx: &App) -> (String, String) {
+        let library = &self.store.read(cx).library;
+        match target {
             None => ("All beatmaps".to_owned(), thousands(library.maps.len())),
             Some(ix) => {
                 let c = &library.collections()[ix];
@@ -628,7 +693,13 @@ impl CollectionsView {
                 };
                 (c.name.clone(), total)
             }
-        };
+        }
+    }
+
+    /// Row 0 is "All beatmaps"; the others are the collections.
+    fn render_collection(&self, row: usize, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let target = row.checked_sub(1);
+        let (name, total) = self.row_text(target, cx);
         let active = match target {
             None => self.chosen.is_empty(),
             Some(ix) => self.chosen.contains(&ix),
@@ -677,7 +748,12 @@ impl CollectionsView {
                     .child(total),
             )
             .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                this.choose(target, event.modifiers().control, cx)
+                let add = event.modifiers().control;
+                this.choose(target, add, cx);
+                // Ctrl+click is still choosing.
+                if !add {
+                    split::show(&SPLIT, Part::Main, cx);
+                }
             }));
         let item = match target {
             None => item.into_any_element(),
@@ -688,7 +764,8 @@ impl CollectionsView {
                 } else {
                     vec![ix]
                 };
-                item.drag_over::<DraggedMaps>(move |style, _, _, _| style.bg(accent.opacity(0.45)))
+                self.draggable_collection(item, ix, window, cx)
+                    .drag_over::<DraggedMaps>(move |style, _, _, _| style.bg(accent.opacity(0.45)))
                     .on_drop(
                         cx.listener(move |this, _: &DraggedMaps, _, cx| this.add_marked_to(ix, cx)),
                     )
@@ -707,7 +784,7 @@ impl CollectionsView {
             .into_any_element()
     }
 
-    fn render_collections(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_collections(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity();
         let targets = self.chosen.clone();
         let total = self.store.read(cx).library.collections().len();
@@ -740,6 +817,13 @@ impl CollectionsView {
                         Self::collection_menu(menu, &view, targets.clone(), cx)
                     }),
             );
+        let apart = split::shows_one_part_at_a_time(window, &SPLIT);
+        // Beatmaps can't be dragged from a part that is out of sight.
+        let hint = if apart {
+            "Add beatmaps with Add to collection. Drop one collection on another to merge."
+        } else {
+            "Drag beatmaps here to add them. Drop a collection on another to merge them."
+        };
         let muted = cx.theme().muted_foreground;
         panel(cx)
             .size_full()
@@ -753,7 +837,9 @@ impl CollectionsView {
                     .on_key_down(cx.listener(Self::list_key_down))
                     // The pointer leaves the keyboard to the screen, where
                     // typing searches.
+                    .on_mouse_move(cx.listener(Self::allow_drag_after_threshold))
                     .capture_any_mouse_down(cx.listener(|this, _, window, cx| {
+                        this.forget_press(cx);
                         this.home.focus(window, cx);
                         window.prevent_default();
                     }))
@@ -764,8 +850,10 @@ impl CollectionsView {
                         uniform_list(
                             "collections",
                             total + 1,
-                            cx.processor(|this, range: Range<usize>, _, cx| {
-                                range.map(|row| this.render_collection(row, cx)).collect()
+                            cx.processor(|this, range: Range<usize>, window, cx| {
+                                range
+                                    .map(|row| this.render_collection(row, window, cx))
+                                    .collect()
                             }),
                         )
                         .track_scroll(&self.list_scroll)
@@ -780,7 +868,8 @@ impl CollectionsView {
                     .py_3()
                     .text_xs()
                     .text_color(muted)
-                    .child("Drag beatmaps here to add them. Ctrl+click chooses several."),
+                    .debug_selector(move || hint.into())
+                    .child(hint),
             )
     }
 
@@ -796,9 +885,20 @@ impl CollectionsView {
         }
         let art = self.art.clone();
         let details = self.details.render(&art, window, cx);
+        // What is known scrolls, so that a short window keeps the actions.
+        let known = v_flex()
+            .id("known")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .child(details)
+            .child(self.render_found_in(cx));
+        card.child(known).child(self.render_actions(cx))
+    }
+
+    /// The collections that have the selected beatmap.
+    fn render_found_in(&self, cx: &mut Context<Self>) -> Div {
         let library = self.store.read(cx).library.clone();
-        let view = cx.entity();
-        let single = self.details.single().is_some();
         let theme = cx.theme();
         let chips: Vec<_> = self
             .found_in
@@ -821,63 +921,75 @@ impl CollectionsView {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         // Choosing clears the selection, and the chip goes.
                         this.home.focus(window, cx);
-                        this.choose(Some(ix), false, cx)
+                        this.choose(Some(ix), false, cx);
+                        split::show(&SPLIT, Part::Main, cx);
                     }))
             })
             .collect();
-        let actions = v_flex()
+        v_flex()
+            .flex_shrink_0()
+            .px_4()
+            .gap_2()
+            .when(!chips.is_empty(), |el| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("In collections"),
+                )
+                .child(h_flex().flex_wrap().gap_1().children(chips))
+            })
+    }
+
+    /// The buttons under the details, for what is selected.
+    fn render_actions(&self, cx: &mut Context<Self>) -> Div {
+        let view = cx.entity();
+        let single = self.details.single().is_some();
+        let only_unknown = self.details.only_unknown();
+        let several_unknown = only_unknown && self.details.single_unknown().is_none();
+        let remove = (!self.chosen.is_empty()).then(|| {
+            Button::new("remove")
+                .debug_selector(|| "remove".into())
+                .ghost()
+                .icon(icon("trash"))
+                .label(self.remove_label())
+                .on_click(cx.listener(|this, _, _, cx| this.remove_marked(cx)))
+        });
+        v_flex()
             .flex_shrink_0()
             .p_4()
             .gap_2()
             .when(single, |el| {
                 el.child(
                     Button::new("train")
+                        .debug_selector(|| "train".into())
                         .primary()
                         .icon(icon("gauge"))
                         .label("Open in Trainer")
                         .on_click(cx.listener(|this, _, _, cx| this.open_in_trainer(cx))),
                 )
             })
-            .child(
-                Button::new("add")
-                    .map(|b| if single { b } else { b.primary() })
-                    .icon(icon("plus"))
-                    .label("Add to collection")
-                    .dropdown_menu(move |menu, _, cx| Self::add_menu(menu, &view, cx)),
-            )
-            .when(!self.chosen.is_empty(), |el| {
+            .when(several_unknown, |el| {
                 el.child(
-                    Button::new("remove")
-                        .ghost()
-                        .icon(icon("trash"))
-                        .label(if self.chosen.len() == 1 {
-                            "Remove from this collection"
-                        } else {
-                            "Remove from these collections"
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| this.remove_marked(cx))),
+                    Button::new("copy-hashes")
+                        .debug_selector(|| "copy-hashes".into())
+                        .primary()
+                        .icon(icon("copy"))
+                        .label("Copy hashes")
+                        .on_click(cx.listener(|this, _, _, cx| this.copy_unknown_hashes(cx))),
                 )
-            });
-        card.child(details)
-            .child(
-                v_flex()
-                    .id("found-in")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .px_4()
-                    .gap_2()
-                    .when(!chips.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child("In collections"),
-                        )
-                        .child(h_flex().flex_wrap().gap_1().children(chips))
-                    }),
-            )
-            .child(actions)
+            })
+            .when(!only_unknown, |el| {
+                el.child(
+                    Button::new("add")
+                        .debug_selector(|| "add-to-collection".into())
+                        .map(|b| if single { b } else { b.primary() })
+                        .icon(icon("plus"))
+                        .label("Add to collection")
+                        .dropdown_menu(move |menu, _, cx| Self::add_menu(menu, &view, cx)),
+                )
+            })
+            .children(remove)
     }
 
     /// The box for typing a name, over a dimmed screen.
@@ -950,6 +1062,15 @@ impl CollectionsView {
     }
 }
 
+/// The collections that have this beatmap.
+fn collections_with(library: &Library, md5: &str) -> Vec<usize> {
+    let collections = library.collections().iter().enumerate();
+    collections
+        .filter(|(_, c)| c.beatmap_md5s.iter().any(|other| other == md5))
+        .map(|(ix, _)| ix)
+        .collect()
+}
+
 fn pick<'a>(library: &'a Library, targets: &[usize]) -> Vec<&'a Collection> {
     targets
         .iter()
@@ -959,35 +1080,51 @@ fn pick<'a>(library: &'a Library, targets: &[usize]) -> Vec<&'a Collection> {
 
 impl Render for CollectionsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.put_back_if_drag_ended(window, cx);
         let dim = self.dim.animate(window);
-        let collections = self.render_collections(cx).into_any_element();
+        let collections = self.render_collections(window, cx).into_any_element();
         let details = self.render_details(window, cx).into_any_element();
         let naming = self.render_naming(dim, cx);
-        let row = split::row("collections")
-            .left(SidePanel::Collections, collections)
-            .main(480.0, self.list.clone())
-            .right(SidePanel::BeatmapDetails, details);
-        div().relative().size_full().child(row).children(naming)
+        let leaving_copy = self.render_leaving_copy(window, cx);
+        let row = split::row(&SPLIT)
+            .left(collections)
+            .main(self.list.clone())
+            .right(details);
+        div()
+            .relative()
+            .size_full()
+            .child(row)
+            .children(leaving_copy)
+            .children(naming)
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     // Not `super::*`: it would replace #[test] with GPUI's own.
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::time::Instant;
+
     use gpui_kit::base::Root;
     use gpui_kit::{
         div, point, px, size, AppContext, Context, Entity, InteractiveElement, IntoElement,
-        Modifiers, ParentElement, Render, Styled, TestAppContext, VisualTestContext, Window,
+        Keystroke, Modifiers, MouseButton, ParentElement, Render, Styled, TestAppContext,
+        VisualTestContext, Window,
     };
+
+    use std::sync::Arc;
 
     use super::{Art, CollectionsView};
     use crate::osu::collection_db::Collection;
+    use crate::osu::osu_db::Beatmap;
     use crate::settings::Settings;
     use crate::store::tests::FakeOsu;
+    use crate::store::{Library, StoreEvent};
     use crate::ui::split;
 
     /// The view, padded like a screen in the app.
-    struct Screen(Entity<CollectionsView>);
+    pub(super) struct Screen(pub(super) Entity<CollectionsView>);
 
     impl Render for Screen {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1029,6 +1166,114 @@ mod tests {
         // The stored widths were used: the panels are wider than by default.
         let collections = cx.debug_bounds("split-left").unwrap().size.width;
         assert!(collections > px(248.), "{collections:?}");
+    }
+
+    /// The view in a window of this size, with one beatmap installed.
+    fn window_of<'a>(
+        osu: &FakeOsu,
+        width: f32,
+        height: f32,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<CollectionsView>, &'a mut VisualTestContext) {
+        cx.update(gpui_kit::init);
+        cx.update(|cx| split::init(osu.0.join("settings.json"), cx));
+        let map = Beatmap {
+            md5: "aa".into(),
+            title: "A title".into(),
+            ..Default::default()
+        };
+        let mut store = osu.store();
+        store.library = Arc::new(Library::with_maps(vec![map]));
+        let store = cx.new(|_| store);
+        let art = cx.new(|_| Art::default());
+        let mut shown = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let home = cx.focus_handle();
+            let view = cx.new(|cx| CollectionsView::new(store, art, home, window, cx));
+            view.update(cx, |view, cx| {
+                view.list.update(cx, |list, cx| list.refresh(cx));
+            });
+            shown = Some(view.clone());
+            let screen = cx.new(|_| Screen(view));
+            Root::new(screen, window, cx)
+        });
+        cx.update(|window, _| window.activate_window());
+        cx.simulate_resize(size(px(width), px(height)));
+        cx.run_until_parked();
+        (shown.unwrap(), cx)
+    }
+
+    fn click(part: &'static str, cx: &mut VisualTestContext) {
+        let at = cx.debug_bounds(part).unwrap().center();
+        cx.simulate_click(at, Modifiers::default());
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn choosing_a_collection_shows_its_beatmaps(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("collections-jump");
+        let (_, cx) = window_of(&osu, 640.0, 480.0, cx);
+        assert!(cx.debug_bounds("map-row-0").is_none());
+        // Row 0 is "All beatmaps".
+        click("collection-0", cx);
+        assert!(cx.debug_bounds("collections-list").is_none());
+        // Selecting a beatmap stays on the beatmaps.
+        click("map-row-0", cx);
+        assert!(cx.debug_bounds("map-row-0").is_some());
+        assert!(cx.debug_bounds("train").is_none());
+    }
+
+    #[gpui_kit::test]
+    fn the_actions_on_a_beatmap_stay_in_a_short_window(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("collections-short");
+        let (_, cx) = window_of(&osu, 760.0, 412.0, cx);
+        click("map-row-0", cx);
+        click("switch-Details", cx);
+        for part in ["train", "add-to-collection"] {
+            let bounds = cx.debug_bounds(part).unwrap();
+            assert!(bounds.bottom() <= px(412.), "{part} {bounds:?}");
+            assert!(bounds.right() <= px(760.), "{part} {bounds:?}");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_short_window_makes_room_for_what_is_known(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("collections-short-header");
+        let (_, cx) = window_of(&osu, 640.0, 412.0, cx);
+        click("collection-0", cx);
+        click("map-row-0", cx);
+        click("switch-Details", cx);
+        let picture = cx.debug_bounds("details-picture").unwrap();
+        assert_eq!(picture.size.height, px(72.));
+        let last_stat = cx.debug_bounds("stat-HP drain").unwrap();
+        let actions = cx.debug_bounds("train").unwrap();
+        assert!(
+            last_stat.bottom() <= actions.top(),
+            "{last_stat:?} {actions:?}"
+        );
+
+        cx.simulate_resize(size(px(1280.), px(700.)));
+        cx.run_until_parked();
+        let picture = cx.debug_bounds("details-picture").unwrap();
+        assert_eq!(picture.size.height, px(168.));
+    }
+
+    #[gpui_kit::test]
+    fn the_hint_only_speaks_of_dragging_while_beatmaps_are_in_sight(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("collections-hint");
+        let (_, cx) = window_of(&osu, 900.0, 620.0, cx);
+        assert!(cx
+            .debug_bounds(
+                "Drag beatmaps here to add them. Drop a collection on another to merge them."
+            )
+            .is_some());
+        cx.simulate_resize(size(px(640.), px(480.)));
+        cx.run_until_parked();
+        assert!(cx
+            .debug_bounds(
+                "Add beatmaps with Add to collection. Drop one collection on another to merge."
+            )
+            .is_some());
     }
 
     #[gpui_kit::test]
@@ -1101,6 +1346,165 @@ mod tests {
             cx.simulate_click(low, Modifiers::default());
             let at_home = cx.update(|window, cx| view.read(cx).home.is_focused(window));
             assert!(at_home, "{part}");
+        }
+    }
+
+    /// The view with "aa" installed, and "1cc" and "2dd" missing from "Farm".
+    fn view_with_missing<'a>(
+        osu: &FakeOsu,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<CollectionsView>, &'a mut VisualTestContext) {
+        cx.update(gpui_kit::init);
+        cx.update(|cx| split::init(osu.0.join("settings.json"), cx));
+        let mut store = osu.store();
+        let map = Beatmap {
+            md5: "aa".into(),
+            ..Default::default()
+        };
+        Arc::make_mut(&mut store.library).add_maps(vec![map]);
+        let store = cx.new(|_| store);
+        store.update(cx, |store, cx| {
+            let change = |c: &mut Vec<Collection>| {
+                c[0].beatmap_md5s = ["1cc", "aa", "2dd"].map(String::from).into();
+                c.push(Collection {
+                    name: "Jumps".into(),
+                    beatmap_md5s: vec!["1cc".into()],
+                });
+            };
+            assert!(store.edit_collections("Added", change, cx));
+        });
+        let art = cx.new(|_| Art::default());
+        let mut shown = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let home = cx.focus_handle();
+            let view = cx.new(|cx| CollectionsView::new(store, art, home, window, cx));
+            shown = Some(view.clone());
+            let screen = cx.new(|_| Screen(view));
+            Root::new(screen, window, cx)
+        });
+        let view = shown.unwrap();
+        cx.update(|window, _| window.activate_window());
+        cx.simulate_resize(size(px(1280.), px(700.)));
+        view.update(cx, |view, cx| view.choose(Some(0), false, cx));
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    fn click_on(part: &'static str, modifiers: Modifiers, cx: &mut VisualTestContext) {
+        let bounds = cx.debug_bounds(part).unwrap();
+        cx.simulate_click(bounds.center(), modifiers);
+        cx.run_until_parked();
+    }
+
+    fn clipboard(cx: &mut VisualTestContext) -> Option<String> {
+        cx.read_from_clipboard().and_then(|item| item.text())
+    }
+
+    #[gpui_kit::test]
+    fn an_unknown_beatmap_has_its_own_details(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("unknown-details");
+        let (view, cx) = view_with_missing(&osu, cx);
+        click_on("unknown-1cc", Modifiers::default(), cx);
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.details.single_unknown(), Some("1cc"));
+            assert_eq!(view.found_in, [0, 1]);
+            assert!(view.details.single().is_none());
+        });
+        assert!(cx.debug_bounds("unknown-hash").is_some());
+        assert!(cx.debug_bounds("remove").is_some());
+        assert!(cx.debug_bounds("add").is_none());
+
+        click_on("unknown-2dd", Modifiers::shift(), cx);
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.details.single_unknown(), None);
+            assert!(view.found_in.is_empty());
+        });
+        click_on("copy-hashes", Modifiers::default(), cx);
+        assert_eq!(clipboard(cx).as_deref(), Some("1cc\n2dd"));
+    }
+
+    #[gpui_kit::test]
+    fn the_menu_of_unknown_beatmaps_copies_their_hashes(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("unknown-menu");
+        let (_, cx) = view_with_missing(&osu, cx);
+        let card = cx.debug_bounds("unknown-2dd").unwrap().center();
+        cx.simulate_mouse_down(card, MouseButton::Right, Modifiers::default());
+        cx.simulate_mouse_up(card, MouseButton::Right, Modifiers::default());
+        cx.run_until_parked();
+        cx.simulate_keystrokes("down enter");
+        assert_eq!(clipboard(cx).as_deref(), Some("2dd"));
+    }
+
+    #[gpui_kit::test]
+    fn unknown_beatmaps_are_removed_and_not_opened(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("unknown-remove");
+        let (view, cx) = view_with_missing(&osu, cx);
+        let before = osu.saved();
+        click_on("unknown-1cc", Modifiers::default(), cx);
+        let store = view.read_with(cx, |view, _| view.store.clone());
+        let opened = Rc::new(Cell::new(false));
+        let _watch = cx.update(|_, cx| {
+            let opened = opened.clone();
+            cx.subscribe(&store, move |_, event, _| {
+                if let StoreEvent::Train(_) = event {
+                    opened.set(true);
+                }
+            })
+        });
+        view.update_in(cx, |view, window, cx| {
+            let enter = Keystroke::parse("enter").unwrap();
+            view.key(&enter, window, cx);
+        });
+        cx.run_until_parked();
+        assert!(!opened.get());
+
+        click_on("remove", Modifiers::default(), cx);
+        assert_eq!(osu.saved()[0].1, ["aa", "2dd"]);
+        // Only from the chosen one.
+        assert_eq!(osu.saved()[1].1, ["1cc"]);
+        store.update(cx, |store, cx| store.undo(cx));
+        assert_eq!(osu.saved(), before);
+    }
+
+    /// How long it takes to choose a collection of 5,000, half of them not
+    /// installed. Run with `--release --ignored --nocapture`.
+    #[gpui_kit::test]
+    #[ignore = "a measurement, not a check"]
+    fn time_to_choose_a_large_collection(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("choose-timing");
+        for (label, installed) in [("all installed", 5000), ("half missing", 2500)] {
+            let maps = (0..installed).map(|n| Beatmap {
+                md5: format!("{n:032x}"),
+                stars: (n % 10) as f32,
+                ..Default::default()
+            });
+            let mut library = Library::with_maps(maps.collect());
+            library.set_collections(vec![Collection {
+                name: "Big".into(),
+                beatmap_md5s: (0..5000).map(|n| format!("{n:032x}")).collect(),
+            }]);
+            let mut store = osu.store();
+            store.library = Arc::new(library);
+            cx.update(gpui_kit::init);
+            let store = cx.new(|_| store);
+            let art = cx.new(|_| Art::default());
+            let window = cx.add_empty_window();
+            let view = window.update(|window, cx| {
+                let home = cx.focus_handle();
+                cx.new(|cx| CollectionsView::new(store, art, home, window, cx))
+            });
+            let mut times: Vec<_> = (0..101)
+                .map(|_| {
+                    view.update(window, |view, cx| {
+                        view.choose(None, false, cx);
+                        let start = Instant::now();
+                        view.choose(Some(0), false, cx);
+                        start.elapsed()
+                    })
+                })
+                .collect();
+            times.sort();
+            println!("choose 5,000 entries, {label}: median {:?}", times[50]);
         }
     }
 }

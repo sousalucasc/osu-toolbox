@@ -18,8 +18,8 @@ use gpui_kit::*;
 use super::art::Art;
 use super::confirm::{self, Extra, Question, Request};
 use super::map_list::{MapList, MapListEvent, Scope};
-use super::split::{self, NoPreview, SidePanel};
-use super::{clipped, count, empty, file_size, icon, panel, panel_header, thousands};
+use super::split::{self, SidePanel};
+use super::{clipped, count, empty, file_size, icon, panel, panel_header, thousands, NoPreview};
 use crate::osu::cleaner::{self, Deleted, Kind, SetFiles};
 use crate::osu::install;
 use crate::store::{Library, Store, StoreEvent};
@@ -112,6 +112,17 @@ struct Total {
     bytes: u64,
 }
 
+/// The row that holds the screen.
+const SPLIT: split::RowSpec = split::RowSpec {
+    id: "cleaner",
+    left: Some((SidePanel::CleanerChoices, "Choices")),
+    main: split::MainPart {
+        name: "Beatmaps",
+        min_width: 480.0,
+    },
+    right: None,
+};
+
 pub struct CleanerView {
     store: Entity<Store>,
     pub list: Entity<MapList>,
@@ -148,6 +159,12 @@ pub struct CleanerView {
 }
 
 impl CleanerView {
+    /// Brings the list of beatmaps into view, in a window that shows one part
+    /// at a time.
+    pub fn show_list(cx: &mut App) {
+        split::show(&SPLIT, split::Part::Main, cx);
+    }
+
     pub fn new(
         store: Entity<Store>,
         art: Entity<Art>,
@@ -345,7 +362,7 @@ impl CleanerView {
         if !Kind::ALL.into_iter().any(|kind| self.can_choose(kind)) {
             ("All clean", "No beatmap has files of the chosen kinds.")
         } else {
-            ("Nothing chosen", "Choose what to delete on the left.")
+            ("Nothing chosen", "Choose what to delete.")
         }
     }
 
@@ -727,6 +744,7 @@ impl CleanerView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         Button::new(id)
+            .debug_selector(move || id.into())
             .danger()
             .w_full()
             .icon(icon("trash"))
@@ -1201,9 +1219,7 @@ impl Render for CleanerView {
             ),
         };
         let choices = panel(cx).size_full().child(tabs).child(choices);
-        split::row("cleaner")
-            .left(SidePanel::CleanerChoices, choices)
-            .main(480.0, content)
+        split::row(&SPLIT).left(choices).main(content)
     }
 }
 
@@ -1518,5 +1534,28 @@ mod tests {
                 false
             )
         );
+    }
+
+    #[gpui_kit::test]
+    fn the_delete_buttons_stay_in_every_window(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("cleaner-sizes");
+        let (view, _, _, cx) = cleaner(&osu, cx);
+        for (tab, button) in [
+            (Tab::Clean, "delete-files"),
+            (Tab::Delete, "delete-beatmaps"),
+        ] {
+            view.update(cx, |view, cx| {
+                view.tab = tab;
+                cx.notify();
+            });
+            for width in [1080., 900., 760., 640.] {
+                // What a window 480 tall leaves under the top bar.
+                cx.simulate_resize(gpui_kit::size(gpui_kit::px(width), gpui_kit::px(412.)));
+                cx.run_until_parked();
+                let bounds = cx.debug_bounds(button).unwrap();
+                assert!(bounds.bottom() <= gpui_kit::px(412.), "{button} {bounds:?}");
+                assert!(bounds.right() <= gpui_kit::px(width), "{button} {bounds:?}");
+            }
+        }
     }
 }

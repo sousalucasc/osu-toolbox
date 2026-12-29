@@ -365,7 +365,13 @@ impl Confirm {
             .a11y_disabled(!enabled)
     }
 
-    fn render_card(&self, request: &Request, dim: f32, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_card(
+        &self,
+        request: &Request,
+        dim: f32,
+        window_height: Pixels,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let question = request.asked(self.ticked);
         let enabled = !request.waits_for_the_tick(self.ticked);
         let button = self
@@ -393,10 +399,13 @@ impl Confirm {
             });
         v_flex()
             .id("confirm")
+            .debug_selector(|| "confirm-card".into())
             .role(Role::AlertDialog)
             .aria_label(question.title.clone())
             .occlude()
             .w(px(480.))
+            // In a short window the rows give up height, and scroll.
+            .max_h(window_height - px(16.))
             .p_6()
             .gap_4()
             .rounded(px(14.))
@@ -462,9 +471,11 @@ impl Render for Confirm {
             window.request_animation_frame();
         }
         let request = self.request.take();
-        let card = request
-            .as_ref()
-            .map(|request| self.render_card(request, dim, cx).into_any_element());
+        let card = request.as_ref().map(|request| {
+            let height = window.viewport_size().height;
+            self.render_card(request, dim, height, cx)
+                .into_any_element()
+        });
         self.request = request;
         let overlay = h_flex()
             .absolute()
@@ -567,6 +578,34 @@ mod tests {
             ask(request, window, cx);
         });
         cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn a_long_question_fits_the_smallest_window(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("confirm-smallest");
+        let (_, _, cx) = asked(&osu, cx);
+        cx.simulate_resize(gpui_kit::size(gpui_kit::px(640.), gpui_kit::px(480.)));
+        cx.update(|window, cx| {
+            let mut long = question();
+            long.message = "What is deleted can't be brought back. ".repeat(4);
+            long.rows = vec![("A row".into(), "1 MB".into()); 30];
+            let request = Request {
+                question: long,
+                extra: Some(Extra {
+                    label: "Also the backgrounds".into(),
+                    question: question(),
+                    is_everything: false,
+                }),
+                run: Box::new(|_, _, _| {}),
+            };
+            ask(request, window, cx);
+        });
+        // Until the card has finished coming up.
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        let card = cx.debug_bounds("confirm-card").unwrap();
+        assert!(card.top() >= gpui_kit::px(0.), "{card:?}");
+        assert!(card.bottom() <= gpui_kit::px(480.), "{card:?}");
     }
 
     fn hold_with_the_mouse(cx: &mut VisualTestContext) {

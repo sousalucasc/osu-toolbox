@@ -1,0 +1,58 @@
+osu file format v14
+
+[General]
+AudioFilename: audio.mp3
+AudioLeadIn: 500
+PreviewTime: 12000
+Countdown: 2
+SampleSet: Soft
+SampleVolume: 70
+StackLeniency: 0.5
+Mode: 0
+
+[Editor]
+Bookmarks: 1000,2000
+DistanceSpacing: 1.2
+
+[Metadata]
+Title:Test Song
+TitleUnicode:Tesuto
+Artist:Some Artist
+ArtistUnicode:Aato
+Creator:Nyash
+Version:Insane // not a comment
+Source:
+Tags:test fixture
+
+[Difficulty]
+HPDrainRate:6
+CircleSize:4
+OverallDifficulty:8
+ApproachRate:9
+SliderMultiplier:1.8
+SliderTickRate:2
+
+[Events]
+//Background and Video events
+0,0,"bg.jpg",0,0
+Video,0,"video.mp4"
+//Break Periods
+2,10000,12000
+//Storyboard Layer 0 (Background)
+
+[TimingPoints]
+1000,500,4,2,1,60,1,0
+2000,-50,4,3,0,80,0,1
+4000,-200,4,1,0,0,0,0
+5000,400,3,2,0,50,1,0
+
+
+[Colours]
+Combo1 : 255,0,0
+
+[HitObjects]
+100,100,1000,1,0,1:2:3:40:
+200,150,1500,22,2,B|250:100|300:150,2,140,2|0|8,1:2|0:0|2:0,3:0:0:0:
+256,192,3000,12,4,6000,0:0:0:0:
+300,300,7000,1,8,0:0:0:0:
+400,50,13000,1,0,0:0:0:0:

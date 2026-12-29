@@ -9,6 +9,7 @@ pub mod autoplay;
 pub mod game;
 pub mod map;
 mod motion;
+pub mod play;
 pub mod raster;
 pub mod scene;
 pub mod sounds;

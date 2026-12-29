@@ -229,11 +229,7 @@ pub enum Sound {
     SlideStop,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Who {
-    Bot,
-    Person,
-}
+pub use super::play::Who;
 
 /// A size that grows or shrinks since some moment.
 #[derive(Debug, Clone, Copy)]

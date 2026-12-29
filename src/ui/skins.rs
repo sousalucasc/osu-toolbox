@@ -1820,6 +1820,32 @@ mod tests {
 
     #[gpui_kit::test]
     #[ignore = "measurement"]
+    fn times_an_open_picker(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("skin-open-time");
+        let (_, cx) = two_colored(&osu, cx);
+        let redraw = |cx: &mut VisualTestContext| {
+            let mut times: Vec<_> = (0..200)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    cx.update(|window, cx| {
+                        window.refresh();
+                        window.draw(cx).clear(cx);
+                    });
+                    started.elapsed()
+                })
+                .collect();
+            times.sort();
+            times[100]
+        };
+        println!("closed: redraw {:?}", redraw(cx));
+        let started = std::time::Instant::now();
+        click("swatch-MenuGlow", cx);
+        println!("first open: {:?}", started.elapsed());
+        println!("open: redraw {:?}", redraw(cx));
+    }
+
+    #[gpui_kit::test]
+    #[ignore = "measurement"]
     fn times_the_picker(cx: &mut TestAppContext) {
         let osu = FakeOsu::new("skin-picker-time");
         let (_, cx) = two_colored(&osu, cx);

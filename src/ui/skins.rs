@@ -1834,6 +1834,103 @@ mod tests {
         }
     }
 
+    /// Holds the view once it is made, so that making it can be timed.
+    struct Holder(Option<Entity<SkinsView>>);
+
+    impl Render for Holder {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().children(self.0.clone())
+        }
+    }
+
+    /// Sixty skins with real pictures of every part a list or tile shows.
+    fn many_skins(osu: &FakeOsu) {
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(64, 64, image::Rgba([200, 80, 120, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let files = [
+            "cursor",
+            "cursortrail",
+            "approachcircle",
+            "hitcircle",
+            "hitcircleoverlay",
+            "default-1",
+            "score-1",
+            "score-2",
+            "score-3",
+            "score-4",
+            "spinner-circle",
+            "hit300",
+        ];
+        for n in 0..60 {
+            let folder = osu.0.join("Skins").join(format!("skin {n:02}"));
+            std::fs::create_dir_all(&folder).unwrap();
+            for file in files {
+                std::fs::write(folder.join(format!("{file}.png")), &png).unwrap();
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    #[ignore = "measurement"]
+    fn times_the_skins_tab(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("skin-tab-time");
+        many_skins(&osu);
+        cx.update(gpui_kit::init);
+        let store = cx.new(|_| osu.store());
+        let mut holder = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|_| Holder(None));
+            holder = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let holder = holder.unwrap();
+        cx.simulate_resize(size(px(1280.), px(800.)));
+        // Or the preview would draw for ever.
+        cx.deactivate_window();
+        cx.run_until_parked();
+
+        let started = std::time::Instant::now();
+        let view = cx.update(|window, cx| {
+            let view = cx.new(|cx| SkinsView::new(store.clone(), window, cx));
+            holder.update(cx, |holder, _| holder.0 = Some(view.clone()));
+            view.update(cx, |view, cx| view.keep_existing(cx));
+            window.refresh();
+            window.draw(cx).clear(cx);
+            view
+        });
+        println!("first open: {:?}", started.elapsed());
+
+        let median_draw = |cx: &mut VisualTestContext| {
+            let mut times: Vec<_> = (0..200)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    cx.update(|window, cx| {
+                        window.refresh();
+                        window.draw(cx).clear(cx);
+                    });
+                    started.elapsed()
+                })
+                .collect();
+            times.sort();
+            times[100]
+        };
+        view.update(cx, |view, cx| {
+            view.mix
+                .set_base(view.store.read(cx).library.skins[0].clone());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        println!("draw, base skin: {:?}", median_draw(cx));
+        view.update(cx, |view, cx| {
+            view.slot = Slot::Part(Target::Group(Group::HitCircles));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        println!("draw, hit circles: {:?}", median_draw(cx));
+    }
+
     #[gpui_kit::test]
     fn a_new_skin_leaves_the_others_as_they_are(cx: &mut TestAppContext) {
         let osu = FakeOsu::new("skin-new");

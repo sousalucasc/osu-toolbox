@@ -74,6 +74,16 @@ impl Slot {
         }
     }
 
+    /// The group this row is about, so the stage can show it. The base skin
+    /// and the colors are about no one group.
+    fn group(self) -> Option<Group> {
+        match self {
+            Slot::Part(Target::Group(group)) => Some(group),
+            Slot::Part(Target::Element(id)) => Some(id.element().group),
+            Slot::Base | Slot::Colors => None,
+        }
+    }
+
     fn is_element(self) -> bool {
         matches!(self, Slot::Part(Target::Element(_)))
     }
@@ -360,6 +370,8 @@ impl SkinsView {
     fn select(&mut self, slot: Slot, window: &mut Window, cx: &mut Context<Self>) {
         self.slot = slot;
         self.stage.forget_sounds();
+        self.preview
+            .update(cx, |preview, cx| preview.focus(slot.group(), cx));
         if slot == Slot::Colors {
             self.choose_swatch(self.swatches.chosen, window, cx);
         }

@@ -1,20 +1,21 @@
-//! The Colors group of the mix: its rows, and the pickers of their swatches.
+//! The Colors part of the mix: in the strip, the combo colors big, the other
+//! colors in a list, and the picker of the chosen one beside them.
 
 use std::sync::Arc;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::popover::Popover;
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Selectable, Sizable};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::{back_button, SkinsView, SAME_AS_BASE};
+use super::{back_button, SkinsView};
 use crate::osu::skin::color::{Color, ColorChoices, Colors, Rgb, DEFAULT_COMBO, MAX_COMBO};
 use crate::osu::skin::color_space::format_hex;
 use crate::osu::skin::Skin;
 use crate::ui::color_picker::{ColorPicker, PickerEvent};
-use crate::ui::{clipped, count, hsla_of, icon};
+use crate::ui::{clipped, count, hsla_of, icon, panel};
 
 /// One square that opens a color picker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,10 +88,10 @@ fn colors_in_use(colors: &Colors) -> Vec<Rgb> {
     in_use
 }
 
-/// The picker the swatches share, and which of them has it open.
+/// The picker the swatches share, and which swatch it shows.
 pub(super) struct Swatches {
     pub picker: Entity<ColorPicker>,
-    open_swatch: Option<Swatch>,
+    pub chosen: Swatch,
     focus_handles: Vec<FocusHandle>,
     _subscription: Subscription,
 }
@@ -103,14 +104,12 @@ impl Swatches {
                       event: &PickerEvent,
                       cx: &mut Context<SkinsView>| {
             let PickerEvent::Changed(rgb) = event;
-            if let Some(swatch) = this.swatches.open_swatch {
-                this.set_color(swatch, *rgb, cx);
-            }
+            this.set_color(this.swatches.chosen, *rgb, cx);
         };
         let subscription = cx.subscribe(&picker, picked);
         Self {
             picker,
-            open_swatch: None,
+            chosen: Swatch::Combo(0),
             focus_handles: Swatch::all()
                 .map(|_| cx.focus_handle().tab_stop(true))
                 .collect(),
@@ -123,117 +122,23 @@ impl Swatches {
     }
 }
 
-/// The square of a swatch, which opens the picker.
-#[derive(IntoElement)]
-struct SwatchSquare {
-    index: usize,
-    color: Option<Rgb>,
-    label: SharedString,
-    focus: FocusHandle,
-    selected: bool,
-}
-
-impl Selectable for SwatchSquare {
-    fn selected(mut self, selected: bool) -> Self {
-        self.selected = selected;
-        self
-    }
-
-    fn is_selected(&self) -> bool {
-        self.selected
-    }
-}
-
-impl RenderOnce for SwatchSquare {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        let theme = cx.theme();
-        let ring = theme.ring;
-        let hex = self.color.map(|rgb| SharedString::from(format_hex(rgb)));
-        div()
-            .id(("swatch-square", self.index))
-            .size_6()
-            .rounded(theme.radius)
-            .border_1()
-            .border_color(theme.input)
-            .track_focus(&self.focus)
-            .role(Role::Button)
-            .aria_label(self.label)
-            .cursor_pointer()
-            .focus_visible(move |style| style.border_2().border_color(ring))
-            .when_some(self.color, |el, rgb| el.bg(hsla_of(rgb)))
-            .when_some(hex, |el, hex| {
-                el.tooltip(move |window, cx| Tooltip::new(hex.clone()).build(window, cx))
-            })
-    }
-}
-
-/// The picker under the name of its swatch, with buttons to put the color
-/// back to the base's (when it was changed) and to close it.
-fn picker_with_header(
-    swatch: Swatch,
-    is_changed: bool,
-    view: Entity<SkinsView>,
-    picker: Entity<ColorPicker>,
-) -> Div {
-    let reset_view = view.clone();
-    let reset = is_changed.then(|| {
-        back_button("picker-reset")
-            .debug_selector(|| "picker-reset".into())
-            .xsmall()
-            .on_click(move |_, _, cx| {
-                reset_view.update(cx, |this, cx| this.reset_swatch(swatch, cx))
-            })
-    });
-    let close = Button::new("picker-close")
-        .debug_selector(|| "picker-close".into())
-        .ghost()
-        .xsmall()
-        .icon(icon("x"))
-        .accessibility_label("Close the color picker")
-        .on_click(move |_, _, cx| view.update(cx, |this, cx| this.close_any_picker(cx)));
-    let header = h_flex()
-        .justify_between()
-        .child(
-            div()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(swatch.label()),
-        )
-        .child(h_flex().gap_1().children(reset).child(close));
-    v_flex()
-        .debug_selector(|| "picker-popover".into())
-        .gap_2()
-        .child(header)
-        .child(picker)
-}
-
-/// Small squares of a skin's colors, for the list of skins.
-pub(super) fn skin_swatches(colors: &Colors) -> Div {
-    let border = colors.get(Color::SliderBorder);
-    let shown = colors.combo_shown().iter().copied().chain(border);
-    h_flex()
-        .gap_1()
-        .min_w_0()
-        .overflow_hidden()
-        .children(shown.map(|rgb| {
-            div()
-                .size_4()
-                .flex_shrink_0()
-                .rounded(px(4.))
-                .bg(hsla_of(rgb))
-        }))
-}
+/// The big square of a combo color.
+const COMBO_SWATCH_SIZE: f32 = 48.0;
+/// The square of a single color in the list.
+const SINGLE_SWATCH_SIZE: f32 = 16.0;
 
 impl SkinsView {
     pub(super) fn colors_value(&self) -> String {
         let changed = self.mix.count_changed_colors();
         match &self.colors_from {
-            _ if changed == 0 => SAME_AS_BASE.to_owned(),
+            _ if changed == 0 => self.base_value(),
             Some(skin) => format!("From {}", skin.name),
             None => count(changed, "color changed", "colors changed"),
         }
     }
 
-    pub(super) fn open_picker(
+    /// Shows this swatch in the picker.
+    pub(super) fn choose_swatch(
         &mut self,
         swatch: Swatch,
         window: &mut Window,
@@ -242,39 +147,22 @@ impl SkinsView {
         let colors = self.mix.colors();
         let color = swatch.value_in(colors);
         let from_skin = ("From this skin".into(), colors_in_use(colors));
-        self.swatches.open_swatch = Some(swatch);
+        self.swatches.chosen = swatch;
         self.swatches.picker.update(cx, |picker, cx| {
             picker.show(color, Some(from_skin), window, cx)
         });
         cx.notify();
     }
 
-    /// Keeps the open picker on its swatch's color when something else
-    /// changes it, such as a reload of the skins.
-    pub(super) fn sync_open_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let colors = self.mix.colors();
-        let color = self
-            .swatches
-            .open_swatch
-            .and_then(|swatch| swatch.value_in(colors));
+    /// Keeps the picker on its swatch's color when something else changes
+    /// it, such as a reload of the skins.
+    pub(super) fn sync_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let color = self.swatches.chosen.value_in(self.mix.colors());
         if let Some(color) = color {
             self.swatches
                 .picker
                 .update(cx, |picker, cx| picker.sync(color, window, cx));
         }
-    }
-
-    /// Only if this swatch is still the open one: a press on another swatch
-    /// closes this one after that one opened.
-    fn close_picker(&mut self, swatch: Swatch, cx: &mut Context<Self>) {
-        if self.swatches.open_swatch == Some(swatch) {
-            self.close_any_picker(cx);
-        }
-    }
-
-    pub(super) fn close_any_picker(&mut self, cx: &mut Context<Self>) {
-        self.swatches.open_swatch = None;
-        cx.notify();
     }
 
     pub(super) fn copy_colors(&mut self, skin: Arc<Skin>) {
@@ -339,11 +227,20 @@ impl SkinsView {
         }
     }
 
-    fn remove_combo_color(&mut self, place: usize, cx: &mut Context<Self>) {
+    /// A chosen combo color that goes leaves the one before it chosen.
+    fn remove_combo_color(&mut self, place: usize, window: &mut Window, cx: &mut Context<Self>) {
         let mut combo = self.mix.colors().combo_shown().to_vec();
-        if combo.len() > 1 && place < combo.len() {
-            combo.remove(place);
-            self.set_combo(combo, cx);
+        if combo.len() <= 1 || place >= combo.len() {
+            return;
+        }
+        combo.remove(place);
+        let left = combo.len();
+        self.set_combo(combo, cx);
+        if let Swatch::Combo(chosen) = self.swatches.chosen {
+            if chosen >= place {
+                let still_there = chosen.saturating_sub(1).min(left - 1);
+                self.choose_swatch(Swatch::Combo(still_there), window, cx);
+            }
         }
     }
 
@@ -393,21 +290,33 @@ impl SkinsView {
         (self.mix.count_changed_colors() > 0).then(button)
     }
 
-    /// The rows under Colors.
-    pub(super) fn render_colors(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let mix = self.mix.colors_before_choices();
-        let result = self.mix.colors();
-        let mut rows = vec![self.render_combo_row(mix, result, cx)];
-        rows.extend(Color::ALL.map(|color| self.render_color_row(color, mix, result, cx)));
-        rows
+    /// The strip of Colors: the swatches beside the picker of the chosen one.
+    pub(super) fn render_color_studio(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let lists = v_flex()
+            .flex_1()
+            .min_w(px(260.))
+            .max_w(px(340.))
+            .gap_2()
+            .child(self.render_combo_colors(cx))
+            .child(self.render_single_colors(cx))
+            .child(self.render_copy_colors(cx));
+        panel(cx)
+            .id("color-studio")
+            .size_full()
+            .overflow_y_scroll()
+            .flex_row()
+            .flex_wrap()
+            .content_start()
+            .p_3()
+            .gap_x_6()
+            .gap_y_4()
+            .child(lists)
+            .child(self.render_chosen_picker(cx))
     }
 
-    fn render_combo_row(
-        &self,
-        mix: &Colors,
-        result: &Colors,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_combo_colors(&self, cx: &mut Context<Self>) -> Div {
+        let mix = self.mix.colors_before_choices();
+        let result = self.mix.colors();
         let changed = self.mix.color_choices().is_combo_changed(mix);
         let is_default = result.combo.is_empty();
         let back = changed.then(|| {
@@ -426,26 +335,38 @@ impl SkinsView {
             Button::new("add-combo")
                 .debug_selector(|| "add-combo".into())
                 .ghost()
-                .small()
                 .icon(icon("plus"))
                 .accessibility_label("Add a combo color")
                 .tooltip("Add a combo color")
                 .on_click(cx.listener(|this, _, _, cx| this.add_combo_color(cx)))
         });
-        v_flex()
-            .flex_shrink_0()
-            .pl(px(40.))
-            .pr_3()
-            .pb_1()
-            .child(row_header("Combo colors", changed, is_default, cx).children(back))
+        let theme = cx.theme();
+        let title = h_flex()
+            .h(px(24.))
+            .gap_2()
             .child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .children(swatches)
-                    .children(add),
+                div()
+                    .flex_1()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .when(changed, |el| el.text_color(theme.primary))
+                    .child("Combo colors"),
             )
-            .into_any_element()
+            .when(is_default, |el| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("osu! default"),
+                )
+            })
+            .children(back);
+        v_flex().gap_2().child(title).child(
+            h_flex()
+                .flex_wrap()
+                .gap_2()
+                .children(swatches)
+                .children(add),
+        )
     }
 
     fn render_combo_swatch(
@@ -455,98 +376,181 @@ impl SkinsView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let swatch = Swatch::Combo(place);
-        self.render_swatch(swatch, is_default, cx)
-            .id(("combo", place))
+        self.render_swatch(swatch, COMBO_SWATCH_SIZE, cx)
+            .when(is_default, |el| el.opacity(0.5))
             // Right-click, or Delete on the focused swatch.
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |this, _, _, cx| this.remove_combo_color(place, cx)),
+                cx.listener(move |this, _, window, cx| this.remove_combo_color(place, window, cx)),
             )
-            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                let removes = matches!(event.keystroke.key.as_str(), "delete" | "backspace");
-                // While open, these keys edit the hex field.
-                if removes && this.swatches.open_swatch.is_none() {
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                if matches!(event.keystroke.key.as_str(), "delete" | "backspace") {
                     cx.stop_propagation();
-                    this.remove_combo_color(place, cx);
+                    this.remove_combo_color(place, window, cx);
                 }
             }))
     }
 
-    fn render_swatch(&self, swatch: Swatch, is_default: bool, cx: &mut Context<Self>) -> Div {
-        let view = cx.entity();
-        let close_view = view.clone();
-        let picker = self.swatches.picker.clone();
-        let is_changed = self.is_swatch_changed(swatch);
-        let square = SwatchSquare {
-            index: swatch.index(),
-            color: swatch.value_in(self.mix.colors()),
-            label: swatch.label().into(),
-            focus: self.swatches.focus_of(swatch).clone(),
-            selected: false,
-        };
-        let popover = Popover::new(("swatch", swatch.index()))
-            .open(self.swatches.open_swatch == Some(swatch))
-            .on_open_change(move |open, window, cx| {
-                view.update(cx, |this, cx| {
-                    if *open {
-                        this.open_picker(swatch, window, cx);
-                    } else {
-                        this.close_picker(swatch, cx);
-                    }
-                });
-            })
-            .trigger(square)
-            .p_4()
-            .content(move |_, _, _| {
-                picker_with_header(swatch, is_changed, close_view.clone(), picker.clone())
-            });
+    /// A square that shows its swatch in the picker when pressed.
+    fn render_swatch(&self, swatch: Swatch, size: f32, cx: &mut Context<Self>) -> Stateful<Div> {
+        let theme = cx.theme();
+        let ring = theme.ring;
+        let chosen = self.swatches.chosen == swatch;
+        let color = swatch.value_in(self.mix.colors());
+        let hex = color.map(|rgb| SharedString::from(format_hex(rgb)));
         div()
+            .id(("swatch", swatch.index()))
             .debug_selector(move || swatch.selector())
             .flex_shrink_0()
+            .size(px(size))
+            .rounded(theme.radius)
+            .border_2()
             // Or a black one would not be seen.
-            .border_1()
-            .border_color(cx.theme().border)
-            .rounded(cx.theme().radius)
-            .when(is_default, |el| el.opacity(0.5))
-            .child(popover)
+            .border_color(if chosen {
+                theme.foreground
+            } else {
+                theme.border
+            })
+            .when(chosen, |el| el.shadow(vec![ring_shadow(theme.primary)]))
+            .track_focus(self.swatches.focus_of(swatch))
+            .role(Role::Button)
+            .aria_label(swatch.label())
+            .aria_selected(chosen)
+            .cursor_pointer()
+            .focus_visible(move |style| style.border_color(ring))
+            .when_some(color, |el, rgb| el.bg(hsla_of(rgb)))
+            .when_some(hex, |el, hex| {
+                el.tooltip(move |window, cx| Tooltip::new(hex.clone()).build(window, cx))
+            })
+            .on_click(
+                cx.listener(move |this, _, window, cx| this.choose_swatch(swatch, window, cx)),
+            )
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                    cx.stop_propagation();
+                    this.choose_swatch(swatch, window, cx);
+                }
+            }))
     }
 
-    fn render_color_row(
-        &self,
-        color: Color,
-        mix: &Colors,
-        result: &Colors,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let changed = self.mix.color_choices().is_changed(color, mix);
-        let is_default = result.get(color).is_none();
-        // Its way back to base is in its picker, next to the close button.
-        row_header(single_label(color), changed, is_default, cx)
+    /// Every color that isn't a combo color, two to a row.
+    fn render_single_colors(&self, cx: &mut Context<Self>) -> Div {
+        let rows: Vec<_> = Color::ALL
+            .iter()
+            .map(|&color| self.render_single_color(color, cx))
+            .collect();
+        div()
+            .grid()
+            .grid_cols(2)
+            .mt_2()
+            .gap_x_1()
+            .gap_y(px(2.))
+            .children(rows)
+    }
+
+    fn render_single_color(&self, color: Color, cx: &mut Context<Self>) -> Stateful<Div> {
+        let swatch = Swatch::Single(color);
+        let changed = self
+            .mix
+            .color_choices()
+            .is_changed(color, self.mix.colors_before_choices());
+        let is_default = self.mix.colors().get(color).is_none();
+        let chosen = self.swatches.chosen == swatch;
+        let label = single_label(color);
+        let square = self
+            .render_swatch(swatch, SINGLE_SWATCH_SIZE, cx)
+            .border_1()
+            .rounded(px(4.))
+            .shadow(Vec::new())
+            .when(is_default, |el| el.opacity(0.5));
+        let theme = cx.theme();
+        h_flex()
+            .id(("single-color", color as usize))
+            .debug_selector(move || format!("color-{}", color.key()))
+            .h(px(28.))
+            .min_w_0()
+            .px_1()
+            .gap_2()
+            .rounded(theme.radius)
+            .cursor_pointer()
+            .when(chosen, |el| el.bg(theme.list_active))
+            .when(!chosen, |el| el.hover(|s| s.bg(theme.list_hover)))
+            .child(square)
+            .child(
+                clipped(label, label)
+                    .flex_1()
+                    .text_xs()
+                    .when(changed, |el| el.text_color(theme.primary)),
+            )
+            .on_click(
+                cx.listener(move |this, _, window, cx| this.choose_swatch(swatch, window, cx)),
+            )
+    }
+
+    fn render_copy_colors(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = cx.entity();
+        div().child(
+            Button::new("copy-colors")
+                .debug_selector(|| "copy-colors".into())
+                .outline()
+                .small()
+                .label("Copy all colors from…")
+                .dropdown_caret(true)
+                .dropdown_menu(move |menu, _, cx| {
+                    let skins = view.read(cx).store.read(cx).library.skins.clone();
+                    let menu = menu.scrollable(true).max_h(px(360.));
+                    skins.into_iter().fold(menu, |menu, skin| {
+                        let view = view.clone();
+                        let name = skin.name.clone();
+                        menu.item(PopupMenuItem::new(name).on_click(move |_, _, cx| {
+                            view.update(cx, |this, cx| {
+                                this.copy_colors(skin.clone());
+                                this.status = None;
+                                cx.notify();
+                            })
+                        }))
+                    })
+                }),
+        )
+    }
+
+    /// The picker under the name of its swatch, with a way back to the
+    /// base's color when it was changed.
+    fn render_chosen_picker(&self, cx: &mut Context<Self>) -> Div {
+        let swatch = self.swatches.chosen;
+        let reset = self.is_swatch_changed(swatch).then(|| {
+            back_button("picker-reset")
+                .debug_selector(|| "picker-reset".into())
+                .xsmall()
+                .on_click(cx.listener(move |this, _, _, cx| this.reset_swatch(swatch, cx)))
+        });
+        let header = h_flex()
+            .h(px(24.))
+            .justify_between()
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(swatch.label()),
+            )
+            .children(reset);
+        v_flex()
+            .debug_selector(|| "picker-panel".into())
             .flex_shrink_0()
-            .pl(px(40.))
-            .pr_3()
-            .child(self.render_swatch(Swatch::Single(color), is_default, cx))
-            .into_any_element()
+            .gap_2()
+            .child(header)
+            .child(self.swatches.picker.clone())
     }
 }
 
-/// The name of a color, saying under it when it is left to osu!.
-fn row_header(label: &'static str, changed: bool, is_default: bool, cx: &App) -> Div {
-    let theme = cx.theme();
-    let name = v_flex()
-        .flex_1()
-        .min_w_0()
-        .child(clipped(label, label).when(changed, |el| el.text_color(theme.primary)))
-        .when(is_default, |el| {
-            el.child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child("osu! default"),
-            )
-        });
-    let height = if is_default { px(42.) } else { px(36.) };
-    h_flex().h(height).gap_2().child(name)
+/// The ring around the chosen swatch, outside its border.
+fn ring_shadow(color: Hsla) -> BoxShadow {
+    BoxShadow {
+        color,
+        offset: point(px(0.), px(0.)),
+        blur_radius: px(0.),
+        spread_radius: px(2.),
+        inset: false,
+    }
 }
 
 #[cfg(test)]

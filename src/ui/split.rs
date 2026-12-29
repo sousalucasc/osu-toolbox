@@ -30,7 +30,6 @@ pub enum SidePanel {
     BeatmapDetails,
     TrainerBeatmaps,
     SkinMix,
-    SkinResult,
     CleanerChoices,
     MissingBeatmaps,
 }
@@ -60,7 +59,6 @@ impl SidePanel {
             SidePanel::BeatmapDetails => "beatmap-details",
             SidePanel::TrainerBeatmaps => "trainer-beatmaps",
             SidePanel::SkinMix => "skin-mix",
-            SidePanel::SkinResult => "skin-result",
             SidePanel::CleanerChoices => "cleaner-choices",
             SidePanel::MissingBeatmaps => "missing-beatmaps",
         }
@@ -71,8 +69,7 @@ impl SidePanel {
             SidePanel::Collections => "Collections",
             SidePanel::BeatmapDetails => "Beatmap details",
             SidePanel::TrainerBeatmaps => "Trainer beatmaps",
-            SidePanel::SkinMix => "Skin mix",
-            SidePanel::SkinResult => "Skin result",
+            SidePanel::SkinMix => "Skin parts",
             SidePanel::CleanerChoices => "Cleaner choices",
             SidePanel::MissingBeatmaps => "Missing beatmaps",
         }
@@ -89,8 +86,7 @@ impl SidePanel {
             SidePanel::Collections => Limits::new(248.0, 200.0, 420.0),
             SidePanel::BeatmapDetails => Limits::new(304.0, 260.0, 480.0),
             SidePanel::TrainerBeatmaps => Limits::new(420.0, 320.0, 640.0),
-            SidePanel::SkinMix => Limits::new(256.0, 200.0, 400.0),
-            SidePanel::SkinResult => Limits::new(available * 0.44, 360.0, 900.0),
+            SidePanel::SkinMix => Limits::new(240.0, 200.0, 360.0),
             SidePanel::CleanerChoices => Limits::new(320.0, 300.0, 480.0),
             SidePanel::MissingBeatmaps => Limits::new(available * 0.5, 360.0, 1200.0),
         }

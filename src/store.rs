@@ -699,7 +699,8 @@ pub mod tests {
         Beatmap, Collection, Database, Library, NoticeAction, NoticeKind, Settings, Store, Undo,
     };
     use crate::osu::skin::change::{save_changes, Backup};
-    use crate::osu::skin::{self, Part};
+    use crate::osu::skin::element::Group;
+    use crate::osu::skin::{self, Target};
     use crate::update::Release;
 
     /// A folder with only a `collection.db`, removed at the end of the test.
@@ -793,7 +794,7 @@ pub mod tests {
             std::fs::write(folder.join("cursor.png"), name).unwrap();
         }
         let skins = skin::list(&osu.0).unwrap();
-        let swaps = [(Part::Cursor, &skins[1])];
+        let swaps = [(Target::Group(Group::Cursor), &skins[1])];
         let backup = save_changes(&skins[0], &swaps, &osu.0.join("data")).unwrap();
         (skins[0].dir.join("cursor.png"), backup)
     }

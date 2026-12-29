@@ -104,7 +104,8 @@ impl SkinPreview {
             let (assets, sounds) = cx
                 .background_spawn(async move {
                     let assets = Assets::load(&sources, options);
-                    (assets, SoundBank::load(&sources.sounds))
+                    let (hitsounds, combo_break) = sources.sounds();
+                    (assets, SoundBank::load(hitsounds, combo_break))
                 })
                 .await;
             this.update(cx, |this, cx| {

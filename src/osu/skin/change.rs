@@ -4,7 +4,8 @@ use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use super::{is_replaced, swapped_files, with_swapped_settings, Part, Skin, STAGING_PREFIX};
+use super::element::{ElementId, Group};
+use super::{Choices, Skin, Target, STAGING_PREFIX};
 
 /// How many backups of each skin stay on disk.
 const BACKUPS_KEPT: usize = 5;
@@ -39,11 +40,11 @@ enum Content {
     Text(String),
 }
 
-/// Writes the swapped parts into `skin`. The files it replaces or removes are
+/// Writes the swapped groups and elements into `skin`. The files it replaces or removes are
 /// copied to `backups_dir` first, and put back if anything fails.
 pub fn save_changes(
     skin: &Skin,
-    swaps: &[(Part, &Skin)],
+    swaps: &[(Target, &Skin)],
     backups_dir: &Path,
 ) -> io::Result<Backup> {
     // Read again: the files may have changed since the list was loaded.
@@ -98,20 +99,22 @@ fn restore_after(error: io::Error, backup: &Backup) -> io::Error {
     }
 }
 
-fn plan(skin: &Skin, swaps: &[(Part, &Skin)]) -> Plan {
+fn plan(skin: &Skin, swaps: &[(Target, &Skin)]) -> Plan {
+    let choices = Choices::new(skin, swaps);
     let mut taken = HashSet::new();
     let mut writes = Vec::new();
-    for (source, file) in swapped_files(swaps) {
+    for copy in choices.copies() {
         // Two names that differ only in case are one file to osu!.
-        if taken.insert(file.to_lowercase()) {
-            writes.push((file.to_owned(), Content::CopyOf(source.dir.join(file))));
+        if taken.insert(copy.to.to_lowercase()) {
+            let from = copy.skin.dir.join(copy.from);
+            writes.push((copy.to, Content::CopyOf(from)));
         }
     }
     let removals = skin
         .files
         .iter()
         .filter(|file| !file.eq_ignore_ascii_case("skin.ini"))
-        .filter(|file| is_replaced(skin, file, swaps) || taken.contains(&file.to_lowercase()))
+        .filter(|file| choices.replaces(file) || taken.contains(&file.to_lowercase()))
         .cloned()
         .collect();
 
@@ -121,7 +124,7 @@ fn plan(skin: &Skin, swaps: &[(Part, &Skin)]) -> Plan {
         // What osu! assumes for a skin with no skin.ini.
         "[General]\r\nVersion: latest\r\n".to_owned()
     };
-    let new_ini = with_swapped_settings(ini.clone(), swaps);
+    let new_ini = choices.settings(ini.clone());
     if new_ini != ini {
         writes.push((ini_name(skin), Content::Text(new_ini)));
     }
@@ -363,7 +366,10 @@ mod tests {
     }
 
     fn change_cursor_and_circles(root: &Path, mine: &Skin, other: &Skin) -> Backup {
-        let swaps = [(Part::Cursor, other), (Part::Circles, other)];
+        let swaps = [
+            (Target::Group(Group::Cursor), other),
+            (Target::Group(Group::HitCircles), other),
+        ];
         save_changes(mine, &swaps, &root.join("backups")).unwrap()
     }
 
@@ -404,6 +410,49 @@ mod tests {
             .unwrap()
             .collect();
         assert_eq!(skins.len(), 2, "nothing is left beside the skins");
+    }
+
+    #[test]
+    fn a_single_element_is_saved_and_undone_on_its_own() {
+        let root = tempfile::tempdir().unwrap();
+        let (mine, other) = two_skins(root.path());
+        let before = snapshot(&mine.dir);
+        let swaps = [(element("cursor"), &other)];
+
+        let backup = save_changes(&mine, &swaps, &root.path().join("backups")).unwrap();
+
+        let after = snapshot(&mine.dir);
+        assert_eq!(after["cursor@2x.png"], "other cursor@2x.png");
+        assert!(!after.contains_key("cursor.png"));
+        assert_eq!(after["Cursortrail.png"], "mine Cursortrail.png");
+        assert_eq!(after["hitcircle.png"], "mine hitcircle.png");
+        restore(&backup).unwrap();
+        assert_eq!(snapshot(&mine.dir), before);
+    }
+
+    #[test]
+    fn an_element_kept_as_it_is_is_not_touched_when_its_group_is_saved() {
+        let root = tempfile::tempdir().unwrap();
+        let (mine, other) = two_skins(root.path());
+        let before = snapshot(&mine.dir);
+        let swaps = [(cursors(), &other), (element("cursor"), &mine)];
+
+        let backup = save_changes(&mine, &swaps, &root.path().join("backups")).unwrap();
+
+        let after = snapshot(&mine.dir);
+        assert_eq!(after["cursor.png"], "mine cursor.png");
+        assert!(!after.contains_key("cursor@2x.png"));
+        assert_eq!(after["cursortrail.png"], "other cursortrail.png");
+        restore(&backup).unwrap();
+        assert_eq!(snapshot(&mine.dir), before);
+    }
+
+    fn cursors() -> Target {
+        Target::Group(Group::Cursor)
+    }
+
+    fn element(name: &str) -> Target {
+        Target::Element(ElementId::named(name).unwrap())
     }
 
     #[test]
@@ -462,7 +511,7 @@ mod tests {
             &["cursor.png"],
         );
         let before = snapshot(&mine.dir);
-        let swaps = [(Part::Cursor, &other)];
+        let swaps = [(Target::Group(Group::Cursor), &other)];
         let backup = save_changes(&mine, &swaps, &root.path().join("backups")).unwrap();
 
         let ini = &snapshot(&mine.dir)["skin.ini"];
@@ -481,7 +530,10 @@ mod tests {
         let other = Skin::load(other.dir).unwrap();
         let before = snapshot(&mine.dir);
 
-        let swaps = [(Part::Cursor, &other), (Part::Sounds, &other)];
+        let swaps = [
+            (Target::Group(Group::Cursor), &other),
+            (Target::Group(Group::Sounds), &other),
+        ];
         let result = save_changes(&mine, &swaps, &root.path().join("backups"));
 
         assert!(result.is_err());
@@ -499,7 +551,7 @@ mod tests {
         let before = snapshot(&mine.dir);
         std::fs::remove_file(other.dir.join("cursortrail.png")).unwrap();
 
-        let swaps = [(Part::Cursor, &other)];
+        let swaps = [(Target::Group(Group::Cursor), &other)];
         let result = save_changes(&mine, &swaps, &root.path().join("backups"));
 
         assert!(result.is_err());
@@ -524,7 +576,7 @@ mod tests {
             }
         }
         let skins = super::super::list(root.path()).unwrap();
-        let swaps = [(Part::Sounds, &skins[1])];
+        let swaps = [(Target::Group(Group::Sounds), &skins[1])];
         let plan = plan(&skins[0], &swaps);
 
         let started = std::time::Instant::now();

@@ -6,67 +6,17 @@ use std::path::{Path, PathBuf};
 
 use super::beatmap_file::safe_file_name;
 use super::reader::invalid;
+use element::{ElementId, Font, Fonts, Group};
 
 pub mod change;
 pub mod element;
 
+/// What a swap is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Part {
-    Cursor,
-    Circles,
-    Sliders,
-    Judgements,
-    Hud,
-    Sounds,
-}
-
-impl Part {
-    #[cfg(test)]
-    const ALL: [Part; 6] = [
-        Part::Cursor,
-        Part::Circles,
-        Part::Sliders,
-        Part::Judgements,
-        Part::Hud,
-        Part::Sounds,
-    ];
-
-    /// The skin.ini keys that go with the part; without them it looks different.
-    fn ini_keys(self) -> &'static [&'static str] {
-        match self {
-            Part::Cursor => &[
-                "CursorCentre",
-                "CursorExpand",
-                "CursorRotate",
-                "CursorTrailRotate",
-            ],
-            Part::Circles => &[
-                "HitCirclePrefix",
-                "HitCircleOverlap",
-                "HitCircleOverlayAboveNumber",
-                // osu! also accepts this misspelling, common in old skins.
-                "HitCircleOverlayAboveNumer",
-            ],
-            Part::Sliders => &[
-                "AllowSliderBallTint",
-                "SliderBallFlip",
-                "SliderBallFrames",
-                "SliderStyle",
-                "SliderBall",
-                "SliderBorder",
-                "SliderTrackOverride",
-            ],
-            Part::Judgements => &[],
-            Part::Hud => &[
-                "ScorePrefix",
-                "ScoreOverlap",
-                "ComboPrefix",
-                "ComboOverlap",
-                "InputOverlayText",
-            ],
-            Part::Sounds => &["LayeredHitSounds", "SpinnerFrequencyModulate"],
-        }
-    }
+pub enum Target {
+    Group(Group),
+    /// Wins over a swap of its group.
+    Element(ElementId),
 }
 
 #[derive(Debug, Clone)]
@@ -79,7 +29,11 @@ pub struct Skin {
     /// Position of each file by its name in lowercase. The app asks for these
     /// many times a second, so they are worked out only once.
     by_name: HashMap<String, usize>,
-    counts: [usize; 6],
+    /// How many files each element and each group has.
+    element_counts: Vec<usize>,
+    group_counts: [usize; Group::ALL.len()],
+    /// A file that shows each element, if it has images.
+    pictures: Vec<Option<usize>>,
     circle_prefix: String,
     score_prefix: String,
     combo_prefix: String,
@@ -111,19 +65,60 @@ impl Skin {
                 .enumerate()
                 .map(|(ix, f)| (f.to_lowercase(), ix))
                 .collect(),
-            counts: [0; 6],
+            element_counts: vec![0; element::count()],
+            group_counts: [0; Group::ALL.len()],
+            pictures: vec![None; element::count()],
             circle_prefix: prefix("HitCirclePrefix", "default"),
             score_prefix: prefix("ScorePrefix", "score"),
             combo_prefix: prefix("ComboPrefix", "score"),
             ini,
             files,
         };
-        let mut counts = [0; 6];
-        for part in skin.files.iter().filter_map(|f| skin.part_of(f)) {
-            counts[part as usize] += 1;
-        }
-        skin.counts = counts;
+        skin.count_files();
         Ok(skin)
+    }
+
+    /// Counts the files of each element and group, and picks its picture, so
+    /// that the list never goes through the files again.
+    fn count_files(&mut self) {
+        let mut element_counts = vec![0; element::count()];
+        let mut group_counts = [0; Group::ALL.len()];
+        let mut pictures = vec![None; element::count()];
+        for (ix, file) in self.files.iter().enumerate() {
+            let mut counted = None;
+            for id in element::owners(file, self.fonts()) {
+                element_counts[id.index()] += 1;
+                let group = id.element().group;
+                // Elements that share a file are all in one group, mostly.
+                if counted.replace(group) != Some(group) {
+                    group_counts[group as usize] += 1;
+                }
+                if is_image(file) {
+                    pictures[id.index()].get_or_insert(ix);
+                }
+            }
+        }
+        self.element_counts = element_counts;
+        self.group_counts = group_counts;
+        self.pictures = pictures;
+    }
+
+    pub fn fonts(&self) -> Fonts<'_> {
+        Fonts {
+            circle: &self.circle_prefix,
+            score: &self.score_prefix,
+            combo: &self.combo_prefix,
+        }
+    }
+
+    /// The image that shows an element in the list of skins.
+    pub fn picture(&self, id: ElementId) -> Option<PathBuf> {
+        // A one says more about a font than whatever file comes first.
+        let one = id.element().font().and_then(|font| {
+            let prefix = self.fonts().prefix(font);
+            self.image(&format!("{prefix}-1"))
+        });
+        one.or_else(|| Some(self.dir.join(&self.files[self.pictures[id.index()]?])))
     }
 
     /// The image of an element, in high resolution if there is one.
@@ -162,49 +157,174 @@ impl Skin {
         !self.ini.trim().is_empty()
     }
 
-    pub fn count(&self, part: Part) -> usize {
-        self.counts[part as usize]
+    pub fn count(&self, target: Target) -> usize {
+        match target {
+            Target::Group(group) => self.group_counts[group as usize],
+            Target::Element(id) => self.element_counts[id.index()],
+        }
+    }
+}
+
+fn is_image(file: &str) -> bool {
+    !["wav", "mp3", "ogg", "ini"].iter().any(|extension| {
+        file.rsplit_once('.')
+            .is_some_and(|(_, found)| found.eq_ignore_ascii_case(extension))
+    })
+}
+
+/// The skin each element is taken from, for a base and its swaps.
+struct Choices<'a> {
+    base: &'a Skin,
+    swaps: &'a [(Target, &'a Skin)],
+    /// For each element, the skin that replaces what the base has.
+    sources: Vec<Option<&'a Skin>>,
+    /// Fonts that have to be copied under another prefix.
+    renamed: Vec<(Font, String)>,
+}
+
+/// A file a swap brings, and where it goes.
+struct FileCopy<'a> {
+    skin: &'a Skin,
+    from: &'a str,
+    to: String,
+}
+
+impl<'a> Choices<'a> {
+    fn new(base: &'a Skin, swaps: &'a [(Target, &'a Skin)]) -> Self {
+        let chosen = |target| swaps.iter().find(|(t, _)| *t == target).map(|(_, s)| *s);
+        let sources = ElementId::all()
+            .map(|id| {
+                let group = Target::Group(id.element().group);
+                let source = chosen(Target::Element(id)).or_else(|| chosen(group));
+                source.filter(|skin| skin.dir != base.dir)
+            })
+            .collect();
+        let mut choices = Self {
+            base,
+            swaps,
+            sources,
+            renamed: Vec::new(),
+        };
+        choices.renamed = choices.clashing_fonts();
+        choices
     }
 
-    /// The part a file belongs to; `None` always comes from the base skin.
-    fn part_of(&self, file: &str) -> Option<Part> {
-        let lower = file.to_lowercase();
-        let (stem, extension) = lower.rsplit_once('.')?;
-        if matches!(extension, "wav" | "ogg" | "mp3") {
-            return Some(Part::Sounds);
-        }
-        let stem = stem.strip_suffix("@2x").unwrap_or(stem);
-        let starts = |list: &[&str]| list.iter().any(|p| stem.starts_with(p));
-        let font = |prefix: &str| {
-            stem.strip_prefix(&prefix.to_lowercase())
-                .is_some_and(|rest| rest.starts_with('-'))
-        };
+    fn source(&self, id: ElementId) -> Option<&'a Skin> {
+        self.sources[id.index()]
+    }
 
-        if font(&self.circle_prefix) || starts(&["hitcircle", "approachcircle", "followpoint"]) {
-            Some(Part::Circles)
-        } else if font(&self.score_prefix)
-            || font(&self.combo_prefix)
-            || starts(&[
-                "scorebar-",
-                "inputoverlay-",
-                "section-",
-                "ready",
-                "count1",
-                "count2",
-                "count3",
-            ])
-            || stem == "go"
-        {
-            Some(Part::Hud)
-        } else if starts(&["cursor"]) {
-            Some(Part::Cursor)
-        } else if starts(&["slider", "reversearrow"]) {
-            Some(Part::Sliders)
-        } else if starts(&["hit0", "hit50", "hit100", "hit300", "particle", "lighting"]) {
-            Some(Part::Judgements)
-        } else {
-            None
+    /// Fonts are told apart only by the prefix of their files. A swapped font
+    /// whose prefix another font of the result already uses, for other images,
+    /// would change that one too.
+    fn clashing_fonts(&self) -> Vec<(Font, String)> {
+        let fonts = || ElementId::all().filter_map(|id| Some((id, id.element().font()?)));
+        let mut taken: Vec<(String, &Path)> = fonts()
+            .filter(|(id, _)| self.source(*id).is_none())
+            .map(|(_, font)| {
+                let prefix = self.base.fonts().prefix(font).to_lowercase();
+                (prefix, self.base.dir.as_path())
+            })
+            .collect();
+        let mut renamed = Vec::new();
+        for (id, font) in fonts() {
+            let Some(skin) = self.source(id) else {
+                continue;
+            };
+            let prefix = skin.fonts().prefix(font).to_lowercase();
+            let clashes = taken
+                .iter()
+                .any(|(used, dir)| *used == prefix && *dir != skin.dir);
+            if clashes {
+                renamed.push((font, own_prefix(font).to_owned()));
+            } else {
+                taken.push((prefix, skin.dir.as_path()));
+            }
         }
+        renamed
+    }
+
+    fn new_prefix(&self, font: Font) -> Option<&str> {
+        let renamed = self.renamed.iter().find(|(f, _)| *f == font);
+        renamed.map(|(_, prefix)| prefix.as_str())
+    }
+
+    /// The files that the swaps bring.
+    fn copies(&self) -> Vec<FileCopy<'a>> {
+        let mut donors: Vec<&Skin> = Vec::new();
+        for skin in self.sources.iter().flatten() {
+            if !donors.iter().any(|donor| donor.dir == skin.dir) {
+                donors.push(skin);
+            }
+        }
+        let mut copies = Vec::new();
+        for skin in donors {
+            for file in &skin.files {
+                for id in element::owners(file, skin.fonts()) {
+                    if self.source(id).is_some_and(|s| s.dir == skin.dir) {
+                        copies.push(FileCopy {
+                            skin,
+                            from: file,
+                            to: self.destination(id, file),
+                        });
+                    }
+                }
+            }
+        }
+        copies
+    }
+
+    fn destination(&self, id: ElementId, file: &str) -> String {
+        let prefix = id.element().font().and_then(|font| self.new_prefix(font));
+        match (prefix, file.rfind('-')) {
+            (Some(prefix), Some(dash)) => format!("{prefix}{}", &file[dash..]),
+            _ => file.to_owned(),
+        }
+    }
+
+    /// Whether the swaps take the place of this file of the base.
+    fn replaces(&self, file: &str) -> bool {
+        let mut owners = element::owners(file, self.base.fonts()).peekable();
+        // A shared font file stays while one of its fonts does.
+        owners.peek().is_some() && owners.all(|id| self.source(id).is_some())
+    }
+
+    /// The skin.ini with the options that go with what was swapped.
+    fn settings(&self, mut ini: String) -> String {
+        let mut take = |keys: &[&str], skin: &Skin| {
+            for key in keys {
+                ini = ini_set(&ini, key, ini_get(&skin.ini, key));
+            }
+        };
+        for &(target, skin) in self.swaps {
+            if let Target::Group(group) = target {
+                if skin.dir != self.base.dir {
+                    take(group.ini_keys(), skin);
+                }
+            }
+        }
+        for id in ElementId::all() {
+            if let Some(skin) = self.source(id) {
+                take(id.element().ini_keys, skin);
+            }
+        }
+        for (font, prefix) in &self.renamed {
+            let key = match font {
+                Font::Circle => "HitCirclePrefix",
+                Font::Score => "ScorePrefix",
+                Font::Combo => "ComboPrefix",
+            };
+            ini = ini_set(&ini, key, Some(prefix));
+        }
+        ini
+    }
+}
+
+/// The prefix given to a font that can't keep its own.
+fn own_prefix(font: Font) -> &'static str {
+    match font {
+        Font::Circle => "toolbox-numbers",
+        Font::Score => "toolbox-score",
+        Font::Combo => "toolbox-combo",
     }
 }
 
@@ -254,13 +374,13 @@ fn is_skin_file(name: &str) -> bool {
     })
 }
 
-/// Creates the folder `name` with the `base` skin and the swapped parts. The
+/// Creates the folder `name` with the `base` skin and the swaps. The
 /// source skins are not changed, and an existing skin is never overwritten.
 pub fn mix(
     osu_dir: &Path,
     name: &str,
     base: &Skin,
-    swaps: &[(Part, &Skin)],
+    swaps: &[(Target, &Skin)],
 ) -> io::Result<PathBuf> {
     let folder = safe_file_name(name);
     if folder.is_empty() {
@@ -277,14 +397,15 @@ pub fn mix(
     result.map(|()| target)
 }
 
-fn copy_parts(target: &Path, name: &str, base: &Skin, swaps: &[(Part, &Skin)]) -> io::Result<()> {
-    // Swapped parts go first: if two names clash, they win.
-    for (skin, file) in swapped_files(swaps) {
-        copy_new(skin, file, target)?;
+fn copy_parts(target: &Path, name: &str, base: &Skin, swaps: &[(Target, &Skin)]) -> io::Result<()> {
+    let choices = Choices::new(base, swaps);
+    // What is swapped in goes first: if two names clash, it wins.
+    for copy in choices.copies() {
+        copy_new(copy.skin, copy.from, &target.join(copy.to))?;
     }
     for file in &base.files {
-        if !is_replaced(base, file, swaps) && !file.eq_ignore_ascii_case("skin.ini") {
-            copy_new(base, file, target)?;
+        if !choices.replaces(file) && !file.eq_ignore_ascii_case("skin.ini") {
+            copy_new(base, file, &target.join(file))?;
         }
     }
 
@@ -294,39 +415,10 @@ fn copy_parts(target: &Path, name: &str, base: &Skin, swaps: &[(Part, &Skin)]) -
         base.ini.clone()
     };
     ini = ini_set(&ini, "Name", Some(name));
-    std::fs::write(target.join("skin.ini"), with_swapped_settings(ini, swaps))
+    std::fs::write(target.join("skin.ini"), choices.settings(ini))
 }
 
-/// The files that the swaps bring, each with the skin it is in.
-fn swapped_files<'a>(
-    swaps: &'a [(Part, &'a Skin)],
-) -> impl Iterator<Item = (&'a Skin, &'a str)> + 'a {
-    swaps.iter().flat_map(|&(part, skin)| {
-        let files = skin.files.iter();
-        files
-            .filter(move |file| skin.part_of(file) == Some(part))
-            .map(move |file| (skin, file.as_str()))
-    })
-}
-
-/// Whether a swap takes the place of this file of `base`.
-fn is_replaced(base: &Skin, file: &str, swaps: &[(Part, &Skin)]) -> bool {
-    let part = base.part_of(file);
-    swaps.iter().any(|(swapped, _)| Some(*swapped) == part)
-}
-
-/// The skin.ini with the options that go with each swapped part.
-fn with_swapped_settings(mut ini: String, swaps: &[(Part, &Skin)]) -> String {
-    for (part, skin) in swaps {
-        for key in part.ini_keys() {
-            ini = ini_set(&ini, key, ini_get(&skin.ini, key));
-        }
-    }
-    ini
-}
-
-fn copy_new(skin: &Skin, file: &str, target: &Path) -> io::Result<()> {
-    let to = target.join(file);
+fn copy_new(skin: &Skin, file: &str, to: &Path) -> io::Result<()> {
     if to.exists() {
         return Ok(());
     }
@@ -434,9 +526,12 @@ mod tests {
                 "normal-hitnormal.wav",
             ],
         );
-        assert_eq!(other.count(Part::Circles), 2);
+        assert_eq!(other.count(Target::Group(Group::HitCircles)), 2);
 
-        let swaps = [(Part::Circles, &other), (Part::Cursor, &other)];
+        let swaps = [
+            (Target::Group(Group::HitCircles), &other),
+            (Target::Group(Group::Cursor), &other),
+        ];
         let out = mix(&root, "new: skin", &base, &swaps).unwrap();
         let from = |file: &str| std::fs::read_to_string(out.join(file)).ok();
         assert_eq!(out.file_name().unwrap(), "new skin");
@@ -465,6 +560,181 @@ mod tests {
         assert_eq!(again.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(from("hitcircle.png").as_deref(), Some("other"));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn element(name: &str) -> Target {
+        Target::Element(ElementId::named(name).unwrap())
+    }
+
+    /// Who each file of the folder came from, or `None` if it isn't there.
+    fn origin(skin_dir: &Path) -> impl Fn(&str) -> Option<String> + '_ {
+        |file| std::fs::read_to_string(skin_dir.join(file)).ok()
+    }
+
+    const CURSORS: [&str; 2] = ["cursor.png", "cursortrail.png"];
+
+    #[test]
+    fn an_element_choice_wins_over_its_group_in_any_order() {
+        let root = tempfile::tempdir().unwrap();
+        let base = make(root.path(), "base", "", &CURSORS);
+        let a = make(
+            root.path(),
+            "a",
+            "[General]\nCursorTrailRotate: 0\n",
+            &CURSORS,
+        );
+        let b = make(
+            root.path(),
+            "b",
+            "[General]\nCursorTrailRotate: 1\n",
+            &CURSORS,
+        );
+        let group = (Target::Group(Group::Cursor), &a);
+        let trail = (element("cursortrail"), &b);
+
+        for (name, swaps) in [("one", [group, trail]), ("two", [trail, group])] {
+            let out = mix(root.path(), name, &base, &swaps).unwrap();
+            let from = origin(&out);
+            assert_eq!(from("cursor.png").as_deref(), Some("a"));
+            assert_eq!(from("cursortrail.png").as_deref(), Some("b"));
+            let ini = from("skin.ini").unwrap();
+            assert_eq!(ini_get(&ini, "CursorTrailRotate"), Some("1"));
+        }
+    }
+
+    #[test]
+    fn an_element_can_stay_the_base_one_while_its_group_is_swapped() {
+        let root = tempfile::tempdir().unwrap();
+        let base = make(
+            root.path(),
+            "base",
+            "[General]\nCursorRotate: 0\n",
+            &CURSORS,
+        );
+        let a = make(
+            root.path(),
+            "a",
+            "[General]\nCursorTrailRotate: 0\n",
+            &CURSORS,
+        );
+        let swaps = [
+            (Target::Group(Group::Cursor), &a),
+            (element("cursor"), &base),
+        ];
+
+        let out = mix(root.path(), "new", &base, &swaps).unwrap();
+
+        let from = origin(&out);
+        assert_eq!(from("cursor.png").as_deref(), Some("base"));
+        assert_eq!(from("cursortrail.png").as_deref(), Some("a"));
+        let ini = from("skin.ini").unwrap();
+        assert_eq!(ini_get(&ini, "CursorRotate"), Some("0"));
+        assert_eq!(ini_get(&ini, "CursorTrailRotate"), Some("0"));
+    }
+
+    #[test]
+    fn one_element_moves_only_its_files_and_its_ini_keys() {
+        let root = tempfile::tempdir().unwrap();
+        let base = make(
+            root.path(),
+            "base",
+            "[General]\nSliderBallFlip: 1\n[Colours]\nSliderBorder: 1,1,1\n",
+            &["sliderb0.png", "sliderb1.png", "sliderfollowcircle.png"],
+        );
+        let other = make(
+            root.path(),
+            "other",
+            "[Colours]\nSliderBall: 2,2,2\nSliderBorder: 3,3,3\n",
+            &["sliderb.png", "sliderfollowcircle.png"],
+        );
+
+        let out = mix(root.path(), "new", &base, &[(element("sliderb"), &other)]).unwrap();
+
+        let from = origin(&out);
+        assert_eq!(from("sliderb.png").as_deref(), Some("other"));
+        assert_eq!(from("sliderb0.png"), None);
+        assert_eq!(from("sliderb1.png"), None);
+        assert_eq!(from("sliderfollowcircle.png").as_deref(), Some("base"));
+        let ini = from("skin.ini").unwrap();
+        assert_eq!(ini_get(&ini, "SliderBall"), Some("2,2,2"));
+        assert_eq!(ini_get(&ini, "SliderBallFlip"), None);
+        assert_eq!(ini_get(&ini, "SliderBorder"), Some("1,1,1"));
+    }
+
+    #[test]
+    fn one_of_two_fonts_that_share_files_is_copied_under_a_name_of_its_own() {
+        let root = tempfile::tempdir().unwrap();
+        // Both fonts of both skins are the default "score".
+        let base = make(root.path(), "base", "", &["score-0.png"]);
+        let other = make(root.path(), "other", "", &["score-0@2x.png"]);
+
+        let swaps = [(element_of_font(Font::Score), &other)];
+        let out = mix(root.path(), "new", &base, &swaps).unwrap();
+
+        let from = origin(&out);
+        assert_eq!(from("toolbox-score-0@2x.png").as_deref(), Some("other"));
+        assert_eq!(from("score-0.png").as_deref(), Some("base"), "the combo's");
+        assert_eq!(from("score-0@2x.png"), None);
+        let ini = from("skin.ini").unwrap();
+        assert_eq!(ini_get(&ini, "ScorePrefix"), Some("toolbox-score"));
+        assert_eq!(ini_get(&ini, "ComboPrefix"), None);
+    }
+
+    #[test]
+    fn fonts_that_share_files_stay_shared_when_they_move_together() {
+        let root = tempfile::tempdir().unwrap();
+        let base = make(root.path(), "base", "", &["score-0.png"]);
+        let other = make(root.path(), "other", "", &["score-0.png"]);
+
+        let swaps = [(Target::Group(Group::Score), &other)];
+        let out = mix(root.path(), "new", &base, &swaps).unwrap();
+
+        let from = origin(&out);
+        assert_eq!(from("score-0.png").as_deref(), Some("other"));
+        assert_eq!(from("toolbox-score-0.png"), None);
+        assert_eq!(ini_get(&from("skin.ini").unwrap(), "ScorePrefix"), None);
+    }
+
+    #[test]
+    fn a_shared_font_counts_for_both_elements_but_once_for_the_group() {
+        let root = tempfile::tempdir().unwrap();
+        let skin = make(root.path(), "a", "", &["score-0.png", "score-1.png"]);
+        assert_eq!(skin.count(element_of_font(Font::Score)), 2);
+        assert_eq!(skin.count(element_of_font(Font::Combo)), 2);
+        assert_eq!(skin.count(Target::Group(Group::Score)), 2);
+    }
+
+    #[test]
+    fn a_picture_of_each_element_is_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let files = [
+            "score-0.png",
+            "score-1.png",
+            "cursor.png",
+            "normal-hitnormal.wav",
+        ];
+        let skin = make(root.path(), "a", "", &files);
+        let picture = |target: Target| match target {
+            Target::Element(id) => skin.picture(id),
+            Target::Group(_) => None,
+        };
+        let name = |path: PathBuf| path.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(
+            picture(element("cursor")).map(name),
+            Some("cursor.png".into())
+        );
+        let score = picture(element_of_font(Font::Score)).map(name);
+        assert_eq!(
+            score,
+            Some("score-1.png".into()),
+            "a digit that shows the style"
+        );
+        assert_eq!(picture(element("cursortrail")), None);
+    }
+
+    fn element_of_font(font: Font) -> Target {
+        let mut all = ElementId::all();
+        Target::Element(all.find(|id| id.element().font() == Some(font)).unwrap())
     }
 
     #[test]
@@ -543,7 +813,7 @@ mod tests {
     fn lists_the_real_skins() {
         let dir = crate::osu::install::find().expect("osu! installed");
         for skin in list(&dir).unwrap() {
-            let counts = Part::ALL.map(|p| skin.count(p));
+            let counts = Group::ALL.map(|g| skin.count(Target::Group(g)));
             println!(
                 "{:45} {counts:?} n:{}",
                 skin.name,

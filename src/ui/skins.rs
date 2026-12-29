@@ -17,7 +17,8 @@ use super::split::{self, SidePanel};
 use super::{clipped, count, empty, icon, panel, panel_header, tab_stop};
 use crate::osu::install;
 use crate::osu::skin::change::save_changes;
-use crate::osu::skin::{self, Part, Skin};
+use crate::osu::skin::element::Group;
+use crate::osu::skin::{self, Skin, Target};
 use crate::preview::assets::{Options, Sources};
 use crate::preview::sounds::effect_volume;
 use crate::store::{Store, StoreEvent};
@@ -31,29 +32,33 @@ enum Mode {
     ChangeSkin,
 }
 
-/// What is being chosen: the base (`None`) or a part.
-type Slot = Option<Part>;
+/// What is being chosen: the base (`None`), a group or an element.
+type Slot = Option<Target>;
 
-const SLOTS: [Slot; 7] = [
-    None,
-    Some(Part::Cursor),
-    Some(Part::Circles),
-    Some(Part::Sliders),
-    Some(Part::Judgements),
-    Some(Part::Hud),
-    Some(Part::Sounds),
-];
+fn group_label(group: Group) -> (&'static str, &'static str) {
+    match group {
+        Group::Cursor => ("Cursor", "mouse-pointer-2"),
+        Group::HitCircles => ("Hit circles", "circle-dot"),
+        Group::SliderEnds => ("Slider ends", "circle-arrow-left"),
+        Group::Sliders => ("Sliders", "spline"),
+        Group::Spinner => ("Spinner", "loader-circle"),
+        Group::Judgements => ("Judgements (300, 100)", "sparkles"),
+        Group::Score => ("Score", "hash"),
+        Group::Health => ("Health", "heart-pulse"),
+        Group::Countdown => ("Countdown and pass/fail", "timer"),
+        Group::InputOverlay => ("Input overlay", "keyboard"),
+        Group::Menus => ("Menus and song select", "menu"),
+        Group::Ranking => ("Ranking screen", "trophy"),
+        Group::Sounds => ("Sounds", "volume-2"),
+    }
+}
 
 fn slot_label(slot: Slot, mode: Mode) -> (&'static str, &'static str) {
     match slot {
         None if mode == Mode::ChangeSkin => ("Skin to change", "layers"),
         None => ("Base skin", "layers"),
-        Some(Part::Cursor) => ("Cursor", "mouse-pointer-2"),
-        Some(Part::Circles) => ("Circles and numbers", "circle-dot"),
-        Some(Part::Sliders) => ("Sliders", "spline"),
-        Some(Part::Judgements) => ("Judgements (300, 100)", "sparkles"),
-        Some(Part::Hud) => ("Score and health", "layout-panel-left"),
-        Some(Part::Sounds) => ("Sounds", "volume-2"),
+        Some(Target::Group(group)) => group_label(group),
+        Some(Target::Element(id)) => (id.element().label, group_label(id.element().group).1),
     }
 }
 
@@ -77,7 +82,7 @@ pub struct SkinsView {
     volume: f32,
     mode: Mode,
     base: Option<Arc<Skin>>,
-    swaps: Vec<(Part, Arc<Skin>)>,
+    swaps: Vec<(Target, Arc<Skin>)>,
     slot: Slot,
     /// A skin is being created or saved.
     writing: bool,
@@ -181,7 +186,7 @@ impl SkinsView {
         self.preview.update(cx, |preview, cx| preview.leave(cx));
     }
 
-    fn swap(&self, part: Part) -> Option<&Arc<Skin>> {
+    fn swap(&self, part: Target) -> Option<&Arc<Skin>> {
         self.swaps
             .iter()
             .find(|(p, _)| *p == part)
@@ -194,7 +199,7 @@ impl SkinsView {
     }
 
     fn pick(&mut self, skin: Arc<Skin>, cx: &mut Context<Self>) {
-        if self.slot == Some(Part::Sounds) {
+        if self.slot == Some(Target::Group(Group::Sounds)) {
             self.preview.update(cx, |preview, _| preview.try_sound());
         }
         self.status = None;
@@ -239,7 +244,7 @@ impl SkinsView {
     }
 
     /// The swaps that make the result differ from the base.
-    fn changes(&self) -> impl Iterator<Item = &(Part, Arc<Skin>)> {
+    fn changes(&self) -> impl Iterator<Item = &(Target, Arc<Skin>)> {
         let base = self.base.as_ref().map(|base| &base.dir);
         let swaps = self.swaps.iter();
         swaps.filter(move |(_, skin)| Some(&skin.dir) != base)
@@ -512,7 +517,7 @@ impl SkinsView {
                     .justify_center()
                     .overflow_hidden()
                     .children(
-                        self.source(Some(Part::Hud))
+                        self.source(Some(Target::Group(Group::Score)))
                             .into_iter()
                             .flat_map(|s| (0..=9).filter_map(|digit| s.score_number(digit)))
                             .map(|path| picture(path, 26.)),
@@ -639,27 +644,47 @@ fn thumbnails(skin: &Skin, slot: Slot) -> Div {
             skin.circle_number(1),
             first(&["cursor"]),
         ],
-        Some(Part::Cursor) => vec![first(&["cursortrail"]), first(&["cursor"])],
-        Some(Part::Circles) => vec![
+        Some(Target::Group(group)) => return group_thumbnails(skin, group),
+        Some(Target::Element(id)) => vec![skin.picture(id)],
+    };
+    picture_row(pictures)
+}
+
+fn group_thumbnails(skin: &Skin, group: Group) -> Div {
+    let first = |names: &[&str]| names.iter().find_map(|name| skin.image(name));
+    let each = |names: &[&str]| names.iter().map(|name| first(&[name])).collect();
+    let pictures: Vec<Option<PathBuf>> = match group {
+        Group::Cursor => each(&["cursortrail", "cursor"]),
+        Group::HitCircles => vec![
             first(&["approachcircle"]),
             first(&["hitcircle"]),
             first(&["hitcircleoverlay"]),
             skin.circle_number(1),
         ],
-        Some(Part::Sliders) => vec![
-            first(&["reversearrow"]),
+        Group::SliderEnds => each(&["sliderstartcircle", "sliderendcircle", "reversearrow"]),
+        Group::Sliders => vec![
             first(&["sliderb0", "sliderb"]),
             first(&["sliderfollowcircle"]),
         ],
-        Some(Part::Judgements) => vec![
+        Group::Spinner => each(&["spinner-circle", "spinner-approachcircle", "spinner-clear"]),
+        Group::Judgements => vec![
             first(&["hit300", "hit300-0"]),
             first(&["hit100", "hit100-0"]),
             first(&["hit50", "hit50-0"]),
             first(&["hit0", "hit0-0"]),
         ],
-        Some(Part::Hud) => (0..5).map(|digit| skin.score_number(digit)).collect(),
-        Some(Part::Sounds) => Vec::new(),
+        Group::Score => (0..5).map(|digit| skin.score_number(digit)).collect(),
+        Group::Health => vec![first(&["scorebar-colour", "scorebar-colour-0"])],
+        Group::Countdown => each(&["count3", "count2", "count1", "go"]),
+        Group::InputOverlay => each(&["inputoverlay-key"]),
+        Group::Menus => each(&["menu-back", "selection-mode", "star"]),
+        Group::Ranking => each(&["ranking-x", "ranking-s", "ranking-a"]),
+        Group::Sounds => Vec::new(),
     };
+    picture_row(pictures)
+}
+
+fn picture_row(pictures: Vec<Option<PathBuf>>) -> Div {
     h_flex().gap_2().min_w_0().overflow_hidden().children(
         pictures
             .into_iter()
@@ -672,8 +697,9 @@ impl Render for SkinsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.update_preview(cx);
         let total = self.store.read(cx).library.skins.len();
-        let slots: Vec<_> = SLOTS
+        let slots: Vec<_> = [None]
             .into_iter()
+            .chain(Group::ALL.map(|group| Some(Target::Group(group))))
             .map(|slot| self.render_slot(slot, cx).into_any_element())
             .collect();
         let result = self.render_result(cx).into_any_element();
@@ -756,7 +782,9 @@ mod tests {
         TestAppContext, VisualTestContext, Window,
     };
 
-    use super::{Mode, Part, SkinsView};
+    use super::{Mode, SkinsView};
+    use crate::osu::skin::element::Group;
+    use crate::osu::skin::Target;
     use crate::store::tests::FakeOsu;
     use crate::ui::split;
 
@@ -842,7 +870,7 @@ mod tests {
         let (view, cx) = skins(&osu, &[long], cx);
         // The part with the most thumbnails.
         view.update(cx, |view, cx| {
-            view.slot = Some(Part::Circles);
+            view.slot = Some(Target::Group(Group::HitCircles));
             cx.notify();
         });
         cx.run_until_parked();
@@ -949,7 +977,7 @@ mod tests {
 
     fn take_cursor_from(view: &Entity<SkinsView>, skin: usize, cx: &mut VisualTestContext) {
         view.update(cx, |view, cx| {
-            view.slot = Some(Part::Cursor);
+            view.slot = Some(Target::Group(Group::Cursor));
             let skin = view.store.read(cx).library.skins[skin].clone();
             view.pick(skin, cx);
         });

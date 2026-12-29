@@ -58,13 +58,19 @@ pub enum Clip {
 pub struct SoundBank(Vec<Clip>);
 
 impl SoundBank {
-    pub fn load(skin: &Skin) -> Self {
+    pub fn load(hitsounds: &Skin, combo_break: &Skin) -> Self {
         let mut names: Vec<String> = Vec::new();
         for (_, set) in SETS {
             names.extend(KINDS.map(|(_, kind)| format!("{set}-{kind}")));
         }
         names.push("combobreak".into());
-        let load = |name: &String| skin.sound(name).map_or(Clip::Missing, |path| decode(&path));
+        let load = |name: &String| {
+            let skin = match name.as_str() {
+                "combobreak" => combo_break,
+                _ => hitsounds,
+            };
+            skin.sound(name).map_or(Clip::Missing, |path| decode(&path))
+        };
         Self(names.par_iter().map(load).collect())
     }
 
@@ -182,7 +188,7 @@ mod tests {
         speakers.stop_slide();
         for skin in crate::osu::skin::list(&dir).unwrap() {
             let started = std::time::Instant::now();
-            let bank = SoundBank::load(&skin);
+            let bank = SoundBank::load(&skin, &skin);
             let count = |wanted: fn(&Clip) -> bool| bank.0.iter().filter(|c| wanted(c)).count();
             println!(
                 "{:45} {:4} ms, {} ready, {} silent, {} missing, {} unreadable",

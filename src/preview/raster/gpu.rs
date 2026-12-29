@@ -12,7 +12,7 @@ use std::error::Error;
 use gpui_kit::{size, Bounds, DevicePixels, Pixels, Window};
 use gpui_renderer_wgpu::{wgpu, wgpu_context, WgpuContext, WgpuDynamicTexture};
 
-use self::batch::{Batch, Call, MAX_SHAPES};
+use self::batch::{Batch, Call, Colors, MAX_SHAPES};
 use self::pipelines::Pipelines;
 use self::textures::Uploads;
 use super::{Color, DepthMap, Draw, Texture};
@@ -25,7 +25,11 @@ pub struct Painter {
     /// A row of 256 colors for each slider body on screen.
     colors: wgpu::Texture,
     colors_bind: wgpu::BindGroup,
+    /// What each row of `colors` holds, to write only the ones that change.
+    color_rows: Vec<Option<Colors>>,
     instances: wgpu::Buffer,
+    /// Reused at every picture to hand the GPU numbers as bytes.
+    scratch: Vec<u8>,
     images: Uploads<Texture>,
     maps: Uploads<DepthMap>,
     target: Option<((usize, usize), WgpuDynamicTexture)>,
@@ -58,7 +62,9 @@ impl Painter {
             target_bind,
             colors,
             colors_bind,
+            color_rows: vec![None; MAX_SHAPES as usize],
             instances,
+            scratch: Vec::new(),
             images: Uploads::new(),
             maps: Uploads::new(),
             target: None,
@@ -118,8 +124,9 @@ impl Painter {
     /// Sends the GPU what the calls of this picture read.
     fn upload(&mut self, (width, height): (usize, usize), batch: &Batch) {
         let (device, queue) = (&self.context.device, &self.context.queue);
-        let target_size = bytes(&[width as f32, height as f32, 0.0, 0.0]);
-        queue.write_buffer(&self.target_size, 0, &target_size);
+        let target_size = [width as f32, height as f32, 0.0, 0.0];
+        let target_size = bytes(&mut self.scratch, &target_size);
+        queue.write_buffer(&self.target_size, 0, target_size);
         self.images.forget_unused();
         self.maps.forget_unused();
 
@@ -136,19 +143,23 @@ impl Painter {
                         let texture = textures::upload_map(device, queue, map);
                         textures::bind_texture(device, &self.pipelines.depth_layout, &texture)
                     });
-                    let colors = bytes(colors.as_flattened());
-                    textures::write(queue, &self.colors, (0, *row), (256, 1), &colors);
+                    let written = &mut self.color_rows[*row as usize];
+                    if written.as_ref() != Some(*colors) {
+                        let data = bytes(&mut self.scratch, colors.as_flattened());
+                        textures::write(queue, &self.colors, (0, *row), (256, 1), data);
+                        *written = Some(**colors);
+                    }
                 }
             }
         }
 
-        let instances = bytes(&batch.floats);
+        let instances = bytes(&mut self.scratch, &batch.floats);
         let needed = instances.len() as u64;
         if needed > self.instances.size() {
             let room = needed.next_power_of_two();
             self.instances = new_buffer(device, room, wgpu::BufferUsages::VERTEX);
         }
-        queue.write_buffer(&self.instances, 0, &instances);
+        queue.write_buffer(&self.instances, 0, instances);
     }
 
     fn submit(&self, view: &wgpu::TextureView, background: Color, calls: &[Call]) {
@@ -217,6 +228,11 @@ fn new_buffer(device: &wgpu::Device, size: u64, usage: wgpu::BufferUsages) -> wg
     })
 }
 
-fn bytes(floats: &[f32]) -> Vec<u8> {
-    floats.iter().flat_map(|f| f.to_ne_bytes()).collect()
+/// The numbers as the GPU reads them, written over what `scratch` held.
+fn bytes<'a>(scratch: &'a mut Vec<u8>, floats: &[f32]) -> &'a [u8] {
+    scratch.resize(size_of_val(floats), 0);
+    for (out, float) in scratch.as_chunks_mut().0.iter_mut().zip(floats) {
+        *out = float.to_ne_bytes();
+    }
+    scratch
 }

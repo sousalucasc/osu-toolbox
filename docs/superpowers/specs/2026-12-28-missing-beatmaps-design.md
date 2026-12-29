@@ -14,10 +14,10 @@ Roadmap item 2. Collections can hold beatmaps that aren't in the osu! folder. To
 - Right-click menu on one or more unknown cards: "Copy hash" (one hash per line when several) and "Remove from this collection" / "Remove from these collections" (the chosen ones), through the same undoable edit the app already uses.
 - Selecting one shows the details panel: title "Unknown beatmap", a line "Not in your osu! folder", the hash with a copy button, and the list of collections it's in (the same "In collections" block normal beatmaps have). Several selected: "N unknown beatmaps" and the same two actions as buttons.
 
-### 2. Remove the ones nobody has, from every collection
+### 2. Remove the ones not on any server, from every collection
 
-- In the Downloads tab, "Missing from collections" panel: after a search finishes, if some missing beatmaps are in no server's index, a button "Remove N nobody has" appears next to the existing action.
-- It asks first with the app's confirm dialog: "Remove N beatmaps from every collection? No download server has them. You can undo this." Confirm removes those hashes from every collection in one undoable edit.
+- In the Downloads tab, "Missing from collections" panel: after a search finishes, if some missing beatmaps are in no server's index, a button "Remove N not on any server" appears next to the existing action.
+- It asks first with the app's confirm dialog: the title "Remove N beatmaps from every collection?" over "They are not on any server. You can undo this." ("It is" for one beatmap). Confirm removes those hashes from every collection in one undoable edit.
 - The per-collection "Remove missing beatmaps" in the collection menu stays as it is.
 
 ### 3. When osu! is open

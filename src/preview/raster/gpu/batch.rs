@@ -5,11 +5,11 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use super::super::body::Area;
-use super::super::{Body, DepthColors, DepthMap, Draw, Placement, Sprite, Texture};
+use super::super::{Body, Draw, Placement, Sprite, Texture};
 
 /// Every instance takes as much room as a sprite's, to share one buffer.
 pub const INSTANCE_FLOATS: usize = 16;
-/// Shapes and slider bodies in one picture, each with its row of colors.
+/// Slider bodies in one picture, each with its row of colors.
 pub const MAX_SHAPES: u32 = 32;
 
 pub enum Call<'a> {
@@ -18,18 +18,12 @@ pub enum Call<'a> {
         image: &'a Arc<Texture>,
         instances: Range<u32>,
     },
-    Shape {
-        map: &'a Arc<DepthMap>,
-        colors: &'a DepthColors,
-        /// Which row of the color table is this shape's.
-        row: u32,
-        instance: u32,
-    },
-    /// Drawn like a shape, from a texture its capsules are drawn into first.
+    /// Drawn from a texture its capsules are drawn into first.
     Body {
         body: &'a Body,
         /// The texture's place in the picture.
         area: Area,
+        /// Which row of the color table is this body's.
         row: u32,
         instance: u32,
         /// One instance per segment of the part shown.
@@ -53,7 +47,6 @@ impl<'a> Batch<'a> {
         for draw in draws {
             match draw {
                 Draw::Sprite(sprite) => batch.add_sprite(sprite),
-                Draw::Shape(map, colors) => batch.add_shape(map, colors),
                 Draw::Body(body) => batch.add_body(body),
             }
         }
@@ -79,26 +72,6 @@ impl<'a> Batch<'a> {
                 instances: instance..instance + 1,
             }),
         }
-    }
-
-    fn add_shape(&mut self, map: &'a Arc<DepthMap>, colors: &'a DepthColors) {
-        if self.shapes == MAX_SHAPES {
-            return;
-        }
-        let area = Area {
-            left: map.left,
-            top: map.top,
-            width: map.width,
-            height: map.height(),
-        };
-        let instance = self.add_shape_instance(area);
-        self.calls.push(Call::Shape {
-            map,
-            colors,
-            row: self.shapes,
-            instance,
-        });
-        self.shapes += 1;
     }
 
     fn add_body(&mut self, body: &'a Body) {
@@ -242,20 +215,13 @@ mod tests {
                 colors: Box::new([[1.0; 4]; DEPTH_STEPS]),
             })
         };
-        let map = Arc::new(DepthMap {
-            left: 0,
-            top: 0,
-            width: 2,
-            depth: vec![0; 4],
-        });
-        let colors = Box::new([[1.0; 4]; DEPTH_STEPS]);
-        let draws = [body(1.0), Draw::Shape(map, colors), body(0.25)];
+        let draws = [body(1.0), body(0.5), body(0.25)];
         let batch = Batch::new(&draws);
         let rows: Vec<_> = batch
             .calls
             .iter()
             .map(|call| match call {
-                Call::Body { row, .. } | Call::Shape { row, .. } => *row,
+                Call::Body { row, .. } => *row,
                 Call::Sprites { .. } => unreachable!(),
             })
             .collect();

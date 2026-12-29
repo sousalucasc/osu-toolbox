@@ -7,8 +7,6 @@ use image::RgbaImage;
 use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 
-// Until the scene draws its sliders as bodies.
-#[allow(dead_code)]
 mod body;
 #[cfg(target_os = "linux")]
 pub mod gpu;
@@ -93,6 +91,10 @@ impl Texture {
 
     pub fn width(&self) -> f32 {
         self.levels[0].width as f32 / self.density
+    }
+
+    pub fn height(&self) -> f32 {
+        self.levels[0].height as f32 / self.density
     }
 }
 
@@ -195,19 +197,9 @@ pub struct DepthMap {
     pub depth: Vec<u8>,
 }
 
-#[cfg(target_os = "linux")]
-impl DepthMap {
-    fn height(&self) -> usize {
-        self.depth.len() / self.width
-    }
-}
-
 pub enum Draw {
     Sprite(Sprite),
-    /// Colored by how deep each pixel is in it.
-    Shape(Arc<DepthMap>, Box<DepthColors>),
-    /// A slider body, made into a shape as it is drawn.
-    #[allow(dead_code)]
+    /// A slider body, colored by how deep each pixel is in it.
     Body(Body),
 }
 
@@ -253,9 +245,6 @@ pub fn render(width: usize, height: usize, background: Color, draws: &[Draw]) ->
                 for (draw, body_map) in draws.iter().zip(&maps) {
                     match (draw, body_map) {
                         (Draw::Sprite(sprite), _) => draw_sprite(&mut pixels, width, top, sprite),
-                        (Draw::Shape(map, colors), _) => {
-                            draw_shape(&mut pixels, width, top, map, colors)
-                        }
                         (Draw::Body(body), Some(map)) => {
                             draw_shape(&mut pixels, width, top, map, &body.colors)
                         }

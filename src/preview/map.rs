@@ -5,10 +5,6 @@
 //! The numbers come from the osu! wiki (Approach rate, Overall difficulty,
 //! Circle size) and from lazer, which follows stable.
 
-// The scene and the stage use this from Phase 3 on; until then only the tests
-// and the new rules engine do.
-#![cfg_attr(not(test), allow(dead_code))]
-
 pub mod health;
 
 use std::fmt;
@@ -22,6 +18,7 @@ use crate::osu::beatmap::{
     Timing,
 };
 
+use super::raster::BodyPath;
 use health::Health;
 
 /// osu! looks a hit's samples up this long after its time, so a timing point
@@ -138,6 +135,8 @@ pub struct Slider {
     pub edge_samples: Vec<ResolvedSamples>,
     /// What stacking moved it by. The path is where the file puts it.
     pub stack_offset: Point,
+    /// The path as the body is drawn, stacked: built once, with the map.
+    pub body: Arc<BodyPath>,
 }
 
 impl Slider {
@@ -257,6 +256,7 @@ impl Object {
 
     /// Where the cursor has to be at `t`: the ball on a slider, the object
     /// itself otherwise.
+    #[cfg(test)]
     pub fn target_at(&self, t: f64) -> Point {
         match &self.kind {
             ObjectKind::Slider(slider) => slider.ball_at(self.start, t),
@@ -294,6 +294,9 @@ impl fmt::Display for NotPlayable {
 impl std::error::Error for NotPlayable {}
 
 #[derive(Debug, Clone)]
+// Breaks, kiai, the countdown and the audio are for the HUD and the sound,
+// which come next.
+#[cfg_attr(not(test), allow(dead_code))]
 pub struct PlayMap {
     /// "Artist – Title [Version]".
     pub label: String,
@@ -393,7 +396,14 @@ impl PlayMap {
         gone.min(shown)..shown
     }
 
+    /// The first object that ends at or after `t`, or after an earlier one
+    /// that does: everything before it is over by `t`.
+    pub fn first_ending_after(&self, t: f64) -> usize {
+        self.latest_end.partition_point(|end| *end < t)
+    }
+
     /// Whether `t` is inside a break.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn is_break(&self, t: f64) -> bool {
         self.breaks.iter().any(|b| b.start <= t && t < b.end)
     }
@@ -510,11 +520,12 @@ fn build_objects(map: &Beatmap, rules: &Rules) -> Vec<Object> {
             (Kind::Slider { .. }, Some(parts)) => {
                 let slider = Slider {
                     edge_samples: edge_samples(&map.timing, object, &parts),
-                    path: parts.path,
                     spans: parts.spans,
                     span_duration: parts.span_duration,
                     events: parts.events,
                     stack_offset: offset,
+                    body: Arc::new(body_path(&parts.path, offset)),
+                    path: parts.path,
                 };
                 let end = object.time + f64::from(slider.spans) * slider.span_duration;
                 let end_pos = slider.ball_at(object.time, end);
@@ -540,6 +551,11 @@ fn build_objects(map: &Beatmap, rules: &Rules) -> Vec<Object> {
         });
     }
     objects
+}
+
+fn body_path(path: &SliderPath, (dx, dy): Point) -> BodyPath {
+    let stacked = path.points().iter().map(|(x, y)| (x + dx, y + dy));
+    BodyPath::new(stacked.collect())
 }
 
 /// Each object's stack level, as stable stacks them.
@@ -690,6 +706,15 @@ pub(crate) mod tests {
 
     fn all_kinds() -> PlayMap {
         parse_fixture(include_str!("../osu/beatmap/fixtures/all_kinds.osu"))
+    }
+
+    /// The demo map's slider, as a line of points.
+    pub fn demo_slider_points() -> Vec<Point> {
+        let demo = PlayMap::demo();
+        let ObjectKind::Slider(slider) = &demo.objects[3].kind else {
+            panic!("the demo's fourth object is its slider");
+        };
+        slider.path.points().to_vec()
     }
 
     /// `count` circles 300 ms apart, wandering over the playfield.

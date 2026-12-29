@@ -9,9 +9,6 @@
 //! Time moves on a fixed 2 ms grid, plus the exact moments the bot presses
 //! and lets go, so the same play comes out whatever the frame rate.
 
-// The stage plays this from Phase 3 on; until then the tests do.
-#![cfg_attr(not(test), allow(dead_code))]
-
 pub mod replay;
 pub mod score;
 
@@ -237,6 +234,7 @@ pub struct Play {
 
 impl Play {
     /// A person plays, or the bot with a plan made for the map.
+    #[cfg(test)]
     pub fn new(map: Arc<PlayMap>, who: Who) -> Self {
         match who {
             Who::Bot => {
@@ -294,6 +292,7 @@ impl Play {
     }
 
     /// The bot's plan, if the bot plays.
+    #[cfg(test)]
     pub fn plan(&self) -> Option<&Arc<Plan>> {
         self.bot.as_ref()
     }
@@ -327,6 +326,14 @@ impl Play {
         if let Some(plan) = &self.bot {
             self.cursor = plan.cursor_at(until);
         }
+    }
+
+    /// A person takes over from here, with the button up: what the bot did
+    /// so far stays.
+    pub fn hand_to_person(&mut self) {
+        self.release_at(self.now);
+        self.who = Who::Person;
+        self.bot = None;
     }
 
     /// Moves the cursor of a person.

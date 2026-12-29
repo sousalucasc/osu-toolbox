@@ -11,6 +11,7 @@ use super::super::motion::Point;
 use super::{DepthColors, DepthMap};
 
 /// A path in osu! pixels, with the length walked up to each of its points.
+#[derive(Debug, PartialEq)]
 pub struct BodyPath {
     pub points: Vec<Point>,
     pub lengths: Vec<f32>,
@@ -54,6 +55,7 @@ impl BodyPath {
     }
 
     /// Where the path is after walking `progress` (0 to 1) of its length.
+    #[cfg(test)]
     pub fn point_at(&self, progress: f32) -> Point {
         self.at_length(progress.clamp(0.0, 1.0) * self.length())
     }
@@ -471,22 +473,19 @@ mod tests {
     #[test]
     #[ignore = "a measurement"]
     fn building_a_1080p_body() {
-        use crate::preview::game::{Curve, PLAYFIELD, RADIUS};
-        use crate::preview::scene::Stage;
+        use crate::preview::map::tests::demo_slider_points;
+        use crate::preview::play::PLAYFIELD;
         use std::time::Instant;
 
+        const RADIUS: f32 = 36.48;
         let (width, height) = (1440.0, 1080.0);
-        let started = Instant::now();
-        // Today's way: every snaking step of the demo slider, 25 maps.
-        Stage::new(width as usize, height as usize);
-        let before = started.elapsed();
 
         let zoom = (width / PLAYFIELD.0).min(height / PLAYFIELD.1);
         let offset = (
             width / 2.0 - PLAYFIELD.0 / 2.0 * zoom,
             height / 2.0 - PLAYFIELD.1 / 2.0 * zoom,
         );
-        let curve = Curve::new().0;
+        let curve = demo_slider_points();
         let started = Instant::now();
         let path = Arc::new(BodyPath::new(curve.clone()));
         let simplify = started.elapsed();
@@ -510,7 +509,7 @@ mod tests {
         cache.map_of(&slider);
         let cached = started.elapsed();
         println!(
-            "before: {before:?} for 25 maps; after: path {} -> {} points in {simplify:?}, \
+            "path {} -> {} points in {simplify:?}, \
              whole body {}x{} in {whole:?}, 25 snaking steps in {snaking:?}, cached {cached:?}",
             curve.len(),
             path.points.len(),

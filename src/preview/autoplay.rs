@@ -5,10 +5,6 @@
 //! cursor moves like a hand (see `mover`), and where it is and whether its
 //! button is down are pure functions of time, so seeking costs nothing.
 
-// The stage plays this from Phase 3 on; until then the rules engine and the
-// tests do.
-#![cfg_attr(not(test), allow(dead_code))]
-
 mod mover;
 
 use std::ops::RangeInclusive;
@@ -53,6 +49,8 @@ pub enum Intent {
 }
 
 #[derive(Debug, Clone)]
+// The tests read what the bot meant and what it should get.
+#[cfg_attr(not(test), allow(dead_code))]
 pub struct Plan {
     /// One per object.
     pub intents: Vec<Intent>,

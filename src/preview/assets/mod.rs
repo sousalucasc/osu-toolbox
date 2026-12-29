@@ -141,8 +141,11 @@ pub struct Assets {
     pub slider_head: Circle,
     pub slider_end: Circle,
     pub approach_circle: Image,
-    /// 1 to 4.
-    pub numbers: [Option<Image>; 4],
+    /// The digits 0 to 9 of the combo numbers.
+    pub numbers: [Option<Image>; 10],
+    /// `HitCircleOverlap`: how far each digit moves left onto the one
+    /// before, in the digits' own pixels. -2 leaves a gap of 2.
+    pub number_overlap: f32,
     pub overlay_above_number: bool,
     pub follow_point: Vec<Image>,
 
@@ -160,10 +163,9 @@ pub struct Assets {
     judgements: [Vec<Image>; 7],
     pub particle_300: Option<Image>,
 
-    // The scene draws these once it shows spinners, the HUD and the screens.
+    // The scene draws these once it shows spinners and the screens.
     #[cfg_attr(not(test), allow(dead_code))]
     pub spinner: Spinner,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub hud: Hud,
     #[cfg_attr(not(test), allow(dead_code))]
     pub screens: Screens,
@@ -219,10 +221,12 @@ impl Assets {
             hit_circle,
             approach_circle: chosen_image("approachcircle")
                 .unwrap_or_else(|| disc(62.0, 58.0, 1.0)),
-            numbers: [1, 2, 3, 4].map(|digit| {
-                let path = sources.skin_of_font(Font::Circle).circle_number(digit)?;
-                Texture::load(&path).map(Arc::new)
-            }),
+            numbers: circle_numbers(sources),
+            number_overlap: sources
+                .skin_of_font(Font::Circle)
+                .setting("HitCircleOverlap")
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(-2.0),
             overlay_above_number: ["HitCircleOverlayAboveNumber", "HitCircleOverlayAboveNumer"]
                 .iter()
                 .find_map(|key| skin_for("hitcircleoverlay").setting(key))
@@ -356,6 +360,16 @@ fn hit_circle(sources: &Sources) -> Circle {
             (!has_own_circle).then(|| disc(59.0, 53.0, 1.0))
         }),
     }
+}
+
+fn circle_numbers(sources: &Sources) -> [Option<Image>; 10] {
+    let skin = sources.skin_of_font(Font::Circle);
+    let loaded: Vec<Option<Image>> = (0..10u8)
+        .into_par_iter()
+        .map(|digit| Texture::load(&skin.circle_number(digit)?).map(Arc::new))
+        .collect();
+    let mut loaded = loaded.into_iter();
+    std::array::from_fn(|_| loaded.next().flatten())
 }
 
 /// The frames of each judgement, in the order of [`Judgement`].

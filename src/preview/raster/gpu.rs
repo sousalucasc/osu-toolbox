@@ -19,7 +19,7 @@ use self::batch::{Batch, Call, MAX_SHAPES};
 use self::bodies::BodyTextures;
 use self::pipelines::Pipelines;
 use self::textures::Uploads;
-use super::{BodyPath, Color, DepthColors, DepthMap, Draw, Texture, DEPTH_STEPS};
+use super::{BodyPath, Color, DepthColors, Draw, Texture, DEPTH_STEPS};
 
 /// Room for the sprites of a usual picture; a fuller one gets a larger buffer.
 const FIRST_INSTANCE_BYTES: u64 = 1 << 14;
@@ -29,7 +29,7 @@ pub struct Painter {
     pipelines: Pipelines,
     target_size: wgpu::Buffer,
     target_bind: wgpu::BindGroup,
-    /// A row of [`DEPTH_STEPS`] colors for each shape or slider body on screen.
+    /// A row of [`DEPTH_STEPS`] colors for each slider body on screen.
     colors: wgpu::Texture,
     colors_bind: wgpu::BindGroup,
     /// What each row of `colors` holds, to write only the ones that change.
@@ -38,7 +38,6 @@ pub struct Painter {
     /// Reused at every picture to hand the GPU numbers as bytes.
     scratch: Vec<u8>,
     images: Uploads<Texture>,
-    maps: Uploads<DepthMap>,
     bodies: BodyTextures,
     target: Option<((usize, usize), WgpuDynamicTexture)>,
 }
@@ -74,7 +73,6 @@ impl Painter {
             instances,
             scratch: Vec::new(),
             images: Uploads::new(),
-            maps: Uploads::new(),
             bodies: BodyTextures::new(),
             target: None,
             context,
@@ -144,7 +142,6 @@ impl Painter {
         let target_size = bytes(&mut self.scratch, &target_size);
         queue.write_buffer(&self.target_size, 0, target_size);
         self.images.forget_unused();
-        self.maps.forget_unused();
         self.bodies.start_picture();
         let mut redraws = Vec::new();
 
@@ -154,15 +151,6 @@ impl Painter {
                     let texture = textures::upload_image(device, queue, image);
                     textures::bind_texture(device, &self.pipelines.image_layout, &texture)
                 }),
-                Call::Shape {
-                    map, colors, row, ..
-                } => {
-                    self.maps.add_if_new(map, |map| {
-                        let texture = textures::upload_map(device, queue, map);
-                        textures::bind_texture(device, &self.pipelines.depth_layout, &texture)
-                    });
-                    self.write_colors(*row, colors);
-                }
                 Call::Body {
                     body,
                     area,
@@ -243,16 +231,6 @@ impl Painter {
                 pass.set_bind_group(0, &self.target_bind, &[]);
                 pass.set_bind_group(1, image, &[]);
                 pass.draw(0..6, instances.clone());
-            }
-            Call::Shape { map, instance, .. } => {
-                let Some(map) = self.maps.get(map) else {
-                    return;
-                };
-                pass.set_pipeline(&self.pipelines.shapes);
-                pass.set_bind_group(0, &self.target_bind, &[]);
-                pass.set_bind_group(1, map, &[]);
-                pass.set_bind_group(2, &self.colors_bind, &[]);
-                pass.draw(0..6, *instance..*instance + 1);
             }
             Call::Body { body, instance, .. } => {
                 let Some(depths) = self.bodies.bind(&body.path) else {

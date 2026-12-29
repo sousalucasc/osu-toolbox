@@ -172,7 +172,7 @@ mod tests {
     use super::super::batch::{Batch, Call};
     use super::super::pipelines::Pipelines;
     use super::*;
-    use crate::preview::game::Curve;
+    use crate::preview::map::tests::demo_slider_points;
     use crate::preview::raster::{BodyCache, Draw, DEPTH_STEPS};
 
     /// wgpu's requests on a desktop resolve without waiting on anything else.
@@ -273,7 +273,7 @@ mod tests {
     #[ignore = "needs a GPU"]
     fn gpu_and_cpu_bodies_match() {
         let (device, queue) = gpu();
-        let path = Arc::new(BodyPath::new(Curve::new().0));
+        let path = Arc::new(BodyPath::new(demo_slider_points()));
         for to in [1.0, 0.5] {
             let body = || Body {
                 path: path.clone(),

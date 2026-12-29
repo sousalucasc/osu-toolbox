@@ -38,6 +38,7 @@ impl Replay {
     }
 
     /// Every event of the play, in order.
+    #[cfg(test)]
     pub fn events(&self) -> &[Event] {
         &self.events
     }

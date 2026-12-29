@@ -391,3 +391,21 @@ fn load_seek_and_frame_speed() {
     }
     println!("advance 16 ms: {:?}", started.elapsed() / frames);
 }
+
+#[test]
+fn a_person_takes_over_where_the_bot_is() {
+    let mut play = Play::new(demo(), Who::Bot);
+    let [(_, first), _, (c, third)] = CIRCLES;
+    go(&mut play, first + 200.0);
+    let bots_first = judgement(&play, 0);
+
+    play.hand_to_person();
+    play.aim(c);
+    go(&mut play, third);
+    play.press();
+
+    assert_eq!(play.who(), Who::Person);
+    assert!(bots_first.is_some(), "the bot's hit stays");
+    assert_eq!(judgement(&play, 1), Some(Judgement::Miss), "nobody hit it");
+    assert_eq!(judgement(&play, 2), Some(Judgement::Hit300));
+}

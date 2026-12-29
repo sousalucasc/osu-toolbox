@@ -1,5 +1,5 @@
-//! Shows the skin being mixed in action. A bot plays, until the player takes
-//! over with the mouse and the keyboard.
+//! Shows the skin being mixed in action. A bot plays a map, until the player
+//! takes over with the mouse and the keyboard.
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod frame_stats;
@@ -9,6 +9,7 @@ mod gpu;
 
 use std::cell::Cell;
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -22,13 +23,20 @@ use image::Frame;
 use super::{clipped, icon};
 use crate::osu::skin::color::Colors;
 use crate::platform::HiddenPointer;
+use crate::preview::assets::Judgement;
 use crate::preview::assets::{Assets, Options, Sources};
-use crate::preview::game::{Game, Sound, Who};
+use crate::preview::loaded::LoadedMap;
+use crate::preview::map::ObjectKind;
+use crate::preview::play::{Event, Play, Who};
 use crate::preview::raster;
-use crate::preview::scene::{self, Stage, Trail};
+use crate::preview::scene::{self, Moment, Stage, Trail};
 use crate::preview::sounds::{Clip, Sample, SoundBank, Speakers, KINDS, SETS};
 
 const BACKGROUND: raster::Color = [0.05, 0.05, 0.06];
+/// The map plays again from the start this long after its end.
+const PAUSE_BEFORE_REPLAY: f64 = 1000.0;
+/// Plays this `.osu` file instead of the demo map, to measure with.
+const MAP_VARIABLE: &str = "OSU_TOOLBOX_PREVIEW_MAP";
 
 pub struct SkinPreview {
     sources: Option<Sources>,
@@ -46,7 +54,8 @@ pub struct SkinPreview {
     /// Where the picture is in the window, and the pixels per unit there.
     place: Rc<Cell<(Bounds<Pixels>, f32)>>,
 
-    game: Game,
+    loaded: Arc<LoadedMap>,
+    play: Play,
     trail: Trail,
     last: Instant,
 
@@ -71,7 +80,11 @@ pub struct SkinPreview {
 
 impl SkinPreview {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let game = Game::new(Who::Bot);
+        let loaded = Arc::new(LoadedMap::demo());
+        let play = bot_play(&loaded);
+        if let Some(path) = std::env::var_os(MAP_VARIABLE) {
+            Self::load_map(PathBuf::from(path), cx);
+        }
         Self {
             sources: None,
             assets: None,
@@ -82,8 +95,9 @@ impl SkinPreview {
             stage: None,
             making_stage: false,
             place: Rc::default(),
-            trail: Trail::new(game.cursor),
-            game,
+            trail: Trail::new(play.cursor),
+            play,
+            loaded,
             last: Instant::now(),
             gpu: Default::default(),
             drawing: false,
@@ -144,6 +158,29 @@ impl SkinPreview {
         }));
     }
 
+    /// Loads a map in the background and plays it once it is ready.
+    fn load_map(path: PathBuf, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_spawn(async move { LoadedMap::load(&path) })
+                .await;
+            match loaded {
+                Ok(loaded) => this
+                    .update(cx, |this, cx| {
+                        this.loaded = Arc::new(loaded);
+                        this.start_over();
+                        cx.notify();
+                    })
+                    .ok(),
+                Err(error) => {
+                    eprintln!("Could not load the preview's map: {error}");
+                    None
+                }
+            };
+        })
+        .detach();
+    }
+
     fn apply_colors_to_assets(&mut self) {
         if let Some(assets) = &mut self.assets {
             Arc::make_mut(assets).apply_colors(&self.colors);
@@ -169,29 +206,42 @@ impl SkinPreview {
     }
 
     fn is_playing(&self) -> bool {
-        self.game.who() == Who::Person
+        self.play.who() == Who::Person
     }
 
-    fn start_over(&mut self, who: Who) {
-        self.game = Game::new(who);
-        self.trail = Trail::new(self.game.cursor);
+    /// The bot plays the map from its start.
+    fn start_over(&mut self) {
+        self.play = bot_play(&self.loaded);
+        self.trail = Trail::new(self.play.cursor);
         self.last = Instant::now();
+        self.forget_buttons();
+    }
+
+    fn forget_buttons(&mut self) {
         self.held.clear();
         if let Some(speakers) = &mut self.speakers {
             speakers.stop_slide();
         }
     }
 
+    /// The player takes over the map where the bot is.
     fn start_playing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.start_over(Who::Person);
+        self.catch_up();
+        self.play.hand_to_person();
+        self.forget_buttons();
         self.focus.focus(window, cx);
         self.aim(window.mouse_position());
         cx.notify();
     }
 
+    /// The bot takes the map back where the player is, as it would have
+    /// played it up to there.
     fn stop_playing(&mut self, cx: &mut Context<Self>) {
         if self.is_playing() {
-            self.start_over(Who::Bot);
+            self.catch_up();
+            let now = self.play.now;
+            self.play.seek(now, &self.loaded.replay);
+            self.forget_buttons();
             self.pointer = None;
             cx.notify();
         }
@@ -234,30 +284,79 @@ impl SkinPreview {
         };
         let elapsed = self.last.elapsed().as_secs_f64() * 1000.0;
         self.last = Instant::now();
-        self.game
-            .advance(elapsed, |game| self.trail.follow(game, &assets));
+        self.play
+            .advance(elapsed, |play| self.trail.follow(play, &assets));
         self.play_game_sounds();
+        self.replay_after_the_end();
     }
 
+    /// Plays the map again once it is over, the player too.
+    fn replay_after_the_end(&mut self) {
+        let map = &self.loaded.map;
+        if self.play.now < map.end + PAUSE_BEFORE_REPLAY {
+            return;
+        }
+        let was_playing = self.is_playing();
+        self.play.seek(map.start, &self.loaded.replay);
+        if was_playing {
+            self.play.hand_to_person();
+        }
+        self.trail = Trail::new(self.play.cursor);
+        self.forget_buttons();
+    }
+
+    /// The simple sounds of today: a hit, a tick and the slide, whatever
+    /// the map asks for.
     fn play_game_sounds(&mut self) {
-        for sound in self.game.take_sounds() {
-            if sound == Sound::SlideStop {
-                if let Some(speakers) = &mut self.speakers {
-                    speakers.stop_slide();
-                }
-            } else if self.is_sound_on() {
-                match sound {
-                    Sound::Hit => self.play(Sample::HIT),
-                    Sound::Tick => self.play(Sample::TICK),
-                    _ => {
-                        let sounds = self.sounds.clone();
-                        let slide = sounds.as_ref().and_then(|s| s.get(Sample::SLIDE));
-                        if let (Some(slide), Some(speakers)) = (slide, self.speakers()) {
-                            speakers.start_slide(slide);
-                        }
+        for event in self.play.take_events() {
+            match event {
+                Event::Judged {
+                    object, judgement, ..
+                } => {
+                    if self.is_slider(object) {
+                        self.stop_slide();
+                    }
+                    if judgement != Judgement::Miss {
+                        self.play_if_on(Sample::HIT);
                     }
                 }
+                Event::SliderHead { judgement, .. } if judgement != Judgement::Miss => {
+                    self.play_if_on(Sample::HIT);
+                }
+                Event::SliderRepeat { hit: true, .. } => self.play_if_on(Sample::HIT),
+                Event::SliderTick { hit: true, .. } => self.play_if_on(Sample::TICK),
+                Event::FollowStart { .. } => self.start_slide(),
+                Event::FollowLost { .. } => self.stop_slide(),
+                _ => {}
             }
+        }
+    }
+
+    fn is_slider(&self, object: usize) -> bool {
+        let kind = &self.loaded.map.objects[object].kind;
+        matches!(kind, ObjectKind::Slider(_))
+    }
+
+    fn play_if_on(&mut self, sample: Sample) {
+        if self.is_sound_on() {
+            self.play(sample);
+        }
+    }
+
+    fn start_slide(&mut self) {
+        if !self.is_sound_on() {
+            return;
+        }
+        let sounds = self.sounds.clone();
+        let slide = sounds.as_ref().and_then(|s| s.get(Sample::SLIDE));
+        if let (Some(slide), Some(speakers)) = (slide, self.speakers()) {
+            speakers.start_slide(slide);
+        }
+    }
+
+    fn stop_slide(&mut self) {
+        if let Some(speakers) = &mut self.speakers {
+            speakers.stop_slide();
         }
     }
 
@@ -267,7 +366,7 @@ impl SkinPreview {
         if let Some(stage) = &self.stage {
             let pixels = |length: Pixels| f32::from(length) * scale;
             let at = position - bounds.origin;
-            self.game.aim(stage.point((pixels(at.x), pixels(at.y))));
+            self.play.aim(stage.point((pixels(at.x), pixels(at.y))));
         }
     }
 
@@ -286,7 +385,7 @@ impl SkinPreview {
     fn press(&mut self, button: String) {
         if self.is_playing() && self.held.insert(button) {
             self.catch_up();
-            self.game.press();
+            self.play.press();
             self.play_game_sounds();
         }
     }
@@ -294,7 +393,7 @@ impl SkinPreview {
     fn release(&mut self, button: &str) {
         if self.held.remove(button) && self.held.is_empty() {
             self.catch_up();
-            self.game.release();
+            self.play.release();
         }
     }
 
@@ -347,7 +446,7 @@ impl SkinPreview {
             return;
         };
         self.drawing = true;
-        let draws = scene::draw(&self.game, &self.trail, assets, stage);
+        let draws = scene::draw(&self.moment(), assets, stage);
         let (width, height) = (stage.width, stage.height);
         cx.spawn(async move |this, cx| {
             let image = cx
@@ -367,6 +466,14 @@ impl SkinPreview {
             .ok();
         })
         .detach();
+    }
+
+    fn moment(&self) -> Moment<'_> {
+        Moment {
+            play: &self.play,
+            trail: &self.trail,
+            background: self.loaded.background.as_ref(),
+        }
     }
 
     fn render_picture(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -452,9 +559,9 @@ impl SkinPreview {
         let playing = self.is_playing();
         let sound_on = self.is_sound_on();
         let hint = if playing {
-            "Hit with any letter or a click. Esc stops."
+            "Hit with any letter or a click. Esc stops.".to_string()
         } else {
-            "A miss, a 100, a 300 and a slider, on repeat."
+            format!("Autoplay: {}", self.loaded.map.label)
         };
         h_flex()
             .gap_2()
@@ -592,6 +699,10 @@ impl SkinPreview {
             )
             .children(rows)
     }
+}
+
+fn bot_play(loaded: &LoadedMap) -> Play {
+    Play::with_plan(Arc::clone(&loaded.map), Arc::clone(&loaded.plan))
 }
 
 /// The bar, the switch and the margins of the window, above and below the

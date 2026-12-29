@@ -4,7 +4,6 @@ use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use super::element::{ElementId, Group};
 use super::{Choices, Skin, Target, STAGING_PREFIX};
 
 /// How many backups of each skin stay on disk.
@@ -291,6 +290,7 @@ fn remove_file_if_there(path: &Path) -> io::Result<()> {
 mod tests {
     use std::collections::BTreeMap;
 
+    use super::super::element::{ElementId, Group};
     use super::*;
 
     /// A skin where every file says which skin it came from.

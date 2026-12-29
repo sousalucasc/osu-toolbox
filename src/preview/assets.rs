@@ -27,11 +27,11 @@ pub struct Sources {
 impl PartialEq for Sources {
     fn eq(&self, other: &Self) -> bool {
         // A reload makes new skins, which may have changed on disk.
-        let all = |s: &Self| {
-            let skins = [&s.base, &s.slider_group].into_iter().chain(&s.elements);
-            skins.map(Arc::as_ptr).collect::<Vec<_>>()
-        };
-        all(self) == all(other)
+        fn all(sources: &Sources) -> impl Iterator<Item = *const Skin> + '_ {
+            let skins = [&sources.base, &sources.slider_group].into_iter();
+            skins.chain(&sources.elements).map(Arc::as_ptr)
+        }
+        all(self).eq(all(other))
     }
 }
 

@@ -1,6 +1,7 @@
 //! Skins: choose a base, swap parts for those of other skins, and either
 //! create the mix as a new skin or save it into the base.
 
+use std::collections::HashSet;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -17,7 +18,7 @@ use super::split::{self, SidePanel};
 use super::{clipped, count, empty, icon, panel, panel_header, tab_stop};
 use crate::osu::install;
 use crate::osu::skin::change::save_changes;
-use crate::osu::skin::element::Group;
+use crate::osu::skin::element::{ElementId, Font, Group};
 use crate::osu::skin::{self, Skin, Target};
 use crate::preview::assets::{Options, Sources};
 use crate::preview::sounds::effect_volume;
@@ -34,6 +35,12 @@ enum Mode {
 
 /// What is being chosen: the base (`None`), a group or an element.
 type Slot = Option<Target>;
+
+/// What was chosen for a group or an element. `None` keeps the base's, which
+/// an element needs while its group is swapped.
+type Swap = (Target, Option<Arc<Skin>>);
+
+const SAME_AS_BASE: &str = "Same as base";
 
 fn group_label(group: Group) -> (&'static str, &'static str) {
     match group {
@@ -62,6 +69,14 @@ fn slot_label(slot: Slot, mode: Mode) -> (&'static str, &'static str) {
     }
 }
 
+fn is_sound(target: Target) -> bool {
+    let group = match target {
+        Target::Group(group) => group,
+        Target::Element(id) => id.element().group,
+    };
+    group == Group::Sounds
+}
+
 /// The row that holds the screen.
 const SPLIT: split::RowSpec = split::RowSpec {
     id: "skins",
@@ -82,8 +97,11 @@ pub struct SkinsView {
     volume: f32,
     mode: Mode,
     base: Option<Arc<Skin>>,
-    swaps: Vec<(Target, Arc<Skin>)>,
+    swaps: Vec<Swap>,
     slot: Slot,
+    /// Groups that show their elements.
+    open: HashSet<Group>,
+    group_focus: [FocusHandle; Group::ALL.len()],
     /// A skin is being created or saved.
     writing: bool,
     list_focus: FocusHandle,
@@ -118,6 +136,8 @@ impl SkinsView {
             base: None,
             swaps: Vec::new(),
             slot: None,
+            open: HashSet::new(),
+            group_focus: Group::ALL.map(|_| cx.focus_handle().tab_stop(true)),
             writing: false,
             list_focus: cx.focus_handle().tab_stop(true),
             status: None,
@@ -132,11 +152,11 @@ impl SkinsView {
         let skins = &self.store.read(cx).library.skins;
         let find = |old: &Arc<Skin>| skins.iter().find(|s| s.dir == old.dir).cloned();
         self.base = self.base.as_ref().and_then(find);
-        self.swaps = self
-            .swaps
-            .iter()
-            .filter_map(|(part, old)| Some((*part, find(old)?)))
-            .collect();
+        let still_there = |(target, old): &Swap| match old {
+            Some(old) => Some((*target, Some(find(old)?))),
+            None => Some((*target, None)),
+        };
+        self.swaps = self.swaps.iter().filter_map(still_there).collect();
         if let Some(dir) = self.store.read(cx).library.osu_dir.clone() {
             self.options = Some(Options::read(&dir));
             self.volume = effect_volume(&dir);
@@ -174,7 +194,10 @@ impl SkinsView {
     /// Keeps the preview playing what is chosen.
     fn update_preview(&self, cx: &mut Context<Self>) {
         if let (Some(base), Some(options)) = (&self.base, self.options) {
-            let sources = Sources::new(base, |part| self.swap(part).cloned());
+            let sources = Sources::new(base, |target| {
+                let chosen = self.chosen(target)?;
+                Some(chosen.unwrap_or(base).clone())
+            });
             self.preview.update(cx, |preview, cx| {
                 preview.show(sources, options, self.volume, cx)
             });
@@ -186,30 +209,136 @@ impl SkinsView {
         self.preview.update(cx, |preview, cx| preview.leave(cx));
     }
 
-    fn swap(&self, part: Target) -> Option<&Arc<Skin>> {
-        self.swaps
-            .iter()
-            .find(|(p, _)| *p == part)
-            .map(|(_, skin)| skin)
+    /// What was chosen for exactly this group or element, if anything.
+    fn chosen(&self, target: Target) -> Option<Option<&Arc<Skin>>> {
+        let swap = self.swaps.iter().find(|(t, _)| *t == target)?;
+        Some(swap.1.as_ref())
     }
 
     /// The skin each part of the result comes from.
     fn source(&self, slot: Slot) -> Option<&Arc<Skin>> {
-        slot.and_then(|part| self.swap(part)).or(self.base.as_ref())
+        let base = self.base.as_ref();
+        match slot {
+            None => base,
+            Some(Target::Group(group)) => self.chosen(Target::Group(group)).flatten().or(base),
+            Some(Target::Element(id)) => match self.chosen(Target::Element(id)) {
+                Some(chosen) => chosen.or(base),
+                None => self.source(Some(Target::Group(id.element().group))),
+            },
+        }
+    }
+
+    /// The source of the slot, if it is not the base.
+    fn other_than_base(&self, target: Target) -> Option<&Arc<Skin>> {
+        let base = self.base.as_ref();
+        let source = self.source(Some(target));
+        source.filter(|skin| base.is_none_or(|base| base.dir != skin.dir))
+    }
+
+    /// How many elements of the group don't come from where the group does.
+    fn elements_apart(&self, group: Group) -> usize {
+        let of_group = self.source(Some(Target::Group(group))).map(|s| &s.dir);
+        let apart = group.elements().filter(|id| {
+            let source = self.source(Some(Target::Element(*id)));
+            source.map(|s| &s.dir) != of_group
+        });
+        apart.count()
+    }
+
+    fn differs_from_base(&self, target: Target) -> bool {
+        match target {
+            Target::Element(_) => self.other_than_base(target).is_some(),
+            Target::Group(group) => {
+                let mut elements = group.elements().map(Target::Element);
+                self.other_than_base(target).is_some()
+                    || elements.any(|element| self.other_than_base(element).is_some())
+            }
+        }
+    }
+
+    fn changed_groups(&self) -> usize {
+        let groups = Group::ALL.into_iter();
+        groups
+            .filter(|group| self.differs_from_base(Target::Group(*group)))
+            .count()
+    }
+
+    /// What the row of the slot says it has.
+    fn row_value(&self, slot: Slot) -> String {
+        let Some(target) = slot else {
+            return match &self.base {
+                Some(base) => base.name.clone(),
+                None => "Choose from the list".to_owned(),
+            };
+        };
+        let own = self.other_than_base(target).map(|skin| skin.name.clone());
+        let apart = match target {
+            Target::Group(group) => self.elements_apart(group),
+            Target::Element(_) => 0,
+        };
+        let apart = (apart > 0).then(|| count(apart, "element changed", "elements changed"));
+        match (own, apart) {
+            (Some(name), Some(apart)) => format!("{name}, {apart}"),
+            (Some(name), None) => name,
+            (None, Some(apart)) => apart,
+            (None, None) => SAME_AS_BASE.to_owned(),
+        }
+    }
+
+    fn forget(&mut self, target: Target) {
+        self.swaps.retain(|(t, _)| *t != target);
+    }
+
+    fn back_to_base(&mut self, target: Target, cx: &mut Context<Self>) {
+        self.forget(target);
+        match target {
+            Target::Group(group) => {
+                for id in group.elements() {
+                    self.forget(Target::Element(id));
+                }
+            }
+            // Its group may still be swapped.
+            Target::Element(_) => {
+                if self.other_than_base(target).is_some() {
+                    self.swaps.push((target, None));
+                }
+            }
+        }
+        self.status = None;
+        cx.notify();
     }
 
     fn pick(&mut self, skin: Arc<Skin>, cx: &mut Context<Self>) {
-        if self.slot == Some(Target::Group(Group::Sounds)) {
+        if self.slot.is_some_and(is_sound) {
             self.preview.update(cx, |preview, _| preview.try_sound());
         }
         self.status = None;
-        match self.slot {
-            None => self.base = Some(skin),
-            Some(part) => {
-                self.swaps.retain(|(p, _)| *p != part);
-                // Choosing the base itself is the same as not swapping.
-                if self.base.as_ref().is_none_or(|base| base.dir != skin.dir) {
-                    self.swaps.push((part, skin));
+        let Some(target) = self.slot else {
+            self.base = Some(skin);
+            cx.notify();
+            return;
+        };
+        self.forget(target);
+        // Choosing the base itself is the same as not swapping, unless an
+        // element has to stay apart from its group.
+        let is_base = self.base.as_ref().is_some_and(|base| base.dir == skin.dir);
+        if !is_base {
+            self.swaps.push((target, Some(skin)));
+        } else if matches!(target, Target::Element(_)) && self.other_than_base(target).is_some() {
+            self.swaps.push((target, None));
+        }
+        cx.notify();
+    }
+
+    fn set_open(&mut self, group: Group, open: bool, cx: &mut Context<Self>) {
+        if open {
+            self.open.insert(group);
+        } else {
+            self.open.remove(&group);
+            // The chosen row is about to go.
+            if let Some(Target::Element(id)) = self.slot {
+                if id.element().group == group {
+                    self.slot = Some(Target::Group(group));
                 }
             }
         }
@@ -243,15 +372,17 @@ impl SkinsView {
         self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
     }
 
-    /// The swaps that make the result differ from the base.
-    fn changes(&self) -> impl Iterator<Item = &(Target, Arc<Skin>)> {
-        let base = self.base.as_ref().map(|base| &base.dir);
+    /// The swaps as the skin functions take them, with the base itself where
+    /// an element keeps it.
+    fn swaps_from(&self, base: &Arc<Skin>) -> Vec<(Target, Arc<Skin>)> {
         let swaps = self.swaps.iter();
-        swaps.filter(move |(_, skin)| Some(&skin.dir) != base)
+        swaps
+            .map(|(target, skin)| (*target, skin.as_ref().unwrap_or(base).clone()))
+            .collect()
     }
 
     fn can_save(&self, cx: &App) -> bool {
-        !self.writing && !self.store.read(cx).is_restoring_skin() && self.changes().next().is_some()
+        !self.writing && !self.store.read(cx).is_restoring_skin() && self.changed_groups() > 0
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
@@ -262,7 +393,7 @@ impl SkinsView {
         if !self.can_save(cx) {
             return;
         }
-        let swaps: Vec<_> = self.changes().cloned().collect();
+        let swaps = self.swaps_from(&skin);
         let backups = library.data_dir.join("skin-backups");
         let name = skin.name.clone();
         self.store
@@ -313,7 +444,7 @@ impl SkinsView {
             return;
         };
         let name = self.name.read(cx).value().trim().to_owned();
-        let swaps = self.swaps.clone();
+        let swaps = self.swaps_from(&base);
         self.writing = true;
         self.status = None;
         cx.notify();
@@ -371,72 +502,164 @@ impl SkinsView {
         )
     }
 
-    fn render_slot(&self, slot: Slot, cx: &mut Context<Self>) -> impl IntoElement {
-        let (label, icon_name) = slot_label(slot, self.mode);
+    /// The base, every group and, under an open one, its elements.
+    fn render_slots(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut rows = vec![self.render_slot(None, cx).into_any_element()];
+        for group in Group::ALL {
+            let slot = Some(Target::Group(group));
+            rows.push(self.render_slot(slot, cx).into_any_element());
+            if self.open.contains(&group) {
+                let elements = group.elements();
+                rows.extend(elements.map(|id| self.render_element(id, cx).into_any_element()));
+            }
+        }
+        rows
+    }
+
+    /// What a row of the base or a group and one of an element share.
+    fn row(&self, row: Stateful<Div>, slot: Slot, cx: &mut Context<Self>) -> Stateful<Div> {
+        let (label, _) = slot_label(slot, self.mode);
         let active = self.slot == slot;
-        let swapped = slot.and_then(|part| self.swap(part));
-        let value = match (slot, swapped, &self.base) {
-            (_, Some(skin), _) => skin.name.clone(),
-            (None, _, Some(base)) => base.name.clone(),
-            (None, _, None) => "Choose from the list".to_owned(),
-            (Some(_), None, _) => "Same as base".to_owned(),
-        };
+        let value = self.row_value(slot);
         let theme = cx.theme();
-        tab_stop(div().id(label), cx)
-            .debug_selector(move || format!("slot-{label}"))
+        tab_stop(row, cx)
             .role(Role::Button)
             .aria_label(format!("{label}: {value}"))
             .aria_selected(active)
             .flex()
+            .flex_shrink_0()
             .items_center()
-            .h(px(52.))
             .px_3()
             .gap_3()
             .rounded(theme.radius)
             .cursor_pointer()
             .when(active, |el| el.bg(theme.list_active))
             .when(!active, |el| el.hover(|s| s.bg(theme.list_hover)))
-            .child(
-                icon(icon_name)
-                    .size_4()
-                    .flex_shrink_0()
-                    .text_color(if active {
-                        theme.primary
-                    } else {
-                        theme.muted_foreground
-                    }),
-            )
-            .child(
-                v_flex().flex_1().min_w_0().child(label).child(
-                    clipped((label, 1usize), value)
-                        .text_xs()
-                        .text_color(if swapped.is_some() {
-                            theme.primary
-                        } else {
-                            theme.muted_foreground
-                        }),
-                ),
-            )
-            .children(slot.filter(|_| swapped.is_some()).map(|part| {
-                Button::new("undo")
-                    .ghost()
-                    .small()
-                    .icon(icon("rotate-ccw"))
-                    .accessibility_label("Back to base")
-                    .tooltip("Back to base")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.swaps.retain(|(p, _)| *p != part);
-                        this.status = None;
-                        cx.notify();
-                    }))
-            }))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.slot = slot;
                 this.scroll_to_choice(cx);
                 split::show(&SPLIT, split::Part::Main, cx);
                 cx.notify();
             }))
+    }
+
+    fn render_back_to_base(&self, target: Target, cx: &mut Context<Self>) -> Option<Button> {
+        let button = || {
+            Button::new("undo")
+                .ghost()
+                .small()
+                .icon(icon("rotate-ccw"))
+                .accessibility_label("Back to base")
+                .tooltip("Back to base")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.back_to_base(target, cx);
+                }))
+        };
+        self.differs_from_base(target).then(button)
+    }
+
+    fn render_chevron(&self, group: Group, cx: &mut Context<Self>) -> impl IntoElement {
+        let open = self.open.contains(&group);
+        let (label, _) = group_label(group);
+        let (icon_name, action) = if open {
+            ("chevron-down", "Hide elements")
+        } else {
+            ("chevron-right", "Show elements")
+        };
+        Button::new("open")
+            .debug_selector(move || format!("open-{label}"))
+            .ghost()
+            .small()
+            .icon(icon(icon_name))
+            .accessibility_label(format!("{action} of {label}"))
+            .tooltip(action)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.set_open(group, !open, cx);
+            }))
+    }
+
+    fn render_slot(&self, slot: Slot, cx: &mut Context<Self>) -> impl IntoElement {
+        let (label, icon_name) = slot_label(slot, self.mode);
+        let value = self.row_value(slot);
+        let value_color = value_color(slot, &value, cx);
+        let theme = cx.theme();
+        let icon_color = if self.slot == slot {
+            theme.primary
+        } else {
+            theme.muted_foreground
+        };
+        let row = div()
+            .id(label)
+            .debug_selector(move || format!("slot-{label}"));
+        let row = match slot {
+            Some(Target::Group(group)) => row
+                .track_focus(&self.group_focus[group as usize])
+                .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                    match event.keystroke.key.as_str() {
+                        "right" => this.set_open(group, true, cx),
+                        "left" => this.set_open(group, false, cx),
+                        _ => return,
+                    }
+                    cx.stop_propagation();
+                })),
+            _ => row,
+        };
+        let back_to_base = slot.and_then(|target| self.render_back_to_base(target, cx));
+        let chevron = match slot {
+            Some(Target::Group(group)) => Some(self.render_chevron(group, cx)),
+            _ => None,
+        };
+        self.row(row, slot, cx)
+            .h(px(52.))
+            .child(
+                icon(icon_name)
+                    .size_4()
+                    .flex_shrink_0()
+                    .text_color(icon_color),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(clipped((label, 0usize), label))
+                    .child(
+                        clipped((label, 1usize), value)
+                            .text_xs()
+                            .text_color(value_color),
+                    ),
+            )
+            .children(back_to_base)
+            .children(chevron)
+    }
+
+    fn render_element(&self, id: ElementId, cx: &mut Context<Self>) -> impl IntoElement {
+        let slot = Some(Target::Element(id));
+        let label = id.element().label;
+        let group = group_label(id.element().group).0;
+        let value = self.row_value(slot);
+        let value_color = value_color(slot, &value, cx);
+        let back_to_base = self.render_back_to_base(Target::Element(id), cx);
+        let row = div()
+            .id(("element", id.index()))
+            .debug_selector(move || format!("element-{group}-{label}"));
+        self.row(row, slot, cx)
+            .h(px(36.))
+            // Under the label of the group.
+            .pl(px(40.))
+            .child(
+                clipped(("element-label", id.index()), label)
+                    .flex_1()
+                    .min_w_0(),
+            )
+            .child(
+                clipped(("element-value", id.index()), value)
+                    .max_w(relative(0.45))
+                    .text_xs()
+                    .text_color(value_color),
+            )
+            .children(back_to_base)
     }
 
     fn render_skin(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -517,7 +740,7 @@ impl SkinsView {
                     .justify_center()
                     .overflow_hidden()
                     .children(
-                        self.source(Some(Target::Group(Group::Score)))
+                        self.source(Some(Target::Element(ElementId::of_font(Font::Score))))
                             .into_iter()
                             .flat_map(|s| (0..=9).filter_map(|digit| s.score_number(digit)))
                             .map(|path| picture(path, 26.)),
@@ -545,7 +768,7 @@ impl SkinsView {
                 Some("First, choose the skin to change from the list.".to_owned())
             }
             (Mode::NewSkin, Some(_)) if !has_name => Some("Give the new skin a name.".to_owned()),
-            (Mode::NewSkin, Some(_)) => Some(match self.swaps.len() {
+            (Mode::NewSkin, Some(_)) => Some(match self.changed_groups() {
                 0 => "With no swaps, the new skin will be a copy of the base.".to_owned(),
                 n => format!("Base with {}.", count(n, "part swapped", "parts swapped")),
             }),
@@ -628,6 +851,15 @@ impl SkinsView {
     }
 }
 
+/// Stands out what is not the base's.
+fn value_color(slot: Slot, value: &str, cx: &App) -> Hsla {
+    if slot.is_some() && value != SAME_AS_BASE {
+        cx.theme().primary
+    } else {
+        cx.theme().muted_foreground
+    }
+}
+
 fn picture(path: PathBuf, size: f32) -> Img {
     img(path)
         .size(px(size))
@@ -697,11 +929,7 @@ impl Render for SkinsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.update_preview(cx);
         let total = self.store.read(cx).library.skins.len();
-        let slots: Vec<_> = [None]
-            .into_iter()
-            .chain(Group::ALL.map(|group| Some(Target::Group(group))))
-            .map(|slot| self.render_slot(slot, cx).into_any_element())
-            .collect();
+        let slots = self.render_slots(cx);
         let result = self.render_result(cx).into_any_element();
         let mode_switch = self.render_mode_switch(cx).into_any_element();
         let reset = Button::new("reset")
@@ -783,7 +1011,7 @@ mod tests {
     };
 
     use super::{Mode, SkinsView};
-    use crate::osu::skin::element::Group;
+    use crate::osu::skin::element::{ElementId, Group};
     use crate::osu::skin::Target;
     use crate::store::tests::FakeOsu;
     use crate::ui::split;
@@ -840,7 +1068,7 @@ mod tests {
         let list_focused = |cx: &mut VisualTestContext| {
             cx.update(|window, cx| view.read(cx).list_focus.is_focused(window))
         };
-        for _ in 0..20 {
+        for _ in 0..40 {
             if !list_focused(cx) {
                 cx.simulate_keystrokes("tab");
             }
@@ -1029,6 +1257,128 @@ mod tests {
         view.read_with(cx, |view, cx| {
             assert!(view.store.read(cx).notice.is_none());
         });
+    }
+
+    fn target(name: &str) -> Target {
+        Target::Element(ElementId::named(name).unwrap())
+    }
+
+    /// Picks the skin of this place in the list for the slot.
+    fn take(view: &Entity<SkinsView>, slot: Target, skin: usize, cx: &mut VisualTestContext) {
+        view.update(cx, |view, cx| {
+            view.slot = Some(slot);
+            let skin = view.store.read(cx).library.skins[skin].clone();
+            view.pick(skin, cx);
+        });
+        cx.run_until_parked();
+    }
+
+    fn value(view: &Entity<SkinsView>, slot: Target, cx: &mut VisualTestContext) -> String {
+        view.read_with(cx, |view, _| view.row_value(Some(slot)))
+    }
+
+    #[gpui_kit::test]
+    fn a_group_opens_into_elements_that_can_be_chosen_alone(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("skin-element");
+        let (view, cx) = two_cursors(&osu, cx);
+        assert!(cx.debug_bounds("element-Cursor-Cursor trail").is_none());
+
+        click("open-Cursor", cx);
+        click("element-Cursor-Cursor", cx);
+        click("skin-name-1", cx);
+
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.slot, Some(target("cursor")));
+        });
+        assert_eq!(value(&view, target("cursor"), cx), "b");
+        assert_eq!(value(&view, target("cursortrail"), cx), "Same as base");
+        let group = Target::Group(Group::Cursor);
+        assert_eq!(value(&view, group, cx), "1 element changed");
+
+        click("mode-change", cx);
+        click("save-changes", cx);
+        assert_eq!(cursor_of(&osu, "a"), "b");
+    }
+
+    #[gpui_kit::test]
+    fn right_and_left_open_and_close_the_focused_group(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("skin-open-keys");
+        let (view, cx) = two_cursors(&osu, cx);
+        click("slot-Cursor", cx);
+        let row_is_focused = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| view.read(cx).group_focus[0].is_focused(window))
+        };
+        for _ in 0..40 {
+            if !row_is_focused(cx) {
+                cx.simulate_keystrokes("tab");
+            }
+        }
+        assert!(row_is_focused(cx));
+
+        cx.simulate_keystrokes("right");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("element-Cursor-Cursor trail").is_some());
+        cx.simulate_keystrokes("left");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("element-Cursor-Cursor trail").is_none());
+    }
+
+    #[gpui_kit::test]
+    fn element_rows_are_36_tall_and_stay_in_the_panel(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("skin-element-size");
+        let (view, cx) = two_cursors(&osu, cx);
+        take_cursor_from(&view, 1, cx);
+        click("open-Cursor", cx);
+
+        let group = cx.debug_bounds("slot-Cursor").unwrap();
+        let element = cx.debug_bounds("element-Cursor-Cursor trail").unwrap();
+        assert_eq!(group.size.height, px(52.));
+        assert_eq!(element.size.height, px(36.));
+        assert!(element.right() <= group.right(), "{element:?} {group:?}");
+    }
+
+    #[gpui_kit::test]
+    fn closing_a_group_moves_the_choice_back_to_it(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("skin-close");
+        let (view, cx) = two_cursors(&osu, cx);
+        click("open-Cursor", cx);
+        click("element-Cursor-Cursor", cx);
+        click("open-Cursor", cx);
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.slot, Some(Target::Group(Group::Cursor)));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn an_element_goes_back_to_base_while_its_group_stays_swapped(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("skin-element-back");
+        let (view, cx) = two_cursors(&osu, cx);
+        let group = Target::Group(Group::Cursor);
+        take(&view, group, 1, cx);
+        assert_eq!(value(&view, target("cursor"), cx), "b");
+
+        take(&view, target("cursor"), 0, cx);
+
+        assert_eq!(value(&view, target("cursor"), cx), "Same as base");
+        assert_eq!(value(&view, target("cursortrail"), cx), "b");
+        assert_eq!(value(&view, group, cx), "b, 1 element changed");
+
+        view.update(cx, |view, cx| view.back_to_base(group, cx));
+        assert_eq!(value(&view, group, cx), "Same as base");
+        view.read_with(cx, |view, _| assert!(view.swaps.is_empty()));
+    }
+
+    #[gpui_kit::test]
+    fn choosing_the_group_keeps_the_element_chosen_in_it(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("skin-element-wins");
+        let (view, cx) = two_cursors(&osu, cx);
+        take(&view, target("cursor"), 1, cx);
+        take(&view, Target::Group(Group::Cursor), 0, cx);
+        assert_eq!(value(&view, target("cursor"), cx), "b");
+
+        view.update(cx, |view, cx| view.back_to_base(target("cursor"), cx));
+        assert_eq!(value(&view, target("cursor"), cx), "Same as base");
+        view.read_with(cx, |view, _| assert!(view.swaps.is_empty()));
     }
 
     #[gpui_kit::test]

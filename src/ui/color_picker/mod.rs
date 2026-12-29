@@ -19,6 +19,8 @@ mod hsl_tab;
 mod number_field;
 mod oklch_tab;
 mod picker_color;
+#[cfg(test)]
+mod tests;
 
 use channel::{Channel, BAR_STOPS};
 use controls::Control;
@@ -118,6 +120,23 @@ impl ColorPicker {
         self.suggestions = suggestions;
         self.color = PickerColor::new(color.unwrap_or(NO_COLOR));
         self.last_emitted = color;
+        self.refresh(None, window, cx);
+    }
+
+    #[cfg(test)]
+    pub fn hex_text(&self, cx: &App) -> String {
+        self.inputs[Field::Hex.index()].read(cx).value().to_string()
+    }
+
+    /// Follows a change made elsewhere, without telling about it. The same
+    /// color is left alone, as it may say more than its bytes do: the hue of
+    /// a grey, or an OKLCH outside sRGB.
+    pub fn sync(&mut self, rgb: Rgb, window: &mut Window, cx: &mut Context<Self>) {
+        if self.color.rgb() == rgb {
+            return;
+        }
+        self.color.set_rgb(rgb);
+        self.last_emitted = Some(rgb);
         self.refresh(None, window, cx);
     }
 

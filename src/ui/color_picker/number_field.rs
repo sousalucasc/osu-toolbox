@@ -37,7 +37,7 @@ impl Field {
         })
     }
 
-    fn index(self) -> usize {
+    pub(super) fn index(self) -> usize {
         match self {
             Field::Number(channel) => channel as usize,
             Field::Hex => Channel::ALL.len(),
@@ -62,7 +62,12 @@ impl Field {
     }
 }
 
-struct DraggedNumber(Channel);
+/// Names its picker, or a drag in one would edit every other one on screen.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DraggedNumber {
+    picker: EntityId,
+    channel: Channel,
+}
 
 impl ColorPicker {
     pub(super) fn write_field(&self, field: Field, window: &mut Window, cx: &mut Context<Self>) {
@@ -137,6 +142,10 @@ impl ColorPicker {
     }
 
     pub(super) fn render_number(&self, channel: Channel, cx: &mut Context<Self>) -> Stateful<Div> {
+        let dragged = DraggedNumber {
+            picker: cx.entity_id(),
+            channel,
+        };
         self.render_text_field(Field::Number(channel))
             .cursor_col_resize()
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
@@ -159,10 +168,10 @@ impl ColorPicker {
                         Some((event.position.x, channel.value_in(&this.color)));
                 }),
             )
-            .on_drag(DraggedNumber(channel), |_, _, _, cx| cx.new(|_| NoPreview))
+            .on_drag(dragged, |_, _, _, cx| cx.new(|_| NoPreview))
             .on_drag_move(cx.listener(
                 move |this, event: &DragMoveEvent<DraggedNumber>, window, cx| {
-                    if event.drag(cx).0 == channel {
+                    if *event.drag(cx) == dragged {
                         this.drag_number(channel, &event.event, window, cx)
                     }
                 },
@@ -183,5 +192,18 @@ impl ColorPicker {
         let steps = (f32::from(pointer.position.x - from) / PIXELS_PER_STEP).trunc();
         let value = start + steps * times * channel.step();
         self.edit(None, window, cx, |color| channel.set(color, value));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: it would replace #[test] with GPUI's own.
+    use super::Field;
+
+    #[test]
+    fn fields_are_listed_in_the_order_of_their_numbers() {
+        for (place, field) in Field::all().into_iter().enumerate() {
+            assert_eq!(field.index(), place, "{field:?}");
+        }
     }
 }

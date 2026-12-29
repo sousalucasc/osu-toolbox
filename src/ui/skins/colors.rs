@@ -234,6 +234,21 @@ impl SkinsView {
         cx.notify();
     }
 
+    /// Keeps the open picker on its swatch's color when something else
+    /// changes it, such as a reload of the skins.
+    pub(super) fn sync_open_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let colors = self.mix.colors();
+        let color = self
+            .swatches
+            .open_swatch
+            .and_then(|swatch| swatch.value_in(colors));
+        if let Some(color) = color {
+            self.swatches
+                .picker
+                .update(cx, |picker, cx| picker.sync(color, window, cx));
+        }
+    }
+
     /// Only if this swatch is still the open one: a press on another swatch
     /// closes this one after that one opened.
     fn close_picker(&mut self, swatch: Swatch, cx: &mut Context<Self>) {

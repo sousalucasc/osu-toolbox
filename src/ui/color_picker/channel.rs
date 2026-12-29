@@ -181,4 +181,11 @@ mod tests {
             assert_eq!(channel.value_in(&color), 0.0, "{channel:?}");
         }
     }
+
+    #[test]
+    fn channels_are_listed_in_the_order_of_their_numbers() {
+        for (place, channel) in Channel::ALL.into_iter().enumerate() {
+            assert_eq!(channel as usize, place, "{channel:?}");
+        }
+    }
 }

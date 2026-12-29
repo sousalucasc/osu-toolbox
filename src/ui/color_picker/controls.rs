@@ -39,7 +39,7 @@ pub(super) enum Control {
 impl Control {
     pub const COUNT: usize = 3 + Channel::ALL.len();
 
-    fn index(self) -> usize {
+    pub(super) fn index(self) -> usize {
         match self {
             Control::Square => 0,
             Control::Triangle => 1,
@@ -67,7 +67,12 @@ impl Control {
     }
 }
 
-struct DraggedControl(Control);
+/// Names its picker, or a drag in one would edit every other one on screen.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DraggedControl {
+    picker: EntityId,
+    control: Control,
+}
 
 /// A ring of white with the color inside, centered on a place from 0 to 1.
 pub(super) fn thumb(x: f32, y: f32, color: Hsla) -> Div {
@@ -95,6 +100,10 @@ impl ColorPicker {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let index = control.index();
+        let dragged = DraggedControl {
+            picker: cx.entity_id(),
+            control,
+        };
         let painted = self.bounds[index].clone();
         let measure = canvas(move |bounds, _, _| painted.set(bounds), |_, _, _, _| {})
             .absolute()
@@ -113,10 +122,10 @@ impl ColorPicker {
                     this.pick_at(control, event.position, window, cx)
                 }),
             )
-            .on_drag(DraggedControl(control), |_, _, _, cx| cx.new(|_| NoPreview))
+            .on_drag(dragged, |_, _, _, cx| cx.new(|_| NoPreview))
             .on_drag_move(cx.listener(
                 move |this, event: &DragMoveEvent<DraggedControl>, window, cx| {
-                    if event.drag(cx).0 == control {
+                    if *event.drag(cx) == dragged {
                         this.pick_at(control, event.event.position, window, cx)
                     }
                 },

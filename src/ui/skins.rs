@@ -571,6 +571,8 @@ impl SkinsView {
             .debug_selector(move || format!("open-{label}"))
             .ghost()
             .small()
+            // Right and Left on the row do the same, without 13 more stops.
+            .tab_stop(false)
             .icon(icon(icon_name))
             .accessibility_label(format!("{action} of {label}"))
             .tooltip(action)
@@ -1308,7 +1310,7 @@ mod tests {
         let row_is_focused = |cx: &mut VisualTestContext| {
             cx.update(|window, cx| view.read(cx).group_focus[0].is_focused(window))
         };
-        for _ in 0..40 {
+        for _ in 0..20 {
             if !row_is_focused(cx) {
                 cx.simulate_keystrokes("tab");
             }

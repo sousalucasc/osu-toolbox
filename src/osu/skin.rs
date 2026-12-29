@@ -55,7 +55,8 @@ impl Skin {
             .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
             .unwrap_or_default();
         let prefix = |key: &str, default: &str| {
-            ini_get(&ini, key).map_or_else(|| default.to_owned(), |v| v.replace('\\', "/"))
+            let chosen = ini_get(&ini, key).map(|v| v.replace('\\', "/").to_lowercase());
+            chosen.unwrap_or_else(|| default.to_owned())
         };
         let mut skin = Self {
             name,
@@ -221,7 +222,7 @@ impl<'a> Choices<'a> {
         let mut taken: Vec<(String, &Path)> = fonts()
             .filter(|(id, _)| self.source(*id).is_none())
             .map(|(_, font)| {
-                let prefix = self.base.fonts().prefix(font).to_lowercase();
+                let prefix = self.base.fonts().prefix(font).to_owned();
                 (prefix, self.base.dir.as_path())
             })
             .collect();
@@ -230,7 +231,7 @@ impl<'a> Choices<'a> {
             let Some(skin) = self.source(id) else {
                 continue;
             };
-            let prefix = skin.fonts().prefix(font).to_lowercase();
+            let prefix = skin.fonts().prefix(font).to_owned();
             let clashes = taken
                 .iter()
                 .any(|(used, dir)| *used == prefix && *dir != skin.dir);
@@ -733,8 +734,7 @@ mod tests {
     }
 
     fn element_of_font(font: Font) -> Target {
-        let mut all = ElementId::all();
-        Target::Element(all.find(|id| id.element().font() == Some(font)).unwrap())
+        Target::Element(ElementId::of_font(font))
     }
 
     #[test]

@@ -176,7 +176,7 @@ use Group::{
 
 /// Grouped as [`Group::ALL`]. A file goes to the first element that claims it,
 /// so the catch-all of a group comes after the names it must not take.
-static ELEMENTS: &[Element] = &[
+const ELEMENTS: &[Element] = &[
     named(Cursor, "Cursor", &["cursor", "cursor-ripple"]).with_keys(&[
         "CursorCentre",
         "CursorExpand",
@@ -345,6 +345,10 @@ impl ElementId {
         (0..ELEMENTS.len()).map(ElementId)
     }
 
+    pub fn of_font(font: Font) -> ElementId {
+        font_place(font)
+    }
+
     /// The image element that claims a file of this name, such as `sliderb`.
     pub fn named(stem: &str) -> Option<ElementId> {
         ElementId::all().find(|id| id.element().stems.claims_image(stem))
@@ -367,30 +371,60 @@ pub fn count() -> usize {
 
 /// The elements a file belongs to. A file of none always comes from the base
 /// skin. Only fonts with the same prefix share a file.
-pub fn owners<'a>(file: &str, fonts: Fonts<'a>) -> impl Iterator<Item = ElementId> + 'a {
+///
+/// It runs for every file of every skin, so it does not allocate a list.
+pub fn owners(file: &str, fonts: Fonts) -> impl Iterator<Item = ElementId> {
     let lower = file.to_lowercase();
     let (stem, extension) = lower.rsplit_once('.').unwrap_or((&lower, ""));
     let stem = stem.strip_suffix("@2x").unwrap_or(stem);
     let is_sound = matches!(extension, "wav" | "ogg" | "mp3");
     let is_image = matches!(extension, "png" | "jpg" | "jpeg");
 
-    let by_font = ElementId::all().filter(|id| {
-        let prefix = id.element().font().map(|font| fonts.prefix(font));
-        is_image && prefix.is_some_and(|prefix| is_of_font(stem, prefix))
+    let by_font = FONT_PLACES.map(|(font, id)| {
+        let is_of_it = is_image && is_of_font(stem, fonts.prefix(font));
+        is_of_it.then_some(id)
     });
-    let mut found: Vec<ElementId> = by_font.collect();
-    if found.is_empty() {
-        found.extend(ElementId::all().find(|id| {
-            let stems = id.element().stems;
-            is_sound && stems.claims_sound(stem) || is_image && stems.claims_image(stem)
-        }));
+    let by_name = if by_font.iter().any(Option::is_some) {
+        None
+    } else if is_sound {
+        first_element(|stems| stems.claims_sound(stem))
+    } else if is_image {
+        first_element(|stems| stems.claims_image(stem))
+    } else {
+        None
+    };
+    by_font.into_iter().chain([by_name]).flatten()
+}
+
+fn first_element(claims: impl Fn(&Stems) -> bool) -> Option<ElementId> {
+    ELEMENTS
+        .iter()
+        .position(|e| claims(&e.stems))
+        .map(ElementId)
+}
+
+/// Where each font is in the table.
+const FONT_PLACES: [(Font, ElementId); 3] = [
+    (Font::Circle, font_place(Font::Circle)),
+    (Font::Score, font_place(Font::Score)),
+    (Font::Combo, font_place(Font::Combo)),
+];
+
+const fn font_place(wanted: Font) -> ElementId {
+    let mut place = 0;
+    loop {
+        if let Stems::Font(font) = ELEMENTS[place].stems {
+            if font as u8 == wanted as u8 {
+                return ElementId(place);
+            }
+        }
+        place += 1;
     }
-    found.into_iter()
 }
 
 fn is_of_font(stem: &str, prefix: &str) -> bool {
-    stem.strip_prefix(&prefix.to_lowercase())
-        .is_some_and(|rest| rest.starts_with('-'))
+    let (stem, prefix) = (stem.as_bytes(), prefix.as_bytes());
+    stem.get(prefix.len()) == Some(&b'-') && stem[..prefix.len()].eq_ignore_ascii_case(prefix)
 }
 
 #[cfg(test)]

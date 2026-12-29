@@ -56,9 +56,7 @@ impl Sources {
 
     /// The skin that gives this font.
     pub fn font(&self, font: Font) -> &Arc<Skin> {
-        let mut all = ElementId::all();
-        let id = all.find(|id| id.element().font() == Some(font));
-        id.map_or(&self.base, |id| &self.elements[id.index()])
+        &self.elements[ElementId::of_font(font).index()]
     }
 
     /// The skins of the hitsounds and of the combo break.

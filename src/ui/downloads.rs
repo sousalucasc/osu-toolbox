@@ -75,7 +75,9 @@ impl Found {
             .collect();
         let mut missing_on_no_server = HashSet::new();
         if progress.done && !progress.running {
-            let nowhere = missing.iter().filter(|md5| progress.absent.contains(**md5));
+            let nowhere = missing
+                .iter()
+                .filter(|md5| progress.not_in_index.contains(**md5));
             missing_on_no_server = nowhere.map(|md5| (*md5).clone()).collect();
         }
         Self {
@@ -165,22 +167,18 @@ impl DownloadsView {
         self.found = Found::new(self.finder.progress(), library);
     }
 
-    fn ask_to_remove_nobody_has(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let doomed = self.found.missing_on_no_server.clone();
-        if doomed.is_empty() {
+    fn ask_to_remove_missing_on_no_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let md5s = self.found.missing_on_no_server.clone();
+        if md5s.is_empty() {
             return;
         }
-        let subject = if doomed.len() == 1 {
-            "It is"
-        } else {
-            "They are"
-        };
+        let subject = if md5s.len() == 1 { "It is" } else { "They are" };
         let view = cx.entity();
         let request = Request {
             question: Question {
                 title: format!(
                     "Remove {} from every collection?",
-                    count(doomed.len(), "beatmap", "beatmaps")
+                    count(md5s.len(), "beatmap", "beatmaps")
                 ),
                 message: format!("{subject} not on any server. You can undo this."),
                 rows: Vec::new(),
@@ -188,9 +186,7 @@ impl DownloadsView {
             },
             extra: None,
             run: Box::new(move |_, _, cx| {
-                view.update(cx, |this, cx| {
-                    this.remove_from_every_collection(&doomed, cx)
-                });
+                view.update(cx, |this, cx| this.remove_from_every_collection(&md5s, cx));
             }),
         };
         confirm::ask(request, window, cx);
@@ -501,19 +497,19 @@ impl DownloadsView {
             n => format!("{} available", count(n, "set", "sets")),
         };
         let action = self.render_finder_action(cx);
-        let nobody_has = self.found.missing_on_no_server.len();
-        let remove = (nobody_has > 0).then(|| {
-            Button::new("remove-nobody-has")
-                .debug_selector(|| "remove-nobody-has".into())
+        let missing_on_no_server = self.found.missing_on_no_server.len();
+        let remove = (missing_on_no_server > 0).then(|| {
+            Button::new("remove-missing-on-no-server")
+                .debug_selector(|| "remove-missing-on-no-server".into())
                 .outline()
                 .small()
                 .label(format!(
                     "Remove {} not on any server",
-                    thousands(nobody_has)
+                    thousands(missing_on_no_server)
                 ))
-                .on_click(
-                    cx.listener(|this, _, window, cx| this.ask_to_remove_nobody_has(window, cx)),
-                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.ask_to_remove_missing_on_no_server(window, cx)
+                }))
         });
         let actions = h_flex()
             .ml_auto()
@@ -998,7 +994,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn what_no_server_has_is_removed_from_every_collection_after_asking(cx: &mut TestAppContext) {
-        let osu = FakeOsu::new("nobody-has");
+        let osu = FakeOsu::new("on-no-server");
         let (view, store, cx) = searched(&osu, cx);
         let before = osu.saved();
         view.read_with(cx, |view, _| {
@@ -1008,7 +1004,10 @@ mod tests {
             );
         });
 
-        let remove = cx.debug_bounds("remove-nobody-has").unwrap().center();
+        let remove = cx
+            .debug_bounds("remove-missing-on-no-server")
+            .unwrap()
+            .center();
         cx.simulate_click(remove, Modifiers::default());
         cx.run_until_parked();
         assert_eq!(osu.saved(), before, "it asks first");
@@ -1019,7 +1018,7 @@ mod tests {
         cx.run_until_parked();
         assert!(osu.saved()[0].1.is_empty());
         assert_eq!(osu.saved()[1].1, ["cc"]);
-        assert!(cx.debug_bounds("remove-nobody-has").is_none());
+        assert!(cx.debug_bounds("remove-missing-on-no-server").is_none());
 
         store.update(cx, |store, cx| store.undo(cx));
         assert_eq!(osu.saved(), before);
@@ -1059,7 +1058,7 @@ mod tests {
 
         let panel = cx.debug_bounds("split-left").unwrap();
         assert_eq!(panel.size.width, px(360.));
-        for action in ["remove-nobody-has", "finder-action"] {
+        for action in ["remove-missing-on-no-server", "finder-action"] {
             let button = cx.debug_bounds(action).unwrap();
             assert!(button.left() >= panel.left(), "{action} {button:?}");
             assert!(button.right() <= panel.right(), "{action} {button:?}");
@@ -1120,7 +1119,7 @@ mod tests {
         });
         println!("draw Downloads: median {:?}", median(draws.collect()));
         let badges = (0..51).map(|_| {
-            view.read_with(cx, |view, cx| {
+            view.read_with(cx, |view, _| {
                 let start = std::time::Instant::now();
                 assert_eq!(std::hint::black_box(view.badge()), 5_000);
                 start.elapsed()

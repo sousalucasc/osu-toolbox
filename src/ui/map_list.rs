@@ -167,18 +167,18 @@ fn without_folders(rows: &mut Vec<usize>, folders: &HashSet<&str>, library: &Lib
 
 /// What a row shows.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum Item {
+enum RowItem {
     /// A position in `Library::maps`.
     Installed(usize),
     /// The hash of a beatmap that is in a collection but not on this PC.
     Unknown(Rc<str>),
 }
 
-impl Item {
-    fn installed(&self) -> Option<usize> {
+impl RowItem {
+    fn installed_ix(&self) -> Option<usize> {
         match self {
-            Item::Installed(ix) => Some(*ix),
-            Item::Unknown(_) => None,
+            RowItem::Installed(ix) => Some(*ix),
+            RowItem::Unknown(_) => None,
         }
     }
 }
@@ -239,13 +239,13 @@ pub struct MapList {
     width: f32,
     /// The visible beatmaps, already filtered and sorted. The ones that are
     /// not installed come last.
-    rows: Vec<Item>,
-    marked: HashSet<Item>,
+    rows: Vec<RowItem>,
+    marked: HashSet<RowItem>,
     /// Row of the last beatmap selected, and where a range starts.
     cursor: Option<usize>,
     anchor: usize,
     /// How selected each beatmap looks, from 0 to 1.
-    glow: HashMap<Item, Tween>,
+    glow: HashMap<RowItem, Tween>,
     appear: Tween,
     scroll: UniformListScrollHandle,
     menu: Option<MenuItems>,
@@ -371,11 +371,11 @@ impl MapList {
         let missing = missing
             .into_iter()
             .filter(|md5| md5.starts_with(&hash_start));
-        let installed = installed.into_iter().map(Item::Installed);
-        let unknown = missing.map(|md5| Item::Unknown(md5.into()));
-        let rows: Vec<Item> = installed.chain(unknown).collect();
+        let installed = installed.into_iter().map(RowItem::Installed);
+        let unknown = missing.map(|md5| RowItem::Unknown(md5.into()));
+        let rows: Vec<RowItem> = installed.chain(unknown).collect();
         // What can't be seen must not be changed by mistake later.
-        let visible: HashSet<&Item> = rows.iter().collect();
+        let visible: HashSet<&RowItem> = rows.iter().collect();
         let before = self.marked.len();
         self.marked.retain(|item| visible.contains(item));
         self.cursor = current.and_then(|item| rows.iter().position(|row| *row == item));
@@ -440,19 +440,19 @@ impl MapList {
     /// The selected installed beatmaps, in the order they are shown.
     pub fn selected(&self) -> Vec<usize> {
         let marked = self.marked_rows();
-        marked.filter_map(Item::installed).collect()
+        marked.filter_map(RowItem::installed_ix).collect()
     }
 
     /// The hashes of the selected beatmaps that are not installed.
     pub fn selected_unknown(&self) -> Vec<String> {
-        let hash = |item: &Item| match item {
-            Item::Installed(_) => None,
-            Item::Unknown(md5) => Some(md5.to_string()),
+        let hash = |item: &RowItem| match item {
+            RowItem::Installed(_) => None,
+            RowItem::Unknown(md5) => Some(md5.to_string()),
         };
         self.marked_rows().filter_map(hash).collect()
     }
 
-    fn marked_rows(&self) -> impl Iterator<Item = &Item> {
+    fn marked_rows(&self) -> impl Iterator<Item = &RowItem> {
         self.rows.iter().filter(|item| self.marked.contains(item))
     }
 
@@ -462,7 +462,7 @@ impl MapList {
         selected.map(|ix| library.maps[ix].md5.clone()).collect()
     }
 
-    fn set_marked(&mut self, marked: HashSet<Item>, cx: &mut Context<Self>) {
+    fn set_marked(&mut self, marked: HashSet<RowItem>, cx: &mut Context<Self>) {
         if marked == self.marked {
             return;
         }
@@ -548,7 +548,7 @@ impl MapList {
     /// the list.
     pub fn reveal(&mut self, md5: &str, cx: &mut Context<Self>) {
         let map = self.library(cx).map(md5);
-        let item = map.map(Item::Installed);
+        let item = map.map(RowItem::Installed);
         let row = item.and_then(|item| self.rows.iter().position(|row| *row == item));
         if let Some(row) = row {
             self.click(row, Modifiers::default(), cx);
@@ -616,8 +616,8 @@ impl MapList {
 
     fn render_row(&self, row: usize, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let content = match &self.rows[row] {
-            Item::Installed(ix) => self.render_installed(row, *ix, window, cx),
-            Item::Unknown(md5) => self.render_unknown(row, md5, window, cx),
+            RowItem::Installed(ix) => self.render_installed(row, *ix, window, cx),
+            RowItem::Unknown(md5) => self.render_unknown(row, md5, window, cx),
         };
         let content = match self.menu.clone() {
             Some(menu) => content
@@ -676,7 +676,7 @@ impl MapList {
                 let opens = this
                     .rows
                     .get(row)
-                    .is_some_and(|item| item.installed().is_some());
+                    .is_some_and(|item| item.installed_ix().is_some());
                 if event.click_count() == 2 && opens {
                     cx.emit(MapListEvent::Opened);
                 }
@@ -762,7 +762,7 @@ impl MapList {
             .when(self.multiple, |el| {
                 el.on_drag(DraggedMaps, move |_, grabbed, _, cx| {
                     let text = dragged.update(cx, |list, cx| {
-                        if !list.marked.contains(&Item::Installed(ix)) {
+                        if !list.marked.contains(&RowItem::Installed(ix)) {
                             list.click(row, Modifiers::default(), cx);
                         }
                         count(list.selected().len(), "beatmap", "beatmaps")
@@ -950,7 +950,7 @@ mod tests {
         px, size, App, AppContext, Entity, Modifiers, TestAppContext, VisualTestContext,
     };
 
-    use super::{columns_that_fit, header_label, Art, Column, Item, MapList, Scope};
+    use super::{columns_that_fit, header_label, Art, Column, MapList, RowItem, Scope};
     use crate::osu::collection_db::Collection;
     use crate::osu::osu_db::Beatmap;
     use crate::store::tests::FakeOsu;
@@ -1059,7 +1059,7 @@ mod tests {
         let list = list_of(&osu, maps, cx);
         list.update(cx, |list, cx| {
             let shown = |list: &MapList| {
-                let mut rows: Vec<_> = list.rows.iter().filter_map(Item::installed).collect();
+                let mut rows: Vec<_> = list.rows.iter().filter_map(RowItem::installed_ix).collect();
                 rows.sort();
                 rows
             };
@@ -1120,9 +1120,9 @@ mod tests {
     /// The hash of every row, with a `?` before the ones not installed.
     fn shown_hashes(list: &MapList, cx: &App) -> Vec<String> {
         let library = list.library(cx);
-        let hash = |item: &Item| match item {
-            Item::Installed(ix) => library.maps[*ix].md5.clone(),
-            Item::Unknown(md5) => format!("?{md5}"),
+        let hash = |item: &RowItem| match item {
+            RowItem::Installed(ix) => library.maps[*ix].md5.clone(),
+            RowItem::Unknown(md5) => format!("?{md5}"),
         };
         list.rows.iter().map(hash).collect()
     }

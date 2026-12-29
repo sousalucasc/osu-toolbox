@@ -22,7 +22,7 @@ pub struct Progress {
     pub sets: HashMap<String, i32>,
     /// The ones that were looked up and are not in the index. A beatmap that
     /// joined a collection after the search is in neither.
-    pub absent: HashSet<String>,
+    pub not_in_index: HashSet<String>,
 }
 
 #[derive(Clone)]
@@ -71,7 +71,7 @@ impl Finder {
                 p.error = None;
                 match result {
                     Ok(sets) => {
-                        p.absent = md5s
+                        p.not_in_index = md5s
                             .into_iter()
                             .filter(|md5| !sets.contains_key(md5))
                             .collect();

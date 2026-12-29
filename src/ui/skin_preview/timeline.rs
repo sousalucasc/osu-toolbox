@@ -4,6 +4,7 @@
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{h_flex, ActiveTheme, Sizable};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::playback::SKIP;
@@ -101,7 +102,13 @@ impl SkinPreview {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let paused = self.playback.is_paused();
-        let time = time_text(self.playback.play.now, self.playback.map());
+        let live = self.is_timeline_live(window);
+        // Still, the time would be out of date: only the length shows.
+        let time = if live {
+            time_text(self.playback.play.now, self.playback.map())
+        } else {
+            clock_text(self.playback.map().end)
+        };
         h_flex()
             .w_full()
             .min_w_0()
@@ -180,17 +187,20 @@ impl SkinPreview {
             }))
             .child(rail().right_0().bg(white().opacity(0.18)))
             .children(markers)
-            .child(rail().w(played).bg(white().opacity(0.85)))
-            .child(
-                div()
-                    .absolute()
-                    .left(played)
-                    .ml(px(-KNOB / 2.0))
-                    .top(px((TRACK_HEIGHT - KNOB) / 2.0))
-                    .size(px(KNOB))
-                    .rounded_full()
-                    .bg(white()),
-            )
+            .when(self.is_timeline_live(window), |track| {
+                track
+                    .child(rail().w(played).bg(white().opacity(0.85)))
+                    .child(
+                        div()
+                            .absolute()
+                            .left(played)
+                            .ml(px(-KNOB / 2.0))
+                            .top(px((TRACK_HEIGHT - KNOB) / 2.0))
+                            .size(px(KNOB))
+                            .rounded_full()
+                            .bg(white()),
+                    )
+            })
             .child(
                 canvas(move |bounds, _, _| place.set(bounds), |_, _, _, _| {})
                     .absolute()

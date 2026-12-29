@@ -103,6 +103,9 @@ pub struct SkinPreview {
     drawn_screen: Screen,
     fade: Option<Fade>,
 
+    /// The pointer is over the picture, which shows the scene switcher and
+    /// the moving parts of the timeline.
+    hovering_stage: bool,
     timeline_focus: FocusHandle,
     /// Where the timeline's bar is in the window.
     timeline_place: Rc<Cell<Bounds<Pixels>>>,
@@ -160,6 +163,7 @@ impl SkinPreview {
             key_overlay: false,
             drawn_screen: Screen::Gameplay,
             fade: None,
+            hovering_stage: false,
             timeline_focus: cx.focus_handle().tab_stop(true),
             timeline_place: Rc::default(),
             dragging_timeline: false,
@@ -769,10 +773,19 @@ impl SkinPreview {
         (seconds, (share * width).round() as i32)
     }
 
+    /// Whether the timeline shows the time and the playhead: only while it
+    /// is being used, as moving them redraws the whole window.
+    fn is_timeline_live(&self, window: &Window) -> bool {
+        self.hovering_stage || self.dragging_timeline || self.timeline_focus.is_focused(window)
+    }
+
     /// Draws the controls again if the time or the playhead moved, at most
     /// every [`TIMELINE_REFRESH`]: the picture itself is drawn without them.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    fn refresh_timeline(&mut self, cx: &mut Context<Self>) {
+    fn refresh_timeline(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !self.is_timeline_live(window) {
+            return;
+        }
         let (drawn, when) = self.timeline_drawn;
         if self.timeline_now() != drawn && when.elapsed() >= TIMELINE_REFRESH {
             cx.notify();
@@ -829,6 +842,10 @@ impl SkinPreview {
                 MouseButton::Right,
                 cx.listener(|this, _, _, _| this.press("right button".into())),
             )
+            .on_hover(cx.listener(|this, hovering: &bool, _, cx| {
+                this.hovering_stage = *hovering;
+                cx.notify();
+            }))
             .children(self.shown.clone().map(|image| {
                 img(image)
                     .absolute()
@@ -1153,7 +1170,12 @@ mod tests {
 
     #[gpui_kit::test]
     fn the_stage_controls_fit_inside_the_stage_at_the_narrowest(cx: &mut TestAppContext) {
-        let (_, cx) = narrow_preview(cx);
+        let (preview, cx) = narrow_preview(cx);
+        preview.update(cx, |preview, cx| {
+            preview.hovering_stage = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
         let stage = cx.debug_bounds("skin-picture").unwrap();
         let switcher = cx.debug_bounds("scene-switcher").unwrap();
         let bottom = cx.debug_bounds("stage-bottom").unwrap();

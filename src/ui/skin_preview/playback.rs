@@ -382,6 +382,29 @@ pub(super) mod tests {
     }
 
     #[test]
+    #[ignore = "measures: GAMEPLAY_MAP=<.osu> cargo test --release seek_time -- --ignored"]
+    fn seek_time_on_a_real_map() {
+        let Some(path) = std::env::var_os("GAMEPLAY_MAP") else {
+            return;
+        };
+        let started = Instant::now();
+        let loaded = Arc::new(LoadedMap::load(std::path::Path::new(&path)).unwrap());
+        println!("load {:.1} ms", started.elapsed().as_secs_f64() * 1000.0);
+        let mut playback = Playback::new(loaded, None);
+        let (start, end) = (playback.map().start, playback.map().end);
+        let seeks = 50;
+        let mut slowest: f64 = 0.0;
+        let started = Instant::now();
+        for n in 0..seeks {
+            let begun = Instant::now();
+            playback.seek(start + (end - start) * f64::from(n) / f64::from(seeks));
+            slowest = slowest.max(begun.elapsed().as_secs_f64() * 1000.0);
+        }
+        let each = started.elapsed().as_secs_f64() * 1000.0 / f64::from(seeks);
+        println!("seek {each:.2} ms each, {slowest:.2} ms at worst");
+    }
+
+    #[test]
     fn a_countdown_and_a_long_break_show_both() {
         let demo = crate::preview::map::PlayMap::demo();
         let no_countdown = parse_fixture(&ALL_KINDS.replace("Countdown: 2", "Countdown: 0"));

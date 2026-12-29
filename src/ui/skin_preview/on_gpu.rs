@@ -163,7 +163,7 @@ fn ask_for_frame(view: WeakEntity<SkinPreview>, on_screen: WeakEntity<()>, windo
             let working = painter.is_some_and(|p| !p.is_lost());
             if on_screen.upgrade().is_some() && window.is_window_active() && working {
                 preview.draw_on_gpu(window);
-                preview.refresh_timeline(cx);
+                preview.refresh_timeline(window, cx);
                 ask_for_frame(cx.weak_entity(), on_screen, window);
             } else {
                 preview.gpu.next_frame_requested = false;

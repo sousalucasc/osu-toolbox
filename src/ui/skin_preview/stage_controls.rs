@@ -1,9 +1,10 @@
 //! What sits over the picture: the scene switcher at the top-left, and at the
 //! bottom the map's name, "Pick another map", the timeline and Before/After.
 
-use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants};
+use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{h_flex, v_flex, Selectable, Sizable};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::map_picker::{MapPicked, MapPicker};
@@ -30,6 +31,16 @@ const SCENES: [(&str, ScenePick); 4] = [
 /// any picture.
 const SCRIM: f32 = 0.7;
 
+/// One choice of a segmented control: filled when it is the one chosen.
+fn segment(id: impl Into<ElementId>, label: &'static str, chosen: bool) -> Button {
+    let button = Button::new(id).xsmall().label(label).selected(chosen);
+    if chosen {
+        button.primary()
+    } else {
+        button.ghost()
+    }
+}
+
 /// Keeps a click on the controls from reaching the picture, where it would
 /// start "Play it yourself".
 fn keep_clicks(element: Div) -> Div {
@@ -48,7 +59,11 @@ impl SkinPreview {
             .inset_0()
             .p_2()
             .justify_between()
-            .child(h_flex().child(keep_clicks(div()).child(self.render_scene_switcher(cx))))
+            // Only while the pointer is over the stage, as it covers the
+            // health bar.
+            .child(h_flex().when(self.hovering_stage, |row| {
+                row.child(keep_clicks(div()).child(self.render_scene_switcher(cx)))
+            }))
             .child(
                 keep_clicks(v_flex())
                     .debug_selector(|| "stage-bottom".into())
@@ -76,20 +91,20 @@ impl SkinPreview {
     fn render_scene_switcher(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let buttons = SCENES.iter().enumerate().map(|(ix, (label, pick))| {
             let pick = *pick;
-            Button::new(("scene", ix))
-                .xsmall()
-                .label(*label)
-                .selected(self.scene_pick == pick)
-                .on_click(cx.listener(move |this, _, _, cx| {
+            segment(("scene", ix), label, self.scene_pick == pick).on_click(cx.listener(
+                move |this, _, _, cx| {
                     this.scene_pick = pick;
                     cx.notify();
-                }))
+                },
+            ))
         });
-        div()
+        h_flex()
             .debug_selector(|| "scene-switcher".into())
+            .p_0p5()
+            .gap_0p5()
             .rounded(px(6.0))
             .bg(black().opacity(SCRIM))
-            .child(ButtonGroup::new("scenes").outline().children(buttons))
+            .children(buttons)
     }
 
     fn render_map_line(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -152,10 +167,7 @@ impl SkinPreview {
 
     fn render_before_after(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let choice = |id: &'static str, label: &'static str, before: bool| {
-            Button::new(id)
-                .xsmall()
-                .label(label)
-                .selected(self.showing_before == before)
+            segment(id, label, self.showing_before == before)
                 .tooltip(if before {
                     "The base skin alone"
                 } else {
@@ -163,14 +175,11 @@ impl SkinPreview {
                 })
                 .on_click(cx.listener(move |this, _, _, cx| this.show_before(before, cx)))
         };
-        div()
+        h_flex()
             .debug_selector(|| "before-after".into())
             .flex_shrink_0()
-            .child(
-                ButtonGroup::new("before-after")
-                    .outline()
-                    .child(choice("before", "Before", true))
-                    .child(choice("after", "After", false)),
-            )
+            .gap_0p5()
+            .child(choice("before", "Before", true))
+            .child(choice("after", "After", false))
     }
 }

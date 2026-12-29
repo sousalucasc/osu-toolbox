@@ -13,8 +13,8 @@ use super::{back_button, SkinsView, SAME_AS_BASE};
 use crate::osu::skin::color::{Color, ColorChoices, Colors, Rgb, DEFAULT_COMBO, MAX_COMBO};
 use crate::osu::skin::color_space::format_hex;
 use crate::osu::skin::Skin;
-use crate::ui::color_picker::{hsla_of, ColorPicker, PickerEvent};
-use crate::ui::{clipped, count, icon};
+use crate::ui::color_picker::{ColorPicker, PickerEvent};
+use crate::ui::{clipped, count, hsla_of, icon};
 
 /// One square that opens a color picker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,8 +90,8 @@ fn colors_in_use(colors: &Colors) -> Vec<Rgb> {
 /// The picker the swatches share, and which of them has it open.
 pub(super) struct Swatches {
     pub picker: Entity<ColorPicker>,
-    picking: Option<Swatch>,
-    focus: Vec<FocusHandle>,
+    open_swatch: Option<Swatch>,
+    focus_handles: Vec<FocusHandle>,
     _subscription: Subscription,
 }
 
@@ -101,19 +101,17 @@ impl Swatches {
         let picked = |this: &mut SkinsView,
                       _: Entity<ColorPicker>,
                       event: &PickerEvent,
-                      cx: &mut Context<SkinsView>| match event {
-            PickerEvent::Changed(rgb) => {
-                if let Some(swatch) = this.swatches.picking {
-                    this.set_color(swatch, *rgb, cx);
-                }
+                      cx: &mut Context<SkinsView>| {
+            let PickerEvent::Changed(rgb) = event;
+            if let Some(swatch) = this.swatches.open_swatch {
+                this.set_color(swatch, *rgb, cx);
             }
-            PickerEvent::Closed => this.close_any_picker(cx),
         };
         let subscription = cx.subscribe(&picker, picked);
         Self {
             picker,
-            picking: None,
-            focus: Swatch::all()
+            open_swatch: None,
+            focus_handles: Swatch::all()
                 .map(|_| cx.focus_handle().tab_stop(true))
                 .collect(),
             _subscription: subscription,
@@ -121,7 +119,7 @@ impl Swatches {
     }
 
     pub fn focus_of(&self, swatch: Swatch) -> &FocusHandle {
-        &self.focus[swatch.index()]
+        &self.focus_handles[swatch.index()]
     }
 }
 
@@ -169,6 +167,30 @@ impl RenderOnce for SwatchSquare {
     }
 }
 
+/// The picker under the name of its swatch and a button to close it.
+fn picker_with_header(swatch: Swatch, view: Entity<SkinsView>, picker: Entity<ColorPicker>) -> Div {
+    let close = Button::new("picker-close")
+        .debug_selector(|| "picker-close".into())
+        .ghost()
+        .xsmall()
+        .icon(icon("x"))
+        .accessibility_label("Close the color picker")
+        .on_click(move |_, _, cx| view.update(cx, |this, cx| this.close_any_picker(cx)));
+    let header = h_flex()
+        .justify_between()
+        .child(
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(swatch.label()),
+        )
+        .child(close);
+    v_flex()
+        .debug_selector(|| "picker-popover".into())
+        .gap_2()
+        .child(header)
+        .child(picker)
+}
+
 /// Small squares of a skin's colors, for the list of skins.
 pub(super) fn skin_swatches(colors: &Colors) -> Div {
     let border = colors.get(Color::SliderBorder);
@@ -204,10 +226,10 @@ impl SkinsView {
     ) {
         let colors = self.mix.colors();
         let color = swatch.value_in(colors);
-        let in_use = colors_in_use(colors);
-        self.swatches.picking = Some(swatch);
+        let from_skin = ("From this skin".into(), colors_in_use(colors));
+        self.swatches.open_swatch = Some(swatch);
         self.swatches.picker.update(cx, |picker, cx| {
-            picker.show(swatch.label(), color, in_use, window, cx)
+            picker.show(color, Some(from_skin), window, cx)
         });
         cx.notify();
     }
@@ -215,13 +237,13 @@ impl SkinsView {
     /// Only if this swatch is still the open one: a press on another swatch
     /// closes this one after that one opened.
     fn close_picker(&mut self, swatch: Swatch, cx: &mut Context<Self>) {
-        if self.swatches.picking == Some(swatch) {
+        if self.swatches.open_swatch == Some(swatch) {
             self.close_any_picker(cx);
         }
     }
 
     pub(super) fn close_any_picker(&mut self, cx: &mut Context<Self>) {
-        self.swatches.picking = None;
+        self.swatches.open_swatch = None;
         cx.notify();
     }
 
@@ -378,7 +400,7 @@ impl SkinsView {
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
                 let removes = matches!(event.keystroke.key.as_str(), "delete" | "backspace");
                 // While open, these keys edit the hex field.
-                if removes && this.swatches.picking.is_none() {
+                if removes && this.swatches.open_swatch.is_none() {
                     cx.stop_propagation();
                     this.remove_combo_color(place, cx);
                 }
@@ -387,6 +409,7 @@ impl SkinsView {
 
     fn render_swatch(&self, swatch: Swatch, is_default: bool, cx: &mut Context<Self>) -> Div {
         let view = cx.entity();
+        let close_view = view.clone();
         let picker = self.swatches.picker.clone();
         let square = SwatchSquare {
             index: swatch.index(),
@@ -396,7 +419,7 @@ impl SkinsView {
             selected: false,
         };
         let popover = Popover::new(("swatch", swatch.index()))
-            .open(self.swatches.picking == Some(swatch))
+            .open(self.swatches.open_swatch == Some(swatch))
             .on_open_change(move |open, window, cx| {
                 view.update(cx, |this, cx| {
                     if *open {
@@ -408,7 +431,7 @@ impl SkinsView {
             })
             .trigger(square)
             .p_4()
-            .content(move |_, _, _| picker.clone());
+            .content(move |_, _, _| picker_with_header(swatch, close_view.clone(), picker.clone()));
         div()
             .debug_selector(move || swatch.selector())
             .flex_shrink_0()

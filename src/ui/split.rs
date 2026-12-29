@@ -2,6 +2,7 @@
 //! The widths are remembered between launches. In a window too small for them
 //! side by side, a switch at the top chooses which part to show.
 
+use super::NoPreview;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -389,15 +390,6 @@ impl Resize {
 struct DraggedHandle {
     row: ElementId,
     panel: SidePanel,
-}
-
-/// Nothing follows the pointer: the panel itself does.
-pub(super) struct NoPreview;
-
-impl Render for NoPreview {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        Empty
-    }
 }
 
 struct HandleState {

@@ -2,8 +2,22 @@
 
 use super::color::Rgb;
 
+/// The most chroma a field takes, well past sRGB.
+pub const FIELD_MAX_CHROMA: f32 = 0.4;
+/// Past the widest color of sRGB, which is under 0.33.
+const CHROMA_SEARCH_CEILING: f32 = 0.5;
+/// The figures of CSS Color 4's gamut mapping.
+const NOTICEABLE_DIFFERENCE: f32 = 0.02;
+const CHROMA_PRECISION: f32 = 0.0001;
+/// What rounding can push a channel past its ends.
+const ROUNDING_TOLERANCE: f32 = 0.0001;
+/// Halvings that bring a search well under what a byte can show.
+const BISECTION_STEPS: u32 = 24;
+/// The degrees of a whole turn of hue.
+pub const FULL_TURN: f32 = 360.0;
+
 /// Red, green and blue from 0 to 1.
-pub type Floats = [f32; 3];
+pub type UnitRgb = [f32; 3];
 
 /// Hue in degrees, the rest from 0 to 1.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -29,20 +43,20 @@ pub struct Oklch {
     pub h: f32,
 }
 
-pub fn to_floats(rgb: Rgb) -> Floats {
+pub fn to_floats(rgb: Rgb) -> UnitRgb {
     rgb.map(|value| f32::from(value) / 255.0)
 }
 
-pub fn to_bytes(rgb: Floats) -> Rgb {
+pub fn to_bytes(rgb: UnitRgb) -> Rgb {
     rgb.map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8)
 }
 
-pub fn hsv_to_rgb(hsv: Hsv) -> Floats {
+pub fn hsv_to_rgb(hsv: Hsv) -> UnitRgb {
     let chroma = hsv.v * hsv.s;
     from_hue_and_chroma(hsv.h, chroma, hsv.v - chroma)
 }
 
-pub fn rgb_to_hsv(rgb: Floats) -> Hsv {
+pub fn rgb_to_hsv(rgb: UnitRgb) -> Hsv {
     let (low, high) = lowest_and_highest(rgb);
     let chroma = high - low;
     Hsv {
@@ -52,12 +66,12 @@ pub fn rgb_to_hsv(rgb: Floats) -> Hsv {
     }
 }
 
-pub fn hsl_to_rgb(hsl: Hsl) -> Floats {
+pub fn hsl_to_rgb(hsl: Hsl) -> UnitRgb {
     let chroma = (1.0 - (2.0 * hsl.l - 1.0).abs()) * hsl.s;
     from_hue_and_chroma(hsl.h, chroma, hsl.l - chroma / 2.0)
 }
 
-pub fn rgb_to_hsl(rgb: Floats) -> Hsl {
+pub fn rgb_to_hsl(rgb: UnitRgb) -> Hsl {
     let (low, high) = lowest_and_highest(rgb);
     let chroma = high - low;
     let l = (high + low) / 2.0;
@@ -73,17 +87,17 @@ pub fn rgb_to_hsl(rgb: Floats) -> Hsl {
     }
 }
 
-pub fn rgb_to_oklch(rgb: Floats) -> Oklch {
+pub fn rgb_to_oklch(rgb: UnitRgb) -> Oklch {
     let [l, a, b] = linear_to_oklab(rgb.map(decode_gamma));
     Oklch {
         l,
         c: a.hypot(b),
-        h: b.atan2(a).to_degrees().rem_euclid(360.0),
+        h: b.atan2(a).to_degrees().rem_euclid(FULL_TURN),
     }
 }
 
 /// Outside 0 to 1 when sRGB can't show the color.
-pub fn oklch_to_linear(color: Oklch) -> Floats {
+pub fn oklch_to_linear(color: Oklch) -> UnitRgb {
     oklab_to_linear(oklab_of(color))
 }
 
@@ -96,8 +110,8 @@ pub fn encode_gamma(linear: f32) -> f32 {
     }
 }
 
-pub fn in_srgb(color: Oklch) -> bool {
-    is_shown_by_srgb(oklch_to_linear(color))
+pub fn is_in_srgb(color: Oklch) -> bool {
+    is_linear_in_srgb(oklch_to_linear(color))
 }
 
 /// The most chroma sRGB can show at this lightness and hue.
@@ -106,10 +120,10 @@ pub fn max_chroma(l: f32, h: f32) -> f32 {
     if l <= 0.0 || l >= 1.0 {
         return 0.0;
     }
-    let (mut inside, mut outside) = (0.0, MORE_CHROMA_THAN_ANY);
-    for _ in 0..24 {
+    let (mut inside, mut outside) = (0.0, CHROMA_SEARCH_CEILING);
+    for _ in 0..BISECTION_STEPS {
         let c = (inside + outside) / 2.0;
-        if in_srgb(Oklch { l, c, h }) {
+        if is_in_srgb(Oklch { l, c, h }) {
             inside = c;
         } else {
             outside = c;
@@ -119,7 +133,7 @@ pub fn max_chroma(l: f32, h: f32) -> f32 {
 }
 
 /// The closest color sRGB can show, as browsers pick it (CSS Color 4).
-pub fn gamut_map(color: Oklch) -> Floats {
+pub fn gamut_map(color: Oklch) -> UnitRgb {
     if color.l >= 1.0 {
         return [1.0; 3];
     }
@@ -129,27 +143,34 @@ pub fn gamut_map(color: Oklch) -> Floats {
     // Far past any color the channels stop being numbers and the search
     // would never end.
     let color = Oklch {
-        c: color.c.min(MORE_CHROMA_THAN_ANY),
+        c: color.c.min(CHROMA_SEARCH_CEILING),
         ..color
     };
-    if in_srgb(color) {
+    if is_in_srgb(color) {
         return oklch_to_linear(color).map(encode_gamma);
     }
-    let mut clipped = clip(color);
-    if difference(clipped, color) < NOTICEABLE_DIFFERENCE {
+    let clipped = clip_to_srgb(color);
+    if delta_e_ok(clipped, color) < NOTICEABLE_DIFFERENCE {
         return clipped.map(encode_gamma);
     }
+    reduce_chroma_until_close(color).map(encode_gamma)
+}
+
+/// Gives up only as much chroma as it takes for cutting the channels to go
+/// unseen, which keeps more color than stopping at the edge of sRGB.
+fn reduce_chroma_until_close(color: Oklch) -> UnitRgb {
+    let mut clipped = clip_to_srgb(color);
     let (mut low, mut high) = (0.0, color.c);
     let mut low_is_in_srgb = true;
     while high - low > CHROMA_PRECISION {
         let c = (low + high) / 2.0;
         let candidate = Oklch { c, ..color };
-        if low_is_in_srgb && in_srgb(candidate) {
+        if low_is_in_srgb && is_in_srgb(candidate) {
             low = c;
             continue;
         }
-        clipped = clip(candidate);
-        let off = difference(clipped, candidate);
+        clipped = clip_to_srgb(candidate);
+        let off = delta_e_ok(clipped, candidate);
         if off >= NOTICEABLE_DIFFERENCE {
             high = c;
         } else if NOTICEABLE_DIFFERENCE - off < CHROMA_PRECISION {
@@ -159,7 +180,16 @@ pub fn gamut_map(color: Oklch) -> Floats {
             low = c;
         }
     }
-    clipped.map(encode_gamma)
+    clipped
+}
+
+/// The purest color of a hue.
+pub fn pure_hue(hue: f32) -> Rgb {
+    to_bytes(hsv_to_rgb(Hsv {
+        h: hue,
+        s: 1.0,
+        v: 1.0,
+    }))
 }
 
 /// `#rrggbb`, with or without the `#`.
@@ -192,7 +222,7 @@ pub fn parse_oklch(text: &str) -> Option<Oklch> {
     parts.next().is_none().then_some(Oklch {
         l: l.clamp(0.0, 1.0),
         c: c.clamp(0.0, FIELD_MAX_CHROMA),
-        h: h.rem_euclid(360.0),
+        h: h.rem_euclid(FULL_TURN),
     })
 }
 
@@ -201,22 +231,12 @@ pub fn format_oklch(color: Oklch) -> String {
     format!("oklch({:.0}% {c:.3} {h:.0})", l * 100.0)
 }
 
-/// The most chroma a field takes, well past sRGB.
-pub const FIELD_MAX_CHROMA: f32 = 0.4;
-/// Past the widest color of sRGB, which is under 0.33.
-const MORE_CHROMA_THAN_ANY: f32 = 0.5;
-/// The figures of CSS Color 4's gamut mapping.
-const NOTICEABLE_DIFFERENCE: f32 = 0.02;
-const CHROMA_PRECISION: f32 = 0.0001;
-/// What rounding can push a channel past its ends.
-const ROUNDING: f32 = 0.0001;
-
-fn lowest_and_highest([r, g, b]: Floats) -> (f32, f32) {
+fn lowest_and_highest([r, g, b]: UnitRgb) -> (f32, f32) {
     (r.min(g).min(b), r.max(g).max(b))
 }
 
 /// 0 for greys, which have no hue.
-fn hue_of([r, g, b]: Floats, high: f32, chroma: f32) -> f32 {
+fn hue_of([r, g, b]: UnitRgb, high: f32, chroma: f32) -> f32 {
     if chroma <= 0.0 {
         return 0.0;
     }
@@ -230,8 +250,8 @@ fn hue_of([r, g, b]: Floats, high: f32, chroma: f32) -> f32 {
     sixth * 60.0
 }
 
-fn from_hue_and_chroma(hue: f32, chroma: f32, base: f32) -> Floats {
-    let sixth = hue.rem_euclid(360.0) / 60.0;
+fn from_hue_and_chroma(hue: f32, chroma: f32, base: f32) -> UnitRgb {
+    let sixth = hue.rem_euclid(FULL_TURN) / 60.0;
     let second = chroma * (1.0 - (sixth % 2.0 - 1.0).abs());
     let [r, g, b] = match sixth as u8 {
         0 => [chroma, second, 0.0],
@@ -253,7 +273,7 @@ fn decode_gamma(stored: f32) -> f32 {
 }
 
 // The matrices are Björn Ottosson's, from the post that introduced OKLab.
-fn linear_to_oklab([r, g, b]: Floats) -> Floats {
+fn linear_to_oklab([r, g, b]: UnitRgb) -> UnitRgb {
     let l = (0.412_221_47 * r + 0.536_332_55 * g + 0.051_445_995 * b).cbrt();
     let m = (0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b).cbrt();
     let s = (0.088_302_46 * r + 0.281_718_85 * g + 0.629_978_7 * b).cbrt();
@@ -265,7 +285,7 @@ fn linear_to_oklab([r, g, b]: Floats) -> Floats {
 }
 
 /// The linear channels of an OKLab color.
-pub fn oklab_to_linear([lightness, a, b]: Floats) -> Floats {
+pub fn oklab_to_linear([lightness, a, b]: UnitRgb) -> UnitRgb {
     let l = (lightness + 0.396_337_78 * a + 0.215_803_76 * b).powi(3);
     let m = (lightness - 0.105_561_346 * a - 0.063_854_17 * b).powi(3);
     let s = (lightness - 0.089_484_18 * a - 1.291_485_5 * b).powi(3);
@@ -276,24 +296,24 @@ pub fn oklab_to_linear([lightness, a, b]: Floats) -> Floats {
     ]
 }
 
-fn oklab_of(color: Oklch) -> Floats {
+fn oklab_of(color: Oklch) -> UnitRgb {
     let (sin, cos) = color.h.to_radians().sin_cos();
     [color.l, color.c * cos, color.c * sin]
 }
 
-pub fn is_shown_by_srgb(linear: Floats) -> bool {
+pub fn is_linear_in_srgb(linear: UnitRgb) -> bool {
     linear
         .iter()
-        .all(|value| (-ROUNDING..=1.0 + ROUNDING).contains(value))
+        .all(|value| (-ROUNDING_TOLERANCE..=1.0 + ROUNDING_TOLERANCE).contains(value))
 }
 
 /// Each channel cut to what sRGB has, still linear.
-fn clip(color: Oklch) -> Floats {
+fn clip_to_srgb(color: Oklch) -> UnitRgb {
     oklch_to_linear(color).map(|value| value.clamp(0.0, 1.0))
 }
 
 /// How far apart two colors look (deltaEOK).
-fn difference(linear: Floats, color: Oklch) -> f32 {
+fn delta_e_ok(linear: UnitRgb, color: Oklch) -> f32 {
     let [l1, a1, b1] = linear_to_oklab(linear);
     let [l2, a2, b2] = oklab_of(color);
     ((l1 - l2).powi(2) + (a1 - a2).powi(2) + (b1 - b2).powi(2)).sqrt()
@@ -346,7 +366,7 @@ mod tests {
             let color = rgb_to_oklch(to_floats(rgb));
             let back = oklch_to_linear(color).map(encode_gamma);
             assert_eq!(to_bytes(back), rgb);
-            assert!(in_srgb(color), "{rgb:?}");
+            assert!(is_in_srgb(color), "{rgb:?}");
         }
     }
 
@@ -383,9 +403,9 @@ mod tests {
             for l in [0.1, 0.3, 0.5, 0.7, 0.9] {
                 let h = h as f32;
                 let c = max_chroma(l, h);
-                assert!(in_srgb(Oklch { l, c, h }), "inside at {l} {h}");
+                assert!(is_in_srgb(Oklch { l, c, h }), "inside at {l} {h}");
                 let past = Oklch { l, c: c + 0.001, h };
-                assert!(!in_srgb(past), "outside past the edge at {l} {h}");
+                assert!(!is_in_srgb(past), "outside past the edge at {l} {h}");
             }
         }
     }
@@ -408,7 +428,7 @@ mod tests {
                     c: found.c,
                     ..wanted
                 };
-                let off = difference(mapped.map(decode_gamma), same_l_and_h);
+                let off = delta_e_ok(mapped.map(decode_gamma), same_l_and_h);
                 assert!(off <= 0.021, "hue {h} at {l} is off by {off}");
             }
         }

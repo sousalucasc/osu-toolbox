@@ -9,10 +9,10 @@ use image::{Frame, RgbaImage};
 use crate::osu::skin::color::Rgb;
 use crate::osu::skin::color_space;
 
-pub(super) const WIDTH: u32 = 256;
-pub(super) const HEIGHT: u32 = 160;
+pub(super) const PICTURE_WIDTH: u32 = 256;
+pub(super) const PICTURE_HEIGHT: u32 = 160;
 /// The chroma at the right end, a bit past the widest of sRGB.
-pub(super) const CHROMA_AXIS: f32 = 0.33;
+pub(super) const PICTURE_MAX_CHROMA: f32 = 0.33;
 
 /// The two greys of the stripes, and how wide each is.
 const STRIPES: [Rgb; 2] = [[38, 38, 42], [58, 58, 64]];
@@ -33,15 +33,15 @@ fn stored_byte(linear: f32) -> u8 {
 
 /// Blue, green, red and alpha, as GPUI takes them.
 fn pixels(hue: f32) -> Vec<u8> {
-    let mut pixels = Vec::with_capacity((WIDTH * HEIGHT * 4) as usize);
+    let mut pixels = Vec::with_capacity((PICTURE_WIDTH * PICTURE_HEIGHT * 4) as usize);
     // Once for the whole picture, as every pixel has the same hue.
     let (sin, cos) = hue.to_radians().sin_cos();
-    for y in 0..HEIGHT {
-        let l = 1.0 - (y as f32 + 0.5) / HEIGHT as f32;
-        for x in 0..WIDTH {
-            let c = (x as f32 + 0.5) / WIDTH as f32 * CHROMA_AXIS;
+    for y in 0..PICTURE_HEIGHT {
+        let l = 1.0 - (y as f32 + 0.5) / PICTURE_HEIGHT as f32;
+        for x in 0..PICTURE_WIDTH {
+            let c = (x as f32 + 0.5) / PICTURE_WIDTH as f32 * PICTURE_MAX_CHROMA;
             let linear = color_space::oklab_to_linear([l, c * cos, c * sin]);
-            let [red, green, blue] = if color_space::is_shown_by_srgb(linear) {
+            let [red, green, blue] = if color_space::is_linear_in_srgb(linear) {
                 linear.map(stored_byte)
             } else {
                 STRIPES[((x + y) / STRIPE_WIDTH % 2) as usize]
@@ -53,7 +53,8 @@ fn pixels(hue: f32) -> Vec<u8> {
 }
 
 pub(super) fn picture(hue: f32) -> RenderImage {
-    let buffer = RgbaImage::from_raw(WIDTH, HEIGHT, pixels(hue)).unwrap_or_default();
+    let buffer =
+        RgbaImage::from_raw(PICTURE_WIDTH, PICTURE_HEIGHT, pixels(hue)).unwrap_or_default();
     RenderImage::new(vec![Frame::new(buffer)])
 }
 
@@ -63,7 +64,7 @@ mod tests {
     use crate::osu::skin::color_space::Oklch;
 
     fn at(pixels: &[u8], x: u32, y: u32) -> Rgb {
-        let start = ((y * WIDTH + x) * 4) as usize;
+        let start = ((y * PICTURE_WIDTH + x) * 4) as usize;
         let [blue, green, red, alpha] = pixels[start..start + 4].try_into().unwrap();
         assert_eq!(alpha, 255);
         [red, green, blue]
@@ -74,8 +75,8 @@ mod tests {
         let pixels = pixels(29.0);
         let (x, y) = (60, 70);
         let color = Oklch {
-            l: 1.0 - (y as f32 + 0.5) / HEIGHT as f32,
-            c: (x as f32 + 0.5) / WIDTH as f32 * CHROMA_AXIS,
+            l: 1.0 - (y as f32 + 0.5) / PICTURE_HEIGHT as f32,
+            c: (x as f32 + 0.5) / PICTURE_WIDTH as f32 * PICTURE_MAX_CHROMA,
             h: 29.0,
         };
         let expected = color_space::to_bytes(color_space::gamut_map(color));
@@ -84,7 +85,7 @@ mod tests {
             assert!(found.abs_diff(expected) <= 1, "{found} {expected}");
         }
         let outside: std::collections::HashSet<Rgb> = (0..24)
-            .map(|step| at(&pixels, WIDTH - 1 - step, 5))
+            .map(|step| at(&pixels, PICTURE_WIDTH - 1 - step, 5))
             .collect();
         assert_eq!(outside, STRIPES.into_iter().collect());
     }

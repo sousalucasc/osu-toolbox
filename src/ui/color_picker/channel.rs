@@ -1,11 +1,11 @@
 //! One number of a color, which a bar and a number field show.
 
-use super::value::PickerColor;
+use super::picker_color::PickerColor;
 use crate::osu::skin::color::Rgb;
-use crate::osu::skin::color_space::{Hsl, Oklch, FIELD_MAX_CHROMA};
+use crate::osu::skin::color_space::{Hsl, Oklch, FIELD_MAX_CHROMA, FULL_TURN};
 
 /// How many colors a bar's track is drawn from.
-pub(super) const STOPS: usize = 32;
+pub(super) const BAR_STOPS: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Channel {
@@ -63,9 +63,9 @@ impl Channel {
     }
 
     /// The highest value, in the unit the field shows. The lowest is 0.
-    pub fn most(self) -> f32 {
+    pub fn max_value(self) -> f32 {
         match self {
-            Channel::Hue | Channel::OkHue => 360.0,
+            Channel::Hue | Channel::OkHue => FULL_TURN,
             Channel::Saturation | Channel::Lightness | Channel::OkLightness => 100.0,
             Channel::Red | Channel::Green | Channel::Blue => 255.0,
             Channel::OkChroma => FIELD_MAX_CHROMA,
@@ -87,7 +87,7 @@ impl Channel {
         }
     }
 
-    pub fn of(self, color: &PickerColor) -> f32 {
+    pub fn value_in(self, color: &PickerColor) -> f32 {
         match self {
             Channel::Hue => color.hsl().h,
             Channel::Saturation => color.hsl().s * 100.0,
@@ -102,7 +102,7 @@ impl Channel {
     }
 
     pub fn set(self, color: &mut PickerColor, value: f32) {
-        let value = value.clamp(0.0, self.most());
+        let value = value.clamp(0.0, self.max_value());
         let hsl = color.hsl();
         let oklch = color.oklch();
         match self {
@@ -128,10 +128,13 @@ impl Channel {
     }
 
     /// The colors this gives from one end to the other, the rest unchanged.
-    pub fn stops(self, color: &PickerColor) -> [Rgb; STOPS] {
+    pub fn stops(self, color: &PickerColor) -> [Rgb; BAR_STOPS] {
         std::array::from_fn(|stop| {
             let mut at_stop = *color;
-            self.set(&mut at_stop, self.most() * stop as f32 / (STOPS - 1) as f32);
+            self.set(
+                &mut at_stop,
+                self.max_value() * stop as f32 / (BAR_STOPS - 1) as f32,
+            );
             at_stop.rgb()
         })
     }
@@ -154,16 +157,16 @@ mod tests {
         let stops = Channel::Lightness.stops(&color);
         assert!(stops.iter().all(|[r, g, b]| r == g && g == b), "{stops:?}");
         assert_eq!(stops[0], [0, 0, 0]);
-        assert_eq!(stops[STOPS - 1], [255, 255, 255]);
+        assert_eq!(stops[BAR_STOPS - 1], [255, 255, 255]);
     }
 
     #[test]
     fn every_channel_reads_back_what_was_set() {
         for channel in Channel::ALL {
             let mut color = PickerColor::new([40, 90, 200]);
-            let wanted = channel.most() / 2.0;
+            let wanted = channel.max_value() / 2.0;
             channel.set(&mut color, wanted);
-            let found = channel.of(&color);
+            let found = channel.value_in(&color);
             assert!((found - wanted).abs() <= 0.51, "{channel:?} {found}");
         }
     }
@@ -173,9 +176,9 @@ mod tests {
         for channel in Channel::ALL {
             let mut color = PickerColor::new([40, 90, 200]);
             channel.set(&mut color, 1000.0);
-            assert_eq!(channel.of(&color), channel.most(), "{channel:?}");
+            assert_eq!(channel.value_in(&color), channel.max_value(), "{channel:?}");
             channel.set(&mut color, -1000.0);
-            assert_eq!(channel.of(&color), 0.0, "{channel:?}");
+            assert_eq!(channel.value_in(&color), 0.0, "{channel:?}");
         }
     }
 }

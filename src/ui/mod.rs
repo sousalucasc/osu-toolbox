@@ -22,6 +22,9 @@ pub use clipped::clipped;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Icon, Theme, ThemeMode};
 use gpui_kit::*;
 
+use crate::osu::skin::color::Rgb;
+use crate::osu::skin::color_space;
+
 /// Dresses the whole app in one hue, from 0 to 360. Each tool has its own, so
 /// a glance tells which one is open.
 pub fn apply_theme(hue: f32, cx: &mut App) {
@@ -142,6 +145,21 @@ pub fn slant(color: Hsla, lean: f32) -> impl IntoElement {
         },
     )
     .size_full()
+}
+
+/// A color of a skin, as GPUI takes it.
+pub fn hsla_of(rgb: Rgb) -> Hsla {
+    let [r, g, b] = color_space::to_floats(rgb);
+    Rgba { r, g, b, a: 1.0 }.into()
+}
+
+/// What follows the pointer in a drag that shows nothing being carried.
+pub(crate) struct NoPreview;
+
+impl Render for NoPreview {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
 }
 
 /// A Lucide icon by name.

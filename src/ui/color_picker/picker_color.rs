@@ -1,7 +1,7 @@
 //! The color being picked, in every way the picker shows it.
 
 use crate::osu::skin::color::Rgb;
-use crate::osu::skin::color_space::{self, Floats, Hsl, Hsv, Oklch};
+use crate::osu::skin::color_space::{self, Hsl, Hsv, Oklch, UnitRgb};
 
 /// Under this there is no saturation or light to speak of.
 const NO_AMOUNT: f32 = 0.0001;
@@ -49,33 +49,35 @@ impl PickerColor {
 
     /// Whether the stored color is only the closest one to what was asked.
     pub fn is_closest_only(&self) -> bool {
-        !color_space::in_srgb(self.oklch)
+        !color_space::is_in_srgb(self.oklch)
     }
 
     pub fn set_rgb(&mut self, rgb: Rgb) {
         self.rgb = rgb;
         let floats = color_space::to_floats(rgb);
-        self.follow_hsv(floats);
-        self.follow_hsl(floats);
-        self.follow_oklch(floats);
+        self.sync_hsv_from(floats);
+        self.sync_hsl_from(floats);
+        self.sync_oklch_from(floats);
     }
 
     pub fn set_hsv(&mut self, hsv: Hsv) {
         let floats = color_space::hsv_to_rgb(hsv);
         self.rgb = color_space::to_bytes(floats);
         self.hsv = hsv;
-        self.follow_hsl(floats);
+        self.sync_hsl_from(floats);
+        // So a grey keeps the hue just picked.
         self.hsl.h = hsv.h;
-        self.follow_oklch(floats);
+        self.sync_oklch_from(floats);
     }
 
     pub fn set_hsl(&mut self, hsl: Hsl) {
         let floats = color_space::hsl_to_rgb(hsl);
         self.rgb = color_space::to_bytes(floats);
         self.hsl = hsl;
-        self.follow_hsv(floats);
+        self.sync_hsv_from(floats);
+        // So a grey keeps the hue just picked.
         self.hsv.h = hsl.h;
-        self.follow_oklch(floats);
+        self.sync_oklch_from(floats);
     }
 
     /// May be outside sRGB, unlike what gets stored.
@@ -83,13 +85,13 @@ impl PickerColor {
         let floats = color_space::gamut_map(oklch);
         self.rgb = color_space::to_bytes(floats);
         self.oklch = oklch;
-        self.follow_hsv(floats);
-        self.follow_hsl(floats);
+        self.sync_hsv_from(floats);
+        self.sync_hsl_from(floats);
     }
 
     /// Keeps what the new color doesn't say: the hue of a grey, and the
     /// saturation of black.
-    fn follow_hsv(&mut self, rgb: Floats) {
+    fn sync_hsv_from(&mut self, rgb: UnitRgb) {
         let mut hsv = color_space::rgb_to_hsv(rgb);
         if hsv.s < NO_AMOUNT {
             hsv.h = self.hsv.h;
@@ -100,8 +102,8 @@ impl PickerColor {
         self.hsv = hsv;
     }
 
-    /// Like [`Self::follow_hsv`], where white has no saturation either.
-    fn follow_hsl(&mut self, rgb: Floats) {
+    /// Like [`Self::sync_hsv_from`], where white has no saturation either.
+    fn sync_hsl_from(&mut self, rgb: UnitRgb) {
         let mut hsl = color_space::rgb_to_hsl(rgb);
         if hsl.s < NO_AMOUNT {
             hsl.h = self.hsl.h;
@@ -113,7 +115,7 @@ impl PickerColor {
         self.hsl = hsl;
     }
 
-    fn follow_oklch(&mut self, rgb: Floats) {
+    fn sync_oklch_from(&mut self, rgb: UnitRgb) {
         let mut oklch = color_space::rgb_to_oklch(rgb);
         if oklch.c < NO_CHROMA {
             oklch.h = self.oklch.h;

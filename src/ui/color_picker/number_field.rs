@@ -6,10 +6,10 @@ use gpui_kit::component::Sizable;
 use gpui_kit::*;
 
 use super::channel::Channel;
-use super::plane::BIG_STEP;
+use super::controls::step_multiplier;
 use super::ColorPicker;
 use crate::osu::skin::color_space;
-use crate::ui::split::NoPreview;
+use crate::ui::NoPreview;
 
 /// How far a drag goes for one step.
 const PIXELS_PER_STEP: f32 = 4.0;
@@ -26,10 +26,14 @@ impl Field {
 
     /// In the order of [`Field::index`].
     pub fn all() -> [Field; Field::COUNT] {
-        std::array::from_fn(|index| match Channel::ALL.get(index) {
-            Some(&channel) => Field::Number(channel),
-            None if index == Channel::ALL.len() => Field::Hex,
-            None => Field::Oklch,
+        std::array::from_fn(|index| {
+            if let Some(&channel) = Channel::ALL.get(index) {
+                Field::Number(channel)
+            } else if index == Channel::ALL.len() {
+                Field::Hex
+            } else {
+                Field::Oklch
+            }
         })
     }
 
@@ -63,7 +67,7 @@ struct DraggedNumber(Channel);
 impl ColorPicker {
     pub(super) fn write_field(&self, field: Field, window: &mut Window, cx: &mut Context<Self>) {
         let text = match field {
-            Field::Number(channel) => channel.format(channel.of(&self.color)),
+            Field::Number(channel) => channel.format(channel.value_in(&self.color)),
             Field::Hex => color_space::format_hex(self.color.rgb()),
             Field::Oklch => color_space::format_oklch(self.color.oklch()),
         };
@@ -97,22 +101,26 @@ impl ColorPicker {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let typing = Some(field);
+        let field_being_typed = Some(field);
         match field {
             Field::Number(channel) => {
                 let number = text.trim().parse::<f32>().ok();
                 if let Some(number) = number.filter(|number| number.is_finite()) {
-                    self.edit(typing, window, cx, |color| channel.set(color, number));
+                    self.edit(field_being_typed, window, cx, |color| {
+                        channel.set(color, number)
+                    });
                 }
             }
             Field::Hex => {
                 if let Some(rgb) = color_space::parse_hex(text) {
-                    self.edit(typing, window, cx, |color| color.set_rgb(rgb));
+                    self.edit(field_being_typed, window, cx, |color| color.set_rgb(rgb));
                 }
             }
             Field::Oklch => {
                 if let Some(oklch) = color_space::parse_oklch(text) {
-                    self.edit(typing, window, cx, |color| color.set_oklch(oklch));
+                    self.edit(field_being_typed, window, cx, |color| {
+                        color.set_oklch(oklch)
+                    });
                 }
             }
         }
@@ -138,47 +146,40 @@ impl ColorPicker {
                     _ => return,
                 };
                 cx.stop_propagation();
-                let times = if event.keystroke.modifiers.shift {
-                    BIG_STEP
-                } else {
-                    1.0
-                };
+                let times = step_multiplier(&event.keystroke.modifiers);
                 this.edit(None, window, cx, |color| {
-                    let value = channel.of(color) + direction * times * channel.step();
+                    let value = channel.value_in(color) + direction * times * channel.step();
                     channel.set(color, value);
                 });
             }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, _| {
-                    this.scrub = Some((event.position.x, channel.of(&this.color)));
+                    this.number_drag_start =
+                        Some((event.position.x, channel.value_in(&this.color)));
                 }),
             )
             .on_drag(DraggedNumber(channel), |_, _, _, cx| cx.new(|_| NoPreview))
             .on_drag_move(cx.listener(
                 move |this, event: &DragMoveEvent<DraggedNumber>, window, cx| {
                     if event.drag(cx).0 == channel {
-                        this.scrub_to(channel, &event.event, window, cx)
+                        this.drag_number(channel, &event.event, window, cx)
                     }
                 },
             ))
     }
 
-    fn scrub_to(
+    fn drag_number(
         &mut self,
         channel: Channel,
         pointer: &MouseMoveEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((from, start)) = self.scrub else {
+        let Some((from, start)) = self.number_drag_start else {
             return;
         };
-        let times = if pointer.modifiers.shift {
-            BIG_STEP
-        } else {
-            1.0
-        };
+        let times = step_multiplier(&pointer.modifiers);
         let steps = (f32::from(pointer.position.x - from) / PIXELS_PER_STEP).trunc();
         let value = start + steps * times * channel.step();
         self.edit(None, window, cx, |color| channel.set(color, value));

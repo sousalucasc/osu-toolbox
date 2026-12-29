@@ -1605,7 +1605,7 @@ mod tests {
         let (view, cx) = two_colored(&osu, cx);
         click("swatch-MenuGlow", cx);
 
-        click("skin-color-0", cx);
+        click("suggestion-0", cx);
 
         assert_eq!(glow(&view, cx), Some([255, 0, 0]));
     }
@@ -1759,7 +1759,7 @@ mod tests {
 
         for tab in ["tab-hsl", "tab-oklch"] {
             click(tab, cx);
-            let picker = cx.debug_bounds("color-picker").unwrap();
+            let picker = cx.debug_bounds("picker-popover").unwrap();
             println!("{tab}: {picker:?}");
             assert!(picker.top() >= px(0.), "{tab} {picker:?}");
             assert!(picker.bottom() <= px(620.), "{tab} {picker:?}");

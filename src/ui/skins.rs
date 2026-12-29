@@ -4,10 +4,10 @@
 //! The parts rail is on the left, the stage in the middle with the options
 //! strip under it, and the save bar at the bottom.
 
-use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -27,7 +27,7 @@ use strip::Strip;
 
 use super::skin_preview::SkinPreview;
 use super::split::{self, SidePanel};
-use super::{count, icon, is_short_window};
+use super::{icon, is_short_window};
 use crate::osu::install;
 use crate::osu::skin::element::Group;
 use crate::osu::skin::mix::create_skin;
@@ -59,7 +59,7 @@ impl Slot {
     fn label(self) -> &'static str {
         match self {
             Slot::Base => "Base skin",
-            Slot::Part(Target::Group(group)) => group_label(group).0,
+            Slot::Part(Target::Group(group)) => group_label(group),
             Slot::Part(Target::Element(id)) => id.element().label,
             Slot::Colors => "Colors",
         }
@@ -68,8 +68,8 @@ impl Slot {
     fn icon(self) -> &'static str {
         match self {
             Slot::Base => "layers",
-            Slot::Part(Target::Group(group)) => group_label(group).1,
-            Slot::Part(Target::Element(id)) => group_label(id.element().group).1,
+            Slot::Part(Target::Group(group)) => group_icon(group),
+            Slot::Part(Target::Element(id)) => group_icon(id.element().group),
             Slot::Colors => "palette",
         }
     }
@@ -88,28 +88,46 @@ impl Slot {
     }
 }
 
-fn group_label(group: Group) -> (&'static str, &'static str) {
+fn group_label(group: Group) -> &'static str {
     match group {
-        Group::Cursor => ("Cursor", "mouse-pointer-2"),
-        Group::HitCircles => ("Hit circles", "circle-dot"),
-        Group::SliderEnds => ("Slider ends", "circle-arrow-left"),
-        Group::Sliders => ("Sliders", "spline"),
-        Group::Spinner => ("Spinner", "loader-circle"),
-        Group::Judgements => ("Judgements (300, 100)", "sparkles"),
-        Group::Score => ("Score", "hash"),
-        Group::Health => ("Health", "heart-pulse"),
-        Group::Countdown => ("Countdown and pass/fail", "timer"),
-        Group::InputOverlay => ("Input overlay", "keyboard"),
-        Group::Menus => ("Menus and song select", "menu"),
-        Group::Ranking => ("Ranking screen", "trophy"),
-        Group::Sounds => ("Sounds", "volume-2"),
+        Group::Cursor => "Cursor",
+        Group::HitCircles => "Hit circles",
+        Group::SliderEnds => "Slider ends",
+        Group::Sliders => "Sliders",
+        Group::Spinner => "Spinner",
+        Group::Judgements => "Judgements (300, 100)",
+        Group::Score => "Score",
+        Group::Health => "Health",
+        Group::Countdown => "Countdown and pass/fail",
+        Group::InputOverlay => "Input overlay",
+        Group::Menus => "Menus and song select",
+        Group::Ranking => "Ranking screen",
+        Group::Sounds => "Sounds",
+    }
+}
+
+fn group_icon(group: Group) -> &'static str {
+    match group {
+        Group::Cursor => "mouse-pointer-2",
+        Group::HitCircles => "circle-dot",
+        Group::SliderEnds => "circle-arrow-left",
+        Group::Sliders => "spline",
+        Group::Spinner => "loader-circle",
+        Group::Judgements => "sparkles",
+        Group::Score => "hash",
+        Group::Health => "heart-pulse",
+        Group::Countdown => "timer",
+        Group::InputOverlay => "keyboard",
+        Group::Menus => "menu",
+        Group::Ranking => "trophy",
+        Group::Sounds => "volume-2",
     }
 }
 
 /// The rail and, beside it, the stage over the strip.
 const SPLIT: split::RowSpec = split::RowSpec {
     id: "skins",
-    left: Some((SidePanel::SkinMix, "Parts")),
+    left: Some((SidePanel::SkinParts, "Parts")),
     main: split::MainPart {
         name: "Skins",
         min_width: 360.0,
@@ -126,12 +144,22 @@ const SHORT_STRIP_HEIGHT: f32 = 120.0;
 /// The colors need more than a strip: the picker and its padding, whole.
 const COLOR_STUDIO_MAX_HEIGHT: f32 = 488.0;
 const COLOR_STUDIO_MIN_HEIGHT: f32 = 150.0;
+/// How long the pointer rests on a tile before the stage tries it on, so
+/// sweeping across the strip does not load every skin on the way.
+const HOVER_DELAY: Duration = Duration::from_millis(120);
+
+/// A tile's skin tried on in the stage, without being chosen.
+struct Hover {
+    skin: Arc<Skin>,
+    /// The mix with the skin in the selected slot, built once.
+    mix: Mix,
+}
 
 pub struct SkinsView {
     store: Entity<Store>,
     name: Entity<InputState>,
     preview: Entity<SkinPreview>,
-    options: Option<Options>,
+    osu_options: Option<Options>,
     /// How loud osu! plays effects.
     volume: f32,
     mode: Mode,
@@ -140,7 +168,7 @@ pub struct SkinsView {
     mix: Mix,
     slot: Slot,
     /// Groups that show their elements.
-    open: HashSet<Group>,
+    open_groups: HashSet<Group>,
     group_focus: [FocusHandle; Group::ALL.len()],
     /// The skin all the colors were copied from, until one is changed.
     colors_from: Option<Arc<Skin>>,
@@ -152,11 +180,11 @@ pub struct SkinsView {
     /// Where in the library the skins the search finds are.
     shown_skins: Vec<usize>,
     strip: Strip,
-    /// The skin of the tile under the pointer, which the stage shows.
-    hovered: Option<Arc<Skin>>,
+    /// The tile's skin the stage shows instead of the chosen one.
+    hover: Option<Hover>,
+    /// The tile the pointer rests on, until its delay is over.
+    hover_wait: Option<(PathBuf, Task<()>)>,
     stage: StageFit,
-    /// How wide the preview was painted last.
-    preview_width: f32,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -166,7 +194,7 @@ impl SkinsView {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search skins"));
         let subscriptions = vec![
             cx.subscribe(&store, |this: &mut Self, _, event, cx| match event {
-                StoreEvent::Loaded => this.keep_existing(cx),
+                StoreEvent::Loaded => this.follow_reload(cx),
                 StoreEvent::SkinSaved(result) => this.show_saved(result, cx),
                 StoreEvent::CollectionsChanged | StoreEvent::Train(_) => {}
             }),
@@ -178,9 +206,9 @@ impl SkinsView {
             }),
             cx.subscribe(&search, |this: &mut Self, _, event, cx| {
                 if let InputEvent::Change = event {
-                    this.find_shown_skins(cx);
+                    this.refresh_shown_skins(cx);
                     this.strip.bring_into_sight(0, this.shown_skins.len());
-                    cx.notify();
+                    this.stop_hover(cx);
                 }
             }),
         ];
@@ -189,48 +217,56 @@ impl SkinsView {
             name,
             preview: cx.new(SkinPreview::new),
             volume: 1.0,
-            options: None,
+            osu_options: None,
             mode: Mode::NewSkin,
             in_use: None,
             mix: Mix::default(),
             slot: Slot::Base,
             colors_from: None,
             swatches: Swatches::new(window, cx),
-            open: HashSet::new(),
+            open_groups: HashSet::new(),
             group_focus: Group::ALL.map(|_| cx.focus_handle().tab_stop(true)),
             creating: false,
             status: None,
             search,
             shown_skins: Vec::new(),
             strip: Strip::new(cx),
-            hovered: None,
+            hover: None,
+            hover_wait: None,
             stage: StageFit::default(),
-            preview_width: 0.0,
             _subscriptions: subscriptions,
         };
-        view.find_shown_skins(cx);
+        view.refresh_shown_skins(cx);
         view
     }
 
     /// After a reload, switches to the new versions of the skins and forgets the
     /// ones that were deleted.
-    fn keep_existing(&mut self, cx: &mut Context<Self>) {
+    fn follow_reload(&mut self, cx: &mut Context<Self>) {
         let skins = &self.store.read(cx).library.skins;
         let find = |old: &Arc<Skin>| skins.iter().find(|s| s.dir == old.dir).cloned();
+        let had_base = self.mix.base().is_some();
         self.mix = self.mix.with_skins_from(skins);
         self.colors_from = self.colors_from.as_ref().and_then(find);
-        self.hovered = None;
+        if had_base && self.mix.base().is_none() && self.mode == Mode::ChangeSkin {
+            // Saving into the skin in use instead would change the wrong one.
+            self.mode = Mode::NewSkin;
+            self.status = Some(Err(
+                "The base skin was deleted, so the mix will be saved as a new skin.".to_owned(),
+            ));
+        }
         if let Some(dir) = self.store.read(cx).library.osu_dir.clone() {
-            self.options = Some(Options::read(&dir));
+            self.osu_options = Some(Options::read(&dir));
             self.volume = effect_volume(&dir);
         }
         self.in_use = self.read_skin_in_use(cx);
         if let (None, Some(in_use)) = (self.mix.base(), &self.in_use) {
             self.mix.set_base(in_use.clone());
         }
-        self.find_shown_skins(cx);
+        self.refresh_shown_skins(cx);
+        self.strip.keep_in_bounds(self.shown_skins.len());
         self.scroll_to_choice(cx);
-        cx.notify();
+        self.stop_hover(cx);
     }
 
     /// Brings the tile of the skin chosen for the selected part into view.
@@ -255,23 +291,57 @@ impl SkinsView {
     }
 
     /// The mix as the stage shows it: with the hovered tile's skin tried on.
-    fn preview_mix(&self) -> Cow<'_, Mix> {
-        let Some(hovered) = &self.hovered else {
-            return Cow::Borrowed(&self.mix);
-        };
+    fn preview_mix(&self) -> &Mix {
+        match &self.hover {
+            Some(hover) => &hover.mix,
+            None => &self.mix,
+        }
+    }
+
+    /// The mix with this skin in the selected slot.
+    fn mix_with(&self, skin: &Arc<Skin>) -> Mix {
         let mut mix = self.mix.clone();
         match self.slot {
-            Slot::Base => mix.set_base(hovered.clone()),
-            Slot::Part(target) => mix.choose(target, hovered.clone()),
+            Slot::Base => mix.set_base(skin.clone()),
+            Slot::Part(target) => mix.choose(target, skin.clone()),
             Slot::Colors => {}
         }
-        Cow::Owned(mix)
+        mix
+    }
+
+    /// Shows the skin in the stage without choosing it.
+    fn try_on(&mut self, skin: Arc<Skin>, cx: &mut Context<Self>) {
+        self.hover_wait = None;
+        if self.slot.is_sound() {
+            self.preview.update(cx, |preview, _| preview.try_sound());
+        }
+        let mix = self.mix_with(&skin);
+        self.hover = Some(Hover { skin, mix });
+        cx.notify();
+    }
+
+    /// Back to showing what is chosen.
+    fn stop_hover(&mut self, cx: &mut Context<Self>) {
+        self.hover_wait = None;
+        self.hover = None;
+        cx.notify();
+    }
+
+    /// After any change to the mix: the old status no longer applies, and the
+    /// skin tried on goes over the new mix.
+    fn mix_changed(&mut self, cx: &mut Context<Self>) {
+        self.status = None;
+        if let Some(hover) = self.hover.take() {
+            let mix = self.mix_with(&hover.skin);
+            self.hover = Some(Hover { mix, ..hover });
+        }
+        cx.notify();
     }
 
     /// Keeps the preview playing what is chosen, or hovered.
     fn update_preview(&self, cx: &mut Context<Self>) {
         let mix = self.preview_mix();
-        let (Some(sources), Some(options)) = (Sources::of(&mix), self.options) else {
+        let (Some(sources), Some(options)) = (Sources::of(mix), self.osu_options) else {
             return;
         };
         self.preview.update(cx, |preview, cx| {
@@ -281,22 +351,22 @@ impl SkinsView {
 
     /// Another section is about to open.
     pub fn leave(&mut self, cx: &mut Context<Self>) {
-        self.hovered = None;
+        self.stop_hover(cx);
         self.preview.update(cx, |preview, cx| preview.leave(cx));
     }
 
     /// Makes a row of the rail the part being chosen.
     fn select(&mut self, slot: Slot, window: &mut Window, cx: &mut Context<Self>) {
         self.slot = slot;
-        self.hovered = None;
+        self.stage.forget_sounds();
         if slot == Slot::Colors {
             self.choose_swatch(self.swatches.chosen, window, cx);
         }
         self.scroll_to_choice(cx);
-        cx.notify();
+        self.stop_hover(cx);
     }
 
-    /// The skin each part of the result comes from.
+    /// The skin each part of the mix comes from.
     fn source(&self, slot: Slot) -> Option<&Arc<Skin>> {
         match slot {
             Slot::Base => self.mix.base(),
@@ -306,75 +376,36 @@ impl SkinsView {
         }
     }
 
-    /// Whether the row of the slot has something that is not the base's.
-    fn differs_from_base(&self, slot: Slot) -> bool {
-        match slot {
-            Slot::Base => false,
-            Slot::Part(target) => self.mix.differs(target),
-            Slot::Colors => self.mix.count_changed_colors() > 0,
-        }
-    }
-
-    /// What a row says under its name: where the part comes from.
-    fn row_value(&self, slot: Slot) -> String {
-        match slot {
-            Slot::Base => match self.mix.base() {
-                Some(base) => base.name.clone(),
-                None => "Choose a skin".to_owned(),
-            },
-            Slot::Part(target) => self.part_value(target),
-            Slot::Colors => self.colors_value(),
-        }
-    }
-
-    /// What a part that is the base's says.
-    fn base_value(&self) -> String {
-        match self.mix.base() {
-            Some(base) => format!("{} (base)", base.name),
-            None => "Same as base".to_owned(),
-        }
-    }
-
-    fn part_value(&self, target: Target) -> String {
-        let own = self.mix.other_than_base(target).map(|skin| &*skin.name);
-        let apart = match target {
-            Target::Group(group) => self.mix.elements_from_elsewhere(group),
-            Target::Element(_) => 0,
-        };
-        if apart == 0 {
-            return own.map_or_else(|| self.base_value(), str::to_owned);
-        }
-        let apart = count(apart, "element changed", "elements changed");
-        match own {
-            Some(name) => format!("{name}, {apart}"),
-            None => apart,
-        }
-    }
-
     fn back_to_base(&mut self, target: Target, cx: &mut Context<Self>) {
         self.mix.back_to_base(target);
-        self.status = None;
-        cx.notify();
+        self.mix_changed(cx);
     }
 
     fn pick(&mut self, skin: Arc<Skin>, cx: &mut Context<Self>) {
-        if self.slot.is_sound() {
+        if self.slot.is_sound() && !self.sounds_already_tried(&skin) {
             self.preview.update(cx, |preview, _| preview.try_sound());
         }
-        self.status = None;
         match self.slot {
             Slot::Base => self.mix.set_base(skin),
             Slot::Part(target) => self.mix.choose(target, skin),
             Slot::Colors => self.copy_colors(skin),
         }
-        cx.notify();
+        self.mix_changed(cx);
+    }
+
+    /// Whether the stage already played this skin's sounds: they are chosen,
+    /// or were tried on, and the stage loads nothing new for them.
+    fn sounds_already_tried(&self, skin: &Arc<Skin>) -> bool {
+        let is_chosen = self.source(self.slot).is_some_and(|s| s.dir == skin.dir);
+        let is_tried_on = self.hover.as_ref().is_some_and(|h| h.skin.dir == skin.dir);
+        is_chosen || is_tried_on
     }
 
     fn set_group_open(&mut self, group: Group, open: bool, cx: &mut Context<Self>) {
         if open {
-            self.open.insert(group);
+            self.open_groups.insert(group);
         } else {
-            self.open.remove(&group);
+            self.open_groups.remove(&group);
             // The chosen row is about to go.
             if let Slot::Part(Target::Element(id)) = self.slot {
                 if id.element().group == group {
@@ -394,7 +425,7 @@ impl SkinsView {
         !self.is_busy(cx) && self.mix.changed_parts() > 0
     }
 
-    fn save(&mut self, cx: &mut Context<Self>) {
+    fn save_into_base(&mut self, cx: &mut Context<Self>) {
         if !self.can_save(cx) {
             return;
         }
@@ -416,7 +447,7 @@ impl SkinsView {
         cx.notify();
     }
 
-    fn create(&mut self, cx: &mut Context<Self>) {
+    fn create_new_skin(&mut self, cx: &mut Context<Self>) {
         let library = self.store.read(cx).library.clone();
         let Some(dir) = library.osu_dir.clone() else {
             return;
@@ -461,35 +492,50 @@ impl SkinsView {
         self.mix = Mix::new(self.in_use.clone());
         self.colors_from = None;
         self.slot = Slot::Base;
-        self.hovered = None;
         self.status = None;
-        cx.notify();
+        self.stop_hover(cx);
     }
 
     /// The stage over the options of the selected part.
     fn render_center(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let short = is_short_window(window);
-        let options = match self.slot {
-            Slot::Colors => div()
-                .flex_shrink_0()
+        let below_stage = if self.slot == Slot::Colors {
+            div()
                 .min_h(px(COLOR_STUDIO_MIN_HEIGHT))
                 .max_h(px(COLOR_STUDIO_MAX_HEIGHT))
-                .h(relative(if short { 0.55 } else { 0.6 }))
-                .child(self.render_color_studio(cx)),
-            _ => div()
-                .flex_shrink_0()
-                .h(px(if short {
-                    SHORT_STRIP_HEIGHT
-                } else {
-                    STRIP_HEIGHT
-                }))
-                .child(self.render_strip(cx)),
+                .h(relative(color_studio_share(short)))
+                .child(self.render_color_studio(cx))
+        } else {
+            div()
+                .h(px(strip_height(short)))
+                .child(self.render_strip(cx))
         };
         v_flex()
             .size_full()
             .gap(px(AREA_GAP))
             .child(div().flex_1().min_h_0().child(self.render_stage(cx)))
-            .child(options.debug_selector(|| "options".into()))
+            .child(
+                below_stage
+                    .flex_shrink_0()
+                    .debug_selector(|| "options".into()),
+            )
+    }
+}
+
+fn strip_height(short: bool) -> f32 {
+    if short {
+        SHORT_STRIP_HEIGHT
+    } else {
+        STRIP_HEIGHT
+    }
+}
+
+/// How much of the center the color studio takes.
+fn color_studio_share(short: bool) -> f32 {
+    if short {
+        0.55
+    } else {
+        0.6
     }
 }
 
@@ -543,7 +589,7 @@ mod tests {
     };
 
     use super::colors::Swatch;
-    use super::{Mode, SkinsView, Slot};
+    use super::{Mode, SkinsView, Slot, HOVER_DELAY};
     use crate::osu::skin::color::{Color, Colors, Rgb};
     use crate::osu::skin::element::{ElementId, Group};
     use crate::osu::skin::Target;
@@ -713,7 +759,7 @@ mod tests {
     }
 
     fn take_cursor_from(view: &Entity<SkinsView>, skin: usize, cx: &mut VisualTestContext) {
-        take(view, Target::Group(Group::Cursor), skin, cx);
+        pick_for(view, Target::Group(Group::Cursor), skin, cx);
     }
 
     fn cursor_of(osu: &FakeOsu, skin: &str) -> String {
@@ -759,9 +805,7 @@ mod tests {
         let (view, cx) = two_cursors(&osu, cx);
         click("slot-Cursor", cx);
 
-        let tile = cx.debug_bounds("tile-1").unwrap().center();
-        cx.simulate_mouse_move(tile, None, Default::default());
-        cx.run_until_parked();
+        rest_on("tile-1", cx);
 
         view.read_with(cx, |view, _| {
             let cursor = Target::Group(Group::Cursor);
@@ -770,7 +814,61 @@ mod tests {
         });
         cx.simulate_mouse_move(point(px(1.), px(1.)), None, Default::default());
         cx.run_until_parked();
-        view.read_with(cx, |view, _| assert!(view.hovered.is_none()));
+        view.read_with(cx, |view, _| assert!(view.hover.is_none()));
+    }
+
+    /// Puts the pointer on a part and waits out the hover delay.
+    fn rest_on(part: &'static str, cx: &mut VisualTestContext) {
+        let place = cx.debug_bounds(part).expect(part).center();
+        cx.simulate_mouse_move(place, None, Default::default());
+        cx.executor().advance_clock(HOVER_DELAY);
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn sweeping_across_tiles_tries_none_on(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("skin-sweep");
+        let (view, cx) = two_cursors(&osu, cx);
+        click("slot-Cursor", cx);
+
+        let tile = cx.debug_bounds("tile-1").unwrap().center();
+        cx.simulate_mouse_move(tile, None, Default::default());
+        cx.run_until_parked();
+
+        view.read_with(cx, |view, _| assert!(view.hover.is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn a_search_puts_back_the_skin_tried_on(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("skin-hover-search");
+        let (view, cx) = two_cursors(&osu, cx);
+        click("slot-Cursor", cx);
+        rest_on("tile-1", cx);
+
+        click("strip-search", cx);
+        cx.simulate_input("a");
+        cx.run_until_parked();
+
+        view.read_with(cx, |view, _| assert!(view.hover.is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn a_deleted_base_is_saved_as_a_new_skin(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("skin-base-gone");
+        let (view, cx) = two_cursors(&osu, cx);
+        set_mode(&view, Mode::ChangeSkin, cx);
+        std::fs::remove_dir_all(osu.0.join("Skins/a")).unwrap();
+
+        view.update(cx, |view, cx| {
+            view.store
+                .update(cx, |store, cx| store.reload_same_folder(cx))
+        });
+        cx.run_until_parked();
+
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.mode, Mode::NewSkin);
+            assert!(view.status.as_ref().is_some_and(Result::is_err));
+        });
     }
 
     #[gpui_kit::test]
@@ -797,7 +895,7 @@ mod tests {
     fn random_gives_every_group_a_skin(cx: &mut TestAppContext) {
         let osu = FakeOsu::new("skin-random");
         let (view, cx) = two_cursors(&osu, cx);
-        take(&view, target("cursor"), 1, cx);
+        pick_for(&view, target("cursor"), 1, cx);
 
         click("random", cx);
 
@@ -876,7 +974,7 @@ mod tests {
         let user = std::env::var("USERNAME").unwrap_or_else(|_| "player".to_owned());
         let config = osu.0.join(format!("osu!.{user}.cfg"));
         std::fs::write(&config, "Skin = a\n").unwrap();
-        view.update(cx, |view, cx| view.keep_existing(cx));
+        view.update(cx, |view, cx| view.follow_reload(cx));
         std::fs::remove_file(config).unwrap();
 
         // Drawing must not go to the disk for it.
@@ -911,7 +1009,7 @@ mod tests {
     }
 
     /// Picks the skin of this place in the list for the slot.
-    fn take(view: &Entity<SkinsView>, slot: Target, skin: usize, cx: &mut VisualTestContext) {
+    fn pick_for(view: &Entity<SkinsView>, slot: Target, skin: usize, cx: &mut VisualTestContext) {
         view.update(cx, |view, cx| {
             view.slot = Slot::Part(slot);
             let skin = view.store.read(cx).library.skins[skin].clone();
@@ -930,7 +1028,7 @@ mod tests {
         let (view, cx) = two_cursors(&osu, cx);
         let cursor = Target::Group(Group::Cursor);
         assert_eq!(value(&view, cursor, cx), "a (base)");
-        take(&view, cursor, 1, cx);
+        pick_for(&view, cursor, 1, cx);
         assert_eq!(value(&view, cursor, cx), "b");
     }
 
@@ -1011,10 +1109,10 @@ mod tests {
         let osu = FakeOsu::new("skin-element-back");
         let (view, cx) = two_cursors(&osu, cx);
         let group = Target::Group(Group::Cursor);
-        take(&view, group, 1, cx);
+        pick_for(&view, group, 1, cx);
         assert_eq!(value(&view, target("cursor"), cx), "b");
 
-        take(&view, target("cursor"), 0, cx);
+        pick_for(&view, target("cursor"), 0, cx);
 
         assert_eq!(value(&view, target("cursor"), cx), "a (base)");
         assert_eq!(value(&view, target("cursortrail"), cx), "b");
@@ -1029,8 +1127,8 @@ mod tests {
     fn choosing_the_group_keeps_the_element_chosen_in_it(cx: &mut TestAppContext) {
         let osu = FakeOsu::new("skin-element-wins");
         let (view, cx) = two_cursors(&osu, cx);
-        take(&view, target("cursor"), 1, cx);
-        take(&view, Target::Group(Group::Cursor), 0, cx);
+        pick_for(&view, target("cursor"), 1, cx);
+        pick_for(&view, Target::Group(Group::Cursor), 0, cx);
         assert_eq!(value(&view, target("cursor"), cx), "b");
 
         view.update(cx, |view, cx| view.back_to_base(target("cursor"), cx));
@@ -1059,7 +1157,7 @@ mod tests {
         (view, cx)
     }
 
-    fn result_colors(view: &Entity<SkinsView>, cx: &mut VisualTestContext) -> Colors {
+    fn mix_colors(view: &Entity<SkinsView>, cx: &mut VisualTestContext) -> Colors {
         view.read_with(cx, |view, _| view.mix.colors().clone())
     }
 
@@ -1087,7 +1185,7 @@ mod tests {
     }
 
     fn glow(view: &Entity<SkinsView>, cx: &mut VisualTestContext) -> Option<Rgb> {
-        result_colors(view, cx).get(Color::MenuGlow)
+        mix_colors(view, cx).get(Color::MenuGlow)
     }
 
     /// Replaces what a field of the picker says.
@@ -1108,14 +1206,14 @@ mod tests {
         });
         cx.run_until_parked();
 
-        assert_eq!(result_colors(&view, cx), Colors::read(BLUE));
+        assert_eq!(mix_colors(&view, cx), Colors::read(BLUE));
         view.read_with(cx, |view, _| {
             assert_eq!(view.row_value(Slot::Colors), "From b")
         });
         set_mode(&view, Mode::ChangeSkin, cx);
         click("save", cx);
         assert_eq!(ini_of(&osu, "a"), Colors::read(BLUE));
-        assert_eq!(result_colors(&view, cx), Colors::read(BLUE));
+        assert_eq!(mix_colors(&view, cx), Colors::read(BLUE));
         view.read_with(cx, |view, _| {
             assert_eq!(view.row_value(Slot::Colors), "a (base)")
         });
@@ -1129,12 +1227,9 @@ mod tests {
 
         choose(&view, glow, 0x010203, cx);
 
-        assert_eq!(
-            result_colors(&view, cx).get(Color::MenuGlow),
-            Some([1, 2, 3])
-        );
+        assert_eq!(mix_colors(&view, cx).get(Color::MenuGlow), Some([1, 2, 3]));
         click("picker-reset", cx);
-        assert_eq!(result_colors(&view, cx), Colors::read(RED));
+        assert_eq!(mix_colors(&view, cx), Colors::read(RED));
         assert!(cx.debug_bounds("picker-reset").is_none());
     }
 
@@ -1152,7 +1247,7 @@ mod tests {
         choose(&view, first, 0x010203, cx);
         click("picker-reset", cx);
 
-        assert_eq!(result_colors(&view, cx), Colors::read(RED));
+        assert_eq!(mix_colors(&view, cx), Colors::read(RED));
     }
 
     #[gpui_kit::test]
@@ -1160,7 +1255,7 @@ mod tests {
         let osu = FakeOsu::new("skin-combo");
         let (view, cx) = two_colored(&osu, cx);
         let count = |view: &Entity<SkinsView>, cx: &mut VisualTestContext| {
-            result_colors(view, cx).combo_shown().len()
+            mix_colors(view, cx).combo_shown().len()
         };
         for expected in [3, 4, 5, 6, 7, 8] {
             click("add-combo", cx);
@@ -1175,7 +1270,25 @@ mod tests {
             assert_eq!(count(&view, cx), expected);
         }
         click("back-Combo", cx);
-        assert_eq!(result_colors(&view, cx), Colors::read(RED));
+        assert_eq!(mix_colors(&view, cx), Colors::read(RED));
+    }
+
+    #[gpui_kit::test]
+    fn a_copy_with_fewer_combo_colors_chooses_the_last_one(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("skin-combo-clamp");
+        let (view, cx) = two_colored(&osu, cx);
+        open(&view, Swatch::Combo(1), cx);
+
+        // "b" has one combo color, "a" two.
+        view.update(cx, |view, cx| {
+            let b = view.store.read(cx).library.skins[1].clone();
+            view.pick(b, cx);
+        });
+        cx.run_until_parked();
+
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.swatches.chosen, Swatch::Combo(0))
+        });
     }
 
     #[gpui_kit::test]
@@ -1198,7 +1311,7 @@ mod tests {
         let osu = FakeOsu::new("skin-preview-colors");
         let (view, cx) = two_colored(&osu, cx);
         view.update(cx, |view, cx| {
-            view.options = Some(Options {
+            view.osu_options = Some(Options {
                 cursor_size: 1.0,
                 snaking_sliders: true,
                 tint_slider_ball: true,
@@ -1228,9 +1341,9 @@ mod tests {
         click("swatch-SliderBall", cx);
 
         assert!(cx.debug_bounds("color-picker").is_some());
-        assert_eq!(result_colors(&view, cx).get(Color::SliderBall), None);
+        assert_eq!(mix_colors(&view, cx).get(Color::SliderBall), None);
         retype("field-Hex", "#010203", cx);
-        let ball = result_colors(&view, cx).get(Color::SliderBall);
+        let ball = mix_colors(&view, cx).get(Color::SliderBall);
         assert_eq!(ball, Some([1, 2, 3]));
     }
 
@@ -1272,7 +1385,7 @@ mod tests {
         click("swatch-SliderBorder", cx);
         retype("field-Hex", "#010203", cx);
 
-        let colors = result_colors(&view, cx);
+        let colors = mix_colors(&view, cx);
         assert_eq!(colors.get(Color::SliderBorder), Some([1, 2, 3]));
         assert_eq!(colors.get(Color::MenuGlow), Some([253, 0, 0]));
     }
@@ -1337,7 +1450,7 @@ mod tests {
         cx.simulate_keystrokes("delete");
         cx.run_until_parked();
 
-        assert_eq!(result_colors(&view, cx).combo, [[254, 0, 0]]);
+        assert_eq!(mix_colors(&view, cx).combo, [[254, 0, 0]]);
     }
 
     #[gpui_kit::test]
@@ -1450,7 +1563,7 @@ mod tests {
         let view = cx.update(|window, cx| {
             let view = cx.new(|cx| SkinsView::new(store.clone(), window, cx));
             holder.update(cx, |holder, _| holder.0 = Some(view.clone()));
-            view.update(cx, |view, cx| view.keep_existing(cx));
+            view.update(cx, |view, cx| view.follow_reload(cx));
             window.refresh();
             window.draw(cx).clear(cx);
             view

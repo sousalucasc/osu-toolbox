@@ -12,7 +12,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::tile::{render_tile_art, tile_art};
-use super::{SkinsView, Slot};
+use super::{SkinsView, Slot, HOVER_DELAY};
 use crate::osu::skin::Skin;
 use crate::ui::{clipped, count, empty, icon, panel, tab_stop, watch_size};
 
@@ -21,6 +21,8 @@ const TILE_GAP: f32 = 8.0;
 /// How much of the next tile shows past the edge, to say there are more.
 const PEEK: f32 = 24.0;
 const MIN_TILE_WIDTH: f32 = 112.0;
+/// Scroll offsets this close to an end count as at it.
+const END_TOLERANCE: f32 = 0.5;
 
 /// The width of a tile in a row this wide: as many whole tiles as fit, with a
 /// slice of the next one showing.
@@ -33,6 +35,11 @@ pub(super) fn tile_width(row_width: f32) -> f32 {
 /// From one tile's left edge to the next one's.
 fn tile_step(row_width: f32) -> f32 {
     tile_width(row_width) + TILE_GAP
+}
+
+/// How wide all the tiles are together.
+fn content_width(total: usize, row_width: f32) -> f32 {
+    total as f32 * tile_step(row_width) - TILE_GAP
 }
 
 /// The places in the row that are at least partly in sight.
@@ -66,16 +73,20 @@ impl Strip {
     }
 
     fn scroll_to(&self, scrolled: f32, total: usize) {
-        let content = total as f32 * tile_step(self.row_width) - TILE_GAP;
-        let furthest = (content - self.row_width).max(0.0);
+        let furthest = (content_width(total, self.row_width) - self.row_width).max(0.0);
         let x = scrolled.clamp(0.0, furthest);
         self.scroll.set_offset(point(px(-x), px(0.)));
     }
 
-    /// Scrolls by one tile, back with a negative `tiles`.
-    fn scroll_by(&self, tiles: f32, total: usize) {
+    /// Scrolls by `count` tiles, back when it is negative.
+    fn scroll_by_tiles(&self, count: isize, total: usize) {
         let step = tile_step(self.row_width);
-        self.scroll_to(self.scrolled() + tiles * step, total);
+        self.scroll_to(self.scrolled() + count as f32 * step, total);
+    }
+
+    /// Pulls the row back in when it has fewer tiles than before.
+    pub fn keep_in_bounds(&self, total: usize) {
+        self.scroll_to(self.scrolled(), total);
     }
 
     /// Scrolls the least that brings the tile of this place into sight.
@@ -92,12 +103,12 @@ impl Strip {
     }
 
     fn is_at_start(&self) -> bool {
-        self.scrolled() <= 0.5
+        self.scrolled() <= END_TOLERANCE
     }
 
     fn is_at_end(&self, total: usize) -> bool {
-        let content = total as f32 * tile_step(self.row_width) - TILE_GAP;
-        self.scrolled() + self.row_width >= content - 0.5
+        let content = content_width(total, self.row_width);
+        self.scrolled() + self.row_width >= content - END_TOLERANCE
     }
 }
 
@@ -144,8 +155,8 @@ impl SkinsView {
             .tooltip("Earlier skins")
             .disabled(self.strip.is_at_start())
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.strip.scroll_by(-1.0, shown);
-                cx.notify();
+                this.strip.scroll_by_tiles(-1, shown);
+                this.stop_hover(cx);
             }));
         let later = Button::new("strip-later")
             .debug_selector(|| "strip-later".into())
@@ -156,8 +167,8 @@ impl SkinsView {
             .tooltip("Later skins")
             .disabled(self.strip.is_at_end(shown))
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.strip.scroll_by(1.0, shown);
-                cx.notify();
+                this.strip.scroll_by_tiles(1, shown);
+                this.stop_hover(cx);
             }));
         strip.child(header).child(
             h_flex()
@@ -177,12 +188,9 @@ impl SkinsView {
             |this: &Self| this.strip.row_width,
             |seen| seen.width,
             |this, width, cx| {
-                let first_time = this.strip.row_width == 0.0;
                 this.strip.row_width = width;
-                // Until now there was no knowing where the chosen tile is.
-                if first_time {
-                    this.scroll_to_choice(cx);
-                }
+                // Tiles change width with the row, so the chosen one moves.
+                this.scroll_to_choice(cx);
                 cx.notify();
             },
         );
@@ -215,8 +223,8 @@ impl SkinsView {
         let in_sight = tiles_in_sight(self.strip.scrolled(), self.strip.row_width, total);
         let tiles: Vec<_> = in_sight
             .map(|place| {
-                let ix = self.shown_skins[place];
-                self.render_tile(ix, cx)
+                let skin_ix = self.shown_skins[place];
+                self.render_tile(skin_ix, cx)
                     .absolute()
                     .top_0()
                     .left(px(place as f32 * step))
@@ -235,22 +243,22 @@ impl SkinsView {
                     div()
                         .relative()
                         .h_full()
-                        .w(px(total as f32 * step - TILE_GAP))
+                        .w(px(content_width(total, self.strip.row_width)))
                         .children(tiles),
                 ),
         )
     }
 
     /// One skin's version of the selected part, and its name.
-    fn render_tile(&self, ix: usize, cx: &mut Context<Self>) -> Stateful<Div> {
-        let skin = self.store.read(cx).library.skins[ix].clone();
+    fn render_tile(&self, skin_ix: usize, cx: &mut Context<Self>) -> Stateful<Div> {
+        let skin = self.store.read(cx).library.skins[skin_ix].clone();
         let chosen = self.source(self.slot).is_some_and(|s| s.dir == skin.dir);
         let art = render_tile_art(tile_art(&skin, self.slot), cx);
         let theme = cx.theme();
         let (hovered, clicked) = (skin.clone(), skin.clone());
         v_flex()
-            .id(("tile", ix))
-            .debug_selector(move || format!("tile-{ix}"))
+            .id(("tile", skin_ix))
+            .debug_selector(move || format!("tile-{skin_ix}"))
             .role(Role::ListBoxOption)
             .aria_label(tile_description(&skin, self.slot))
             .aria_selected(chosen)
@@ -262,12 +270,14 @@ impl SkinsView {
             .border_2()
             .rounded(theme.radius)
             .cursor_pointer()
-            .map(|el| match chosen {
-                true => el.border_color(theme.primary).bg(theme.list_active),
-                false => el
-                    .border_color(transparent_black())
-                    .bg(theme.list_hover)
-                    .hover(|s| s.bg(theme.list_active)),
+            .map(|el| {
+                if chosen {
+                    el.border_color(theme.primary).bg(theme.list_active)
+                } else {
+                    el.border_color(transparent_black())
+                        .bg(theme.list_hover)
+                        .hover(|s| s.bg(theme.list_active))
+                }
             })
             .child(
                 div()
@@ -280,7 +290,7 @@ impl SkinsView {
                     .child(art),
             )
             .child(
-                clipped(("tile-name", ix), skin.name.clone())
+                clipped(("tile-name", skin_ix), skin.name.clone())
                     .w_full()
                     .text_center()
                     .text_xs(),
@@ -291,18 +301,29 @@ impl SkinsView {
             .on_click(cx.listener(move |this, _, _, cx| this.pick(clicked.clone(), cx)))
     }
 
-    /// The stage shows the skin under the pointer, without choosing it.
+    /// The stage tries on the skin the pointer rests on, after a moment.
     fn hover_tile(&mut self, skin: &Arc<Skin>, is_hovered: bool, cx: &mut Context<Self>) {
-        let is_this = |hovered: &Arc<Skin>| hovered.dir == skin.dir;
-        if is_hovered {
-            if !self.hovered.as_ref().is_some_and(is_this) {
-                self.hovered = Some(skin.clone());
-                cx.notify();
+        let is_tried_on = self.hover.as_ref().is_some_and(|h| h.skin.dir == skin.dir);
+        let is_waiting = self
+            .hover_wait
+            .as_ref()
+            .is_some_and(|(dir, _)| *dir == skin.dir);
+        if !is_hovered {
+            if is_tried_on || is_waiting {
+                self.stop_hover(cx);
             }
-        } else if self.hovered.as_ref().is_some_and(is_this) {
-            self.hovered = None;
-            cx.notify();
+            return;
         }
+        if is_tried_on || is_waiting {
+            return;
+        }
+        let dir = skin.dir.clone();
+        let skin = skin.clone();
+        let wait = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(HOVER_DELAY).await;
+            this.update(cx, |this, cx| this.try_on(skin, cx)).ok();
+        });
+        self.hover_wait = Some((dir, wait));
     }
 
     /// Left and Right, or Up and Down, pick the skin before or after.
@@ -313,7 +334,7 @@ impl SkinsView {
             _ => return,
         };
         cx.stop_propagation();
-        self.step_skin(step, cx);
+        self.pick_neighbor_skin(step, cx);
     }
 
     /// The place in the row of the skin chosen for the slot.
@@ -327,7 +348,7 @@ impl SkinsView {
 
     /// Picks the skin `step` tiles away, stopping at both ends. With none
     /// picked yet, it starts at the first.
-    pub(super) fn step_skin(&mut self, step: isize, cx: &mut Context<Self>) {
+    pub(super) fn pick_neighbor_skin(&mut self, step: isize, cx: &mut Context<Self>) {
         let last = self.shown_skins.len().saturating_sub(1);
         let place = match self.chosen_place(cx) {
             Some(place) => place.saturating_add_signed(step).min(last),
@@ -337,12 +358,13 @@ impl SkinsView {
             return;
         };
         let skin = self.store.read(cx).library.skins[ix].clone();
+        self.stop_hover(cx);
         self.pick(skin, cx);
         self.strip.bring_into_sight(place, self.shown_skins.len());
     }
 
     /// The skins whose name has what the search says, in the library's order.
-    pub(super) fn find_shown_skins(&mut self, cx: &App) {
+    pub(super) fn refresh_shown_skins(&mut self, cx: &App) {
         let query = self.search.read(cx).value().trim().to_lowercase();
         let skins = &self.store.read(cx).library.skins;
         self.shown_skins = (0..skins.len())

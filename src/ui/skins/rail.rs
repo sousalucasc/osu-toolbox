@@ -10,7 +10,7 @@ use gpui_kit::*;
 use super::{back_button, group_label, SkinsView, Slot};
 use crate::osu::skin::element::{ElementId, Group};
 use crate::osu::skin::Target;
-use crate::ui::{clipped, icon, panel, tab_stop};
+use crate::ui::{clipped, count, icon, panel, tab_stop};
 
 /// The height of a row of the base, a group or the colors.
 const PART_ROW_HEIGHT: f32 = 48.0;
@@ -32,20 +32,66 @@ fn every_slot() -> Vec<Slot> {
 }
 
 impl SkinsView {
+    /// Whether the row of the slot has something that is not the base's.
+    pub(super) fn differs_from_base(&self, slot: Slot) -> bool {
+        match slot {
+            Slot::Base => false,
+            Slot::Part(target) => self.mix.differs(target),
+            Slot::Colors => self.mix.count_changed_colors() > 0,
+        }
+    }
+
+    /// What a row says under its name: where the part comes from.
+    pub(super) fn row_value(&self, slot: Slot) -> String {
+        match slot {
+            Slot::Base => match self.mix.base() {
+                Some(base) => base.name.clone(),
+                None => "Choose a skin".to_owned(),
+            },
+            Slot::Part(target) => self.part_value(target),
+            Slot::Colors => self.colors_value(),
+        }
+    }
+
+    /// What a part that is the base's says.
+    pub(super) fn base_value(&self) -> String {
+        match self.mix.base() {
+            Some(base) => format!("{} (base)", base.name),
+            None => "Same as base".to_owned(),
+        }
+    }
+
+    fn part_value(&self, target: Target) -> String {
+        let own = self.mix.other_than_base(target).map(|skin| &*skin.name);
+        let apart = match target {
+            Target::Group(group) => self.mix.elements_from_elsewhere(group),
+            Target::Element(_) => 0,
+        };
+        if apart == 0 {
+            return own.map_or_else(|| self.base_value(), str::to_owned);
+        }
+        let apart = count(apart, "element changed", "elements changed");
+        match own {
+            Some(name) => format!("{name}, {apart}"),
+            None => apart,
+        }
+    }
+
     pub(super) fn render_rail(&self, cx: &mut Context<Self>) -> Div {
-        let mut rows = vec![
-            self.render_part_row(Slot::Base, cx).into_any_element(),
-            div().flex_shrink_0().h(px(BASE_GAP)).into_any_element(),
-        ];
-        for group in Group::ALL {
-            let slot = Slot::Part(Target::Group(group));
-            rows.push(self.render_part_row(slot, cx).into_any_element());
-            if self.open.contains(&group) {
-                let elements = group.elements();
-                rows.extend(elements.map(|id| self.render_element_row(id, cx).into_any_element()));
+        let mut rows = Vec::new();
+        for slot in every_slot() {
+            match slot {
+                Slot::Part(Target::Element(id)) => {
+                    if self.open_groups.contains(&id.element().group) {
+                        rows.push(self.render_element_row(id, cx).into_any_element());
+                    }
+                }
+                _ => rows.push(self.render_part_row(slot, cx).into_any_element()),
+            }
+            if slot == Slot::Base {
+                rows.push(div().flex_shrink_0().h(px(BASE_GAP)).into_any_element());
             }
         }
-        rows.push(self.render_part_row(Slot::Colors, cx).into_any_element());
         panel(cx).size_full().child(
             v_flex()
                 .id("parts")
@@ -61,7 +107,12 @@ impl SkinsView {
     }
 
     /// What a row of a part and one of an element share.
-    fn rail_row(&self, row: Stateful<Div>, slot: Slot, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn style_rail_row(
+        &self,
+        row: Stateful<Div>,
+        slot: Slot,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let label = slot.label();
         let active = self.slot == slot;
         let value = self.row_value(slot);
@@ -83,11 +134,11 @@ impl SkinsView {
             .on_click(cx.listener(move |this, _, window, cx| this.select(slot, window, cx)))
     }
 
-    fn render_back_to_base(&self, slot: Slot, cx: &mut Context<Self>) -> Option<Button> {
+    fn render_back_to_base_button(&self, slot: Slot, cx: &mut Context<Self>) -> Option<Button> {
         match slot {
             Slot::Base => None,
             Slot::Part(target) => self.mix.differs(target).then(|| {
-                back_button("undo").on_click(cx.listener(move |this, _, _, cx| {
+                back_button("back-to-base").on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.back_to_base(target, cx);
                 }))
@@ -97,8 +148,8 @@ impl SkinsView {
     }
 
     fn render_chevron(&self, group: Group, cx: &mut Context<Self>) -> Button {
-        let open = self.open.contains(&group);
-        let label = group_label(group).0;
+        let open = self.open_groups.contains(&group);
+        let label = group_label(group);
         let (icon_name, action) = if open {
             ("chevron-down", "Hide elements")
         } else {
@@ -145,8 +196,8 @@ impl SkinsView {
                 }));
             chevron = Some(self.render_chevron(group, cx));
         }
-        let back_to_base = self.render_back_to_base(slot, cx);
-        self.rail_row(row, slot, cx)
+        let back_to_base = self.render_back_to_base_button(slot, cx);
+        self.style_rail_row(row, slot, cx)
             .h(px(PART_ROW_HEIGHT))
             .child(
                 icon(slot.icon())
@@ -172,14 +223,14 @@ impl SkinsView {
     fn render_element_row(&self, id: ElementId, cx: &mut Context<Self>) -> impl IntoElement {
         let slot = Slot::Part(Target::Element(id));
         let label = id.element().label;
-        let group = group_label(id.element().group).0;
+        let group = group_label(id.element().group);
         let value = self.row_value(slot);
         let value_color = value_color(self.differs_from_base(slot), cx);
-        let back_to_base = self.render_back_to_base(slot, cx);
+        let back_to_base = self.render_back_to_base_button(slot, cx);
         let row = div()
             .id(("element", id.index()))
             .debug_selector(move || format!("element-{group}-{label}"));
-        self.rail_row(row, slot, cx)
+        self.style_rail_row(row, slot, cx)
             .h(px(ELEMENT_ROW_HEIGHT))
             .pl(px(ELEMENT_INDENT))
             .child(
@@ -207,24 +258,19 @@ impl SkinsView {
                          _: &mut Window,
                          cx: &mut Context<_>| {
             let this = view.read(cx);
-            let items: Vec<_> = every_slot()
-                .into_iter()
-                .map(|slot| {
-                    let indent = if slot.is_element() { "      " } else { "" };
-                    let label = format!("{indent}{} · {}", slot.label(), this.row_value(slot));
-                    let view = view.clone();
-                    PopupMenuItem::new(label)
-                        .checked(this.slot == slot)
-                        .on_click(move |_, window, cx| {
-                            view.update(cx, |this, cx| this.select(slot, window, cx))
-                        })
-                })
-                .collect();
-            items
-                .into_iter()
-                .fold(menu.scrollable(true).max_h(px(360.)), |menu, item| {
-                    menu.item(item)
-                })
+            let mut menu = menu.scrollable(true).max_h(px(360.));
+            for slot in every_slot() {
+                let indent = if slot.is_element() { "      " } else { "" };
+                let label = format!("{indent}{} · {}", slot.label(), this.row_value(slot));
+                let view = view.clone();
+                let item = PopupMenuItem::new(label)
+                    .checked(this.slot == slot)
+                    .on_click(move |_, window, cx| {
+                        view.update(cx, |this, cx| this.select(slot, window, cx))
+                    });
+                menu = menu.item(item);
+            }
+            menu
         };
         h_flex()
             .flex_shrink_0()
@@ -242,7 +288,7 @@ impl SkinsView {
                 ),
             )
             .children(
-                self.render_back_to_base(slot, cx)
+                self.render_back_to_base_button(slot, cx)
                     .map(|button| button.outline()),
             )
     }

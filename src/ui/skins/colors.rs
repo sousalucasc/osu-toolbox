@@ -1,5 +1,5 @@
-//! The Colors part of the mix: in the strip, the combo colors big, the other
-//! colors in a list, and the picker of the chosen one beside them.
+//! The color studio, shown instead of the strip: combo colors big, the other
+//! colors two to a row, and the chosen one's picker.
 
 use std::sync::Arc;
 
@@ -130,8 +130,10 @@ const SINGLE_SWATCH_SIZE: f32 = 16.0;
 impl SkinsView {
     pub(super) fn colors_value(&self) -> String {
         let changed = self.mix.count_changed_colors();
+        if changed == 0 {
+            return self.base_value();
+        }
         match &self.colors_from {
-            _ if changed == 0 => self.base_value(),
             Some(skin) => format!("From {}", skin.name),
             None => count(changed, "color changed", "colors changed"),
         }
@@ -157,6 +159,15 @@ impl SkinsView {
     /// Keeps the picker on its swatch's color when something else changes
     /// it, such as a reload of the skins.
     pub(super) fn sync_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A copy or a new base can leave fewer combo colors than the place
+        // that was chosen: the last one takes its place.
+        if let Swatch::Combo(place) = self.swatches.chosen {
+            let combo_len = self.mix.colors().combo_shown().len();
+            if place >= combo_len && combo_len > 0 {
+                self.choose_swatch(Swatch::Combo(combo_len - 1), window, cx);
+                return;
+            }
+        }
         let color = self.swatches.chosen.value_in(self.mix.colors());
         if let Some(color) = color {
             self.swatches
@@ -184,8 +195,7 @@ impl SkinsView {
 
     fn colors_edited(&mut self, cx: &mut Context<Self>) {
         self.colors_from = None;
-        self.status = None;
-        cx.notify();
+        self.mix_changed(cx);
     }
 
     fn set_color(&mut self, swatch: Swatch, rgb: Rgb, cx: &mut Context<Self>) {
@@ -212,9 +222,10 @@ impl SkinsView {
     }
 
     fn set_combo(&mut self, combo: Vec<Rgb>, cx: &mut Context<Self>) {
+        // The base's own combo is no choice at all.
         let is_of_mix = self.mix.colors_before_choices().combo_shown() == combo;
-        self.mix
-            .edit_colors(|chosen| chosen.combo = (!is_of_mix).then_some(combo));
+        let choice = if is_of_mix { None } else { Some(combo) };
+        self.mix.edit_colors(|chosen| chosen.combo = choice);
         self.colors_edited(cx);
     }
 
@@ -281,7 +292,7 @@ impl SkinsView {
 
     pub(super) fn render_all_colors_back(&self, cx: &mut Context<Self>) -> Option<Button> {
         let button = || {
-            back_button("undo").on_click(cx.listener(|this, _, _, cx| {
+            back_button("back-to-base").on_click(cx.listener(|this, _, _, cx| {
                 cx.stop_propagation();
                 this.clear_chosen_colors();
                 this.colors_edited(cx);
@@ -290,7 +301,7 @@ impl SkinsView {
         (self.mix.count_changed_colors() > 0).then(button)
     }
 
-    /// The strip of Colors: the swatches beside the picker of the chosen one.
+    /// The swatches beside the picker of the chosen one.
     pub(super) fn render_color_studio(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let lists = v_flex()
             .flex_1()
@@ -503,11 +514,7 @@ impl SkinsView {
                         let view = view.clone();
                         let name = skin.name.clone();
                         menu.item(PopupMenuItem::new(name).on_click(move |_, _, cx| {
-                            view.update(cx, |this, cx| {
-                                this.copy_colors(skin.clone());
-                                this.status = None;
-                                cx.notify();
-                            })
+                            view.update(cx, |this, cx| this.pick(skin.clone(), cx))
                         }))
                     })
                 }),

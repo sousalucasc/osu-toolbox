@@ -58,9 +58,10 @@ fn group_art(skin: &Skin, group: Group) -> TileArt {
             let digits: Vec<_> = (1..=4)
                 .filter_map(|digit| skin.score_number(digit))
                 .collect();
-            match digits.is_empty() {
-                true => TileArt::Missing("1234"),
-                false => TileArt::Row(digits),
+            if digits.is_empty() {
+                TileArt::Missing("1234")
+            } else {
+                TileArt::Row(digits)
             }
         }
         Group::Health => {
@@ -92,9 +93,10 @@ fn circle_art(skin: &Skin, what: &'static str) -> TileArt {
 }
 
 fn stack(layers: Vec<PathBuf>, what: &'static str) -> TileArt {
-    match layers.is_empty() {
-        true => TileArt::Missing(what),
-        false => TileArt::Stack(layers),
+    if layers.is_empty() {
+        TileArt::Missing(what)
+    } else {
+        TileArt::Stack(layers)
     }
 }
 

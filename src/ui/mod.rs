@@ -108,17 +108,17 @@ pub fn watch_width<V: 'static>(
 }
 
 /// Covers its parent to learn something of the size `view` is painted at
-/// there: what `read` takes from it. `learn` runs only when that differs
+/// there: what `from_size` takes from it. `learn` runs only when that differs
 /// from what `known` says.
 pub fn watch_size<V: 'static, T: PartialEq + Copy + 'static>(
     view: Entity<V>,
     known: impl Fn(&V) -> T + 'static,
-    read: impl Fn(Size<f32>) -> T + 'static,
+    from_size: impl Fn(Size<f32>) -> T + 'static,
     learn: impl Fn(&mut V, T, &mut Context<V>) + 'static,
 ) -> impl IntoElement {
     let learn = std::rc::Rc::new(learn);
     let measure = move |bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App| {
-        let seen = read(size(
+        let seen = from_size(size(
             f32::from(bounds.size.width),
             f32::from(bounds.size.height),
         ));

@@ -48,11 +48,10 @@ impl SkinsView {
         cx.notify();
     }
 
-    fn random(&mut self, cx: &mut Context<Self>) {
+    fn randomize_parts(&mut self, cx: &mut Context<Self>) {
         let skins = self.store.read(cx).library.skins.clone();
         randomize(&mut self.mix, &skins, random_below);
-        self.status = None;
-        cx.notify();
+        self.mix_changed(cx);
     }
 
     fn change_base_label(&self) -> String {
@@ -65,8 +64,8 @@ impl SkinsView {
     /// The split button's main half does what its menu chose.
     fn save_as_chosen(&mut self, cx: &mut Context<Self>) {
         match self.mode {
-            Mode::NewSkin => self.create(cx),
-            Mode::ChangeSkin => self.save(cx),
+            Mode::NewSkin => self.create_new_skin(cx),
+            Mode::ChangeSkin => self.save_into_base(cx),
         }
     }
 
@@ -146,14 +145,19 @@ impl SkinsView {
     }
 
     fn render_reset_button(&self, cx: &mut Context<Self>) -> Button {
-        let has_no_choices =
-            !self.mix.has_swaps() && *self.mix.color_choices() == ColorChoices::default();
         Button::new("reset")
             .debug_selector(|| "reset".into())
             .ghost()
             .label("Start over")
-            .disabled(has_no_choices && self.is_base_in_use())
+            .disabled(self.nothing_to_start_over())
             .on_click(cx.listener(|this, _, _, cx| this.start_over(cx)))
+    }
+
+    /// Nothing is swapped, no color chosen, and the base is the skin in use.
+    fn nothing_to_start_over(&self) -> bool {
+        let has_no_choices =
+            !self.mix.has_swaps() && *self.mix.color_choices() == ColorChoices::default();
+        has_no_choices && self.is_base_in_use()
     }
 
     fn render_save_button(&self, has_name: bool, cx: &mut Context<Self>) -> DropdownButton {
@@ -161,7 +165,7 @@ impl SkinsView {
             Mode::NewSkin => NEW_SKIN_LABEL.to_owned(),
             Mode::ChangeSkin => self.change_base_label(),
         };
-        let busy = self.creating || self.store.read(cx).is_writing_skin();
+        let busy = self.is_busy(cx);
         let main = Button::new("save")
             .debug_selector(|| "save".into())
             .primary()
@@ -177,15 +181,9 @@ impl SkinsView {
             .button(main)
             .menu_accessibility_label("Ways to save")
             .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
-                let choice =
-                    |label: String, choice: Mode| {
-                        let view = view.clone();
-                        PopupMenuItem::new(label).checked(mode == choice).on_click(
-                            move |_, _, cx| view.update(cx, |this, cx| this.set_mode(choice, cx)),
-                        )
-                    };
-                menu.item(choice(NEW_SKIN_LABEL.to_owned(), Mode::NewSkin))
-                    .item(choice(change_label.clone(), Mode::ChangeSkin))
+                let new_skin = mode_item(&view, NEW_SKIN_LABEL.to_owned(), Mode::NewSkin, mode);
+                let change = mode_item(&view, change_label.clone(), Mode::ChangeSkin, mode);
+                menu.item(new_skin).item(change)
             })
     }
 
@@ -206,7 +204,7 @@ impl SkinsView {
             .icon(icon("shuffle"))
             .accessibility_label("Random")
             .tooltip("Random: each part from any skin")
-            .on_click(cx.listener(|this, _, _, cx| this.random(cx)));
+            .on_click(cx.listener(|this, _, _, cx| this.randomize_parts(cx)));
         let actions = h_flex()
             .flex_shrink(1.)
             .min_w_0()
@@ -223,13 +221,24 @@ impl SkinsView {
             .flex_wrap()
             .items_center()
             .justify_end()
-            .map(|el| match short {
-                true => el.px_2().py(px(6.)).gap_1(),
-                false => el.px_3().py_2().gap_x_6().gap_y_2(),
+            .map(|el| {
+                if short {
+                    el.px_2().py(px(6.)).gap_1()
+                } else {
+                    el.px_3().py_2().gap_x_6().gap_y_2()
+                }
             })
             .child(self.render_hints(has_name, short, cx))
             .child(actions)
     }
+}
+
+/// A way to save in the split button's menu, checked when it is the one set.
+fn mode_item(view: &Entity<SkinsView>, label: String, mode: Mode, set: Mode) -> PopupMenuItem {
+    let view = view.clone();
+    PopupMenuItem::new(label)
+        .checked(mode == set)
+        .on_click(move |_, _, cx| view.update(cx, |this, cx| this.set_mode(mode, cx)))
 }
 
 #[cfg(test)]

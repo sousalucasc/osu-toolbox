@@ -7,6 +7,8 @@ mod batch;
 mod pipelines;
 mod textures;
 
+use std::error::Error;
+
 use gpui_kit::{size, Bounds, DevicePixels, Pixels, Window};
 use gpui_renderer_wgpu::{wgpu, wgpu_context, WgpuContext, WgpuDynamicTexture};
 
@@ -30,9 +32,10 @@ pub struct Painter {
 }
 
 impl Painter {
-    /// `None` where GPUI does not draw with wgpu, such as in tests.
+    /// `None` where GPUI does not draw with wgpu, such as in tests, and while
+    /// its GPU is gone.
     pub fn new() -> Option<Self> {
-        let context = wgpu_context()?;
+        let context = wgpu_context().filter(|context| !context.device_lost())?;
         let device = &context.device;
         let pipelines = Pipelines::new(device, context.color_texture_format());
         let target_size = new_buffer(device, 16, wgpu::BufferUsages::UNIFORM);
@@ -81,28 +84,7 @@ impl Painter {
         size: (usize, usize),
         background: Color,
         draws: &[Draw],
-    ) {
-        if let Err(error) = self.try_render(window, size, background, draws) {
-            eprintln!("Could not draw the skin preview: {error}");
-        }
-    }
-
-    /// Puts the picture on screen. To be called while GPUI paints.
-    pub fn paint(&self, window: &mut Window, bounds: Bounds<Pixels>) {
-        if let Some((_, target)) = &self.target {
-            if let Err(error) = target.paint(window, bounds) {
-                eprintln!("Could not show the skin preview: {error}");
-            }
-        }
-    }
-
-    fn try_render(
-        &mut self,
-        window: &mut Window,
-        size: (usize, usize),
-        background: Color,
-        draws: &[Draw],
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn Error>> {
         self.fit_target(size)?;
         let batch = Batch::new(draws);
         self.upload(size, &batch);
@@ -116,7 +98,15 @@ impl Painter {
         Ok(())
     }
 
-    fn fit_target(&mut self, wanted: (usize, usize)) -> Result<(), Box<dyn std::error::Error>> {
+    /// Puts the picture on screen. To be called while GPUI paints.
+    pub fn paint(&self, window: &mut Window, bounds: Bounds<Pixels>) -> Result<(), Box<dyn Error>> {
+        if let Some((_, target)) = &self.target {
+            target.paint(window, bounds)?;
+        }
+        Ok(())
+    }
+
+    fn fit_target(&mut self, wanted: (usize, usize)) -> Result<(), Box<dyn Error>> {
         if self.size() != Some(wanted) {
             let (width, height) = (DevicePixels(wanted.0 as i32), DevicePixels(wanted.1 as i32));
             let texture = self.context.create_dynamic_texture(size(width, height))?;

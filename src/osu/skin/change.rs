@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use super::color::ColorChoices;
 #[cfg(test)]
 use super::color::Colors;
-use super::{Choices, Skin, Target, STAGING_PREFIX};
+use super::{ini, Choices, Skin, Target, STAGING_PREFIX};
 
 /// How many backups of each skin stay on disk.
 const BACKUPS_KEPT: usize = 5;
@@ -39,7 +39,7 @@ struct Plan {
 
 enum Content {
     CopyOf(PathBuf),
-    Text(String),
+    Bytes(Vec<u8>),
 }
 
 /// Writes the swapped groups and elements, and the chosen colors, into `skin`.
@@ -181,7 +181,8 @@ fn plan_changes(skin: &Skin, swaps: &[(Target, &Skin)], colors: &ColorChoices) -
     };
     let new_ini = colors.apply(choices.settings(ini.clone()));
     if new_ini != ini {
-        writes.push((ini_name(skin), Content::Text(new_ini)));
+        let bytes = ini::encode(&new_ini, skin.ini_encoding);
+        writes.push((ini_name(skin), Content::Bytes(bytes)));
     }
     Plan { writes, removals }
 }
@@ -294,9 +295,9 @@ fn stage(plan: &Plan, staging: &Path) -> io::Result<()> {
         let to = staging.join(file);
         match content {
             Content::CopyOf(from) => copy_into_place(from, &to)?,
-            Content::Text(text) => {
+            Content::Bytes(bytes) => {
                 create_parent(&to)?;
-                std::fs::write(to, text)?;
+                std::fs::write(to, bytes)?;
             }
         }
     }
@@ -832,5 +833,21 @@ mod tests {
             !names.iter().any(|n| n.contains(STAGING_PREFIX)),
             "{names:?}"
         );
+    }
+
+    #[test]
+    fn lines_of_an_ini_that_is_not_utf8_keep_their_bytes() {
+        let root = tempfile::tempdir().unwrap();
+        let (mine, other) = two_skins(root.path());
+        // Latin-1, as old editors on Windows save it.
+        let ini = b"[General]\nName: caf\xe9 \x96 \xc3\nCursorRotate: 1\n";
+        std::fs::write(mine.dir.join("skin.ini"), ini).unwrap();
+        let mine = Skin::load(mine.dir).unwrap();
+
+        change_cursor_and_circles(root.path(), &mine, &other);
+
+        let after = std::fs::read(mine.dir.join("skin.ini")).unwrap();
+        let name = b"Name: caf\xe9 \x96 \xc3\r\n";
+        assert!(after.windows(name.len()).any(|w| w == name), "{after:?}");
     }
 }

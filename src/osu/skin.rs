@@ -12,6 +12,7 @@ use element::{ElementId, Font, Fonts, Group};
 pub mod change;
 pub mod color;
 pub mod element;
+mod ini;
 
 /// What a swap is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -26,6 +27,7 @@ pub struct Skin {
     pub name: String,
     pub dir: PathBuf,
     ini: String,
+    ini_encoding: ini::Encoding,
     /// Relative paths, with `/`, as they are on disk.
     files: Vec<String>,
     /// Position of each file by its name in lowercase. The app asks for these
@@ -52,11 +54,11 @@ impl Skin {
         let mut files = Vec::new();
         list_files(&dir, "", &mut files)?;
         files.sort();
-        let ini = files
+        let (ini, ini_encoding) = files
             .iter()
             .find(|f| f.eq_ignore_ascii_case("skin.ini"))
             .and_then(|f| std::fs::read(dir.join(f)).ok())
-            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .map(|bytes| ini::decode(&bytes))
             .unwrap_or_default();
         let prefix = |key: &str, default: &str| {
             let chosen = ini_get(&ini, key).map(|v| v.replace('\\', "/").to_lowercase());
@@ -78,6 +80,7 @@ impl Skin {
             combo_prefix: prefix("ComboPrefix", "score"),
             colors: Colors::read(&ini),
             ini,
+            ini_encoding,
             files,
         };
         skin.count_files();
@@ -434,7 +437,11 @@ fn copy_parts(
         base.ini.clone()
     };
     ini = ini_set(&ini, "Name", Some(name));
-    std::fs::write(target.join("skin.ini"), colors.apply(choices.settings(ini)))
+    let ini = colors.apply(choices.settings(ini));
+    std::fs::write(
+        target.join("skin.ini"),
+        ini::encode(&ini, base.ini_encoding),
+    )
 }
 
 fn copy_new(skin: &Skin, file: &str, to: &Path) -> io::Result<()> {
@@ -445,6 +452,11 @@ fn copy_new(skin: &Skin, file: &str, to: &Path) -> io::Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     std::fs::copy(skin.dir.join(file), to).map(drop)
+}
+
+/// A line without the spaces around it and the byte order mark of a first line.
+fn without_mark(line: &str) -> &str {
+    line.trim_start_matches('\u{feff}').trim()
 }
 
 fn ini_entry(line: &str) -> Option<(&str, &str)> {
@@ -461,8 +473,9 @@ fn ini_entry(line: &str) -> Option<(&str, &str)> {
 fn ini_settings(ini: &str) -> impl Iterator<Item = (&str, &str)> {
     let mut mania = false;
     ini.lines().filter_map(move |line| {
-        if line.trim().starts_with('[') {
-            mania = line.trim().eq_ignore_ascii_case("[mania]");
+        let header = without_mark(line);
+        if header.starts_with('[') {
+            mania = header.eq_ignore_ascii_case("[mania]");
             return None;
         }
         let entry = ini_entry(line).filter(|(_, value)| !value.is_empty());
@@ -491,8 +504,8 @@ fn ini_set(ini: &str, key: &str, value: Option<&str>) -> String {
     let mut lines: Vec<String> = Vec::new();
     let mut mania = false;
     for line in ini.lines() {
-        if line.trim().starts_with('[') {
-            mania = line.trim().eq_ignore_ascii_case("[mania]");
+        if without_mark(line).starts_with('[') {
+            mania = without_mark(line).eq_ignore_ascii_case("[mania]");
         }
         let same = ini_entry(line).is_some_and(|(k, _)| k.eq_ignore_ascii_case(key));
         if mania || !same {
@@ -503,7 +516,7 @@ fn ini_set(ini: &str, key: &str, value: Option<&str>) -> String {
         let entry = format!("{key}: {value}");
         match lines
             .iter()
-            .position(|l| l.trim().eq_ignore_ascii_case(section))
+            .position(|l| without_mark(l).eq_ignore_ascii_case(section))
         {
             Some(ix) => lines.insert(ix + 1, entry),
             None => {
@@ -529,6 +542,20 @@ mod tests {
         }
         std::fs::write(dir.join("skin.ini"), ini).unwrap();
         Skin::load(dir).unwrap()
+    }
+
+    #[test]
+    fn a_new_skin_keeps_the_bytes_of_an_ini_that_is_not_utf8() {
+        let root = tempfile::tempdir().unwrap();
+        let base = make(root.path(), "base", "", &["cursor.png"]);
+        std::fs::write(base.dir.join("skin.ini"), b"[General]\nAuthor: Jos\xe9\n").unwrap();
+        let base = Skin::load(base.dir).unwrap();
+
+        let out = mix(root.path(), "new", &base, &[], &ColorChoices::default()).unwrap();
+
+        let ini = std::fs::read(out.join("skin.ini")).unwrap();
+        let author = b"Author: Jos\xe9\r\n";
+        assert!(ini.windows(author.len()).any(|w| w == author), "{ini:?}");
     }
 
     #[test]

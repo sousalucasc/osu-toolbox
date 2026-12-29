@@ -1,9 +1,6 @@
 //! The one game clock: follows the song while it plays, and the wall clock
 //! otherwise.
 
-// The gameplay preview uses this from Phase 5 on.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::time::Instant;
 
 /// Where the time comes from, so tests can move it by hand.
@@ -64,6 +61,7 @@ impl Clock {
         self.paused = false;
     }
 
+    #[cfg(test)]
     pub fn is_paused(&self) -> bool {
         self.paused
     }

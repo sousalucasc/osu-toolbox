@@ -20,9 +20,6 @@
 //! Anything missed is silent. Custom sample numbers (the map's own sound
 //! files) are not played: the preview plays the skin's.
 
-// The stage plays these from Phase 5 on; until then the tests do.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use crate::osu::beatmap::SampleSet;
 
 use super::assets::Judgement;
@@ -213,8 +210,6 @@ fn last_edge(object: &Object) -> usize {
 
 /// Plays `cue` with the skin's sounds. A sound the skin doesn't have stays
 /// silent.
-// Tests don't open speakers.
-#[allow(dead_code)]
 pub fn play_cue(cue: Cue, bank: &SoundBank, speakers: &mut Speakers) {
     match cue {
         Cue::Play { sample, volume } => {

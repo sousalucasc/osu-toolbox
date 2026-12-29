@@ -39,3 +39,18 @@ impl FrameStats {
         }
     }
 }
+
+/// Prints how long something took, such as loading a map or a seek, when
+/// measuring.
+pub fn report(what: &str, took: Duration) {
+    if *ON {
+        eprintln!("STATS {what}_ms={:.2}", took.as_secs_f64() * 1000.0);
+    }
+}
+
+/// Prints a line about what is being measured, such as which map plays.
+pub fn note(text: &str) {
+    if *ON {
+        eprintln!("STATS {text}");
+    }
+}

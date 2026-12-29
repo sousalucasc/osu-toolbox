@@ -1,8 +1,5 @@
 //! The map's song, streamed from its file as it plays.
 
-// The gameplay preview uses this from Phase 5 on.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -35,8 +32,6 @@ impl Song {
 
     /// Plays from `t` ms, at `volume` from 0 to 1. Before 0 it waits for the
     /// song to start, as the lead-in does.
-    // Needs speakers, so no test calls it: `play_on` is what they test.
-    #[allow(dead_code)]
     pub fn play_from(&mut self, t: f64, speakers: &Speakers, volume: f32) {
         self.play_on(speakers.new_player(), t, volume);
     }
@@ -77,6 +72,7 @@ impl Song {
         self.player = None;
     }
 
+    #[cfg(test)]
     pub fn is_playing(&self) -> bool {
         self.playing_player()
             .is_some_and(|player| !player.is_paused())

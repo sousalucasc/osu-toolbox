@@ -124,6 +124,20 @@ impl Playback {
         vec![Cue::StopSlide, Cue::StopSpin]
     }
 
+    /// The bot takes the map back from the person where they are, as it
+    /// would have played it up to there. The song goes on.
+    pub fn hand_to_bot(&mut self) -> Vec<Cue> {
+        let now = self.play.now;
+        self.play.seek(now, &self.loaded.replay);
+        self.trail = Trail::new(self.play.cursor);
+        vec![Cue::StopSlide, Cue::StopSpin]
+    }
+
+    #[cfg(test)]
+    pub fn is_held(&self) -> bool {
+        self.held
+    }
+
     pub fn set_paused(&mut self, paused: bool) {
         self.paused = paused;
         self.update_clock();
@@ -206,6 +220,19 @@ pub fn next_spinner(map: &PlayMap, now: f64) -> Option<f64> {
     let next = starts.iter().find(|start| **start > now + 1.0);
     next.or(starts.first()).copied()
 }
+
+/// Whether the map shows "Ready?", the countdown and a section pass or
+/// fail, which needs a break of 2 s or more.
+pub fn shows_countdown_and_pass(map: &PlayMap) -> bool {
+    let long_break = map
+        .breaks
+        .iter()
+        .any(|b| b.end - b.start >= SHORTEST_PASS_BREAK);
+    map.countdown.is_some() && long_break
+}
+
+/// osu! shows a section's pass or fail only in breaks this long.
+const SHORTEST_PASS_BREAK: f64 = 2000.0;
 
 /// Seeks to this long before a spinner, to see it come in.
 const SPINNER_LEAD: f64 = 500.0;
@@ -320,7 +347,10 @@ pub(super) mod tests {
         let cues = play_until(&mut playback, &wall, 1100.0);
 
         // The circle at 1000.
-        assert!(cues.iter().any(|c| matches!(c, Cue::Play { .. })), "{cues:?}");
+        assert!(
+            cues.iter().any(|c| matches!(c, Cue::Play { .. })),
+            "{cues:?}"
+        );
     }
 
     #[test]
@@ -349,6 +379,28 @@ pub(super) mod tests {
         assert_eq!(next_spinner(&map, 2500.0), Some(13000.0 - SPINNER_LEAD));
         // Past the last, it goes round to the first.
         assert_eq!(next_spinner(&map, 12500.0), Some(3000.0 - SPINNER_LEAD));
+    }
+
+    #[test]
+    fn a_countdown_and_a_long_break_show_both() {
+        let demo = crate::preview::map::PlayMap::demo();
+        let no_countdown = parse_fixture(&ALL_KINDS.replace("Countdown: 2", "Countdown: 0"));
+
+        assert!(shows_countdown_and_pass(&demo));
+        assert!(!shows_countdown_and_pass(&no_countdown));
+    }
+
+    #[test]
+    fn handing_back_to_the_bot_keeps_the_time() {
+        let (mut playback, wall) = playback(ALL_KINDS);
+        play_until(&mut playback, &wall, 1200.0);
+        playback.play.hand_to_person();
+        let now = playback.play.now;
+
+        let cues = playback.hand_to_bot();
+
+        assert_eq!((playback.play.now, playback.play.who()), (now, Who::Bot));
+        assert!(cues.contains(&Cue::StopSlide));
     }
 
     #[test]

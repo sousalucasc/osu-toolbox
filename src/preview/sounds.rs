@@ -71,8 +71,6 @@ pub enum Sample {
 
 impl Sample {
     pub const HIT: Sample = Sample::Set(0, 0);
-    pub const TICK: Sample = Sample::Set(0, 4);
-    pub const SLIDE: Sample = Sample::Set(0, 5);
 
     /// `sound` in a map's sample set.
     pub fn of(set: SampleSet, sound: SetSound) -> Self {
@@ -113,8 +111,6 @@ pub struct SoundBank {
     clips: Vec<Clip>,
     /// Whether the normal sound plays under a whistle, finish or clap
     /// (skin.ini's `LayeredHitSounds`, on by default).
-    // The gameplay preview reads this from Phase 5 on.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub layered: bool,
 }
 
@@ -144,15 +140,12 @@ impl SoundBank {
         &self.clips[sample.index()]
     }
 
-    // Only `hitsounds::play_cue` plays these, and tests don't open speakers.
-    #[allow(dead_code)]
     pub fn spinner(&self, sound: SpinnerSound) -> Option<&SamplesBuffer> {
         ready(&self.clips[sound.index()])
     }
 
     /// The hitsound of `kind` (an index into [`KINDS`]) in a map's sample set.
-    // The gameplay preview uses this from Phase 5 on.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn hit(&self, set: SampleSet, kind: usize) -> Option<&SamplesBuffer> {
         self.get(Sample::Set(set_index(set), kind))
     }
@@ -175,8 +168,6 @@ fn is_layered(skin: &Skin) -> bool {
 }
 
 /// Where a sample set sits in [`SETS`].
-// The gameplay preview uses this from Phase 5 on.
-#[cfg_attr(not(test), allow(dead_code))]
 fn set_index(set: SampleSet) -> usize {
     match set {
         SampleSet::Normal => 0,
@@ -216,7 +207,7 @@ pub struct Speakers {
     volume: f32,
     /// The slide and, on a slider with a whistle, the whistle's slide.
     slide: Vec<Player>,
-    /// Only held: dropping it stops the loop. Used from Phase 5 on.
+    /// Only held: dropping it stops the loop.
     #[allow(dead_code)]
     spin: Option<Player>,
 }
@@ -240,8 +231,6 @@ impl Speakers {
 
     /// Plays a sound at `volume` (0 to 1) of the effect volume, as a hitsound
     /// at its timing point's volume.
-    // The gameplay preview uses this from Phase 5 on. Tests don't open speakers.
-    #[allow(dead_code)]
     pub fn play_at_volume(&self, sound: &SamplesBuffer, volume: f32) {
         let loudness = self.volume * volume;
         self.device.mixer().add(sound.clone().amplify(loudness));
@@ -254,21 +243,12 @@ impl Speakers {
 
     /// A player of its own, for something to pause and seek, such as a song.
     /// Its volume is set by the caller: the effect volume doesn't apply.
-    // The gameplay preview uses this from Phase 5 on. Tests don't open speakers.
-    #[allow(dead_code)]
     pub fn new_player(&self) -> Player {
         Player::connect_new(self.device.mixer())
     }
 
-    /// The sound that goes on while a slider is followed.
-    pub fn start_slide(&mut self, sound: &SamplesBuffer) {
-        self.start_slide_at_volume(&[sound], 1.0);
-    }
-
-    /// Like [`Speakers::start_slide`], with every sound in `sounds` looping
-    /// together, at `volume` of the effect volume.
-    // The gameplay preview uses this from Phase 5 on. Tests don't open speakers.
-    #[allow(dead_code)]
+    /// The sound that goes on while a slider is followed: every sound in
+    /// `sounds` looping together, at `volume` of the effect volume.
     pub fn start_slide_at_volume(&mut self, sounds: &[&SamplesBuffer], volume: f32) {
         self.slide = sounds
             .iter()
@@ -283,16 +263,12 @@ impl Speakers {
 
     /// The sound that goes on while a spinner spins, next to any slide. Asked
     /// again while it is on, it goes on as it was rather than start over.
-    // The gameplay preview uses this from Phase 5 on. Tests don't open speakers.
-    #[allow(dead_code)]
     pub fn start_spin(&mut self, sound: &SamplesBuffer, volume: f32) {
         if self.spin.is_none() {
             self.spin = Some(self.looping(sound, volume));
         }
     }
 
-    // The gameplay preview uses this from Phase 5 on. Tests don't open speakers.
-    #[allow(dead_code)]
     pub fn stop_spin(&mut self) {
         self.spin = None;
     }
@@ -318,8 +294,6 @@ pub fn effect_volume(osu_dir: &Path) -> f32 {
 }
 
 /// How loud osu! plays songs for this player, from 0 to 1.
-// The gameplay preview uses this from Phase 5 on.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn music_volume(osu_dir: &Path) -> f32 {
     volume_option(osu_dir, "VolumeUniversal") * volume_option(osu_dir, "VolumeMusic")
 }
@@ -411,7 +385,7 @@ mod tests {
         let silence =
             SamplesBuffer::new(1.try_into().unwrap(), 44100.try_into().unwrap(), [0.0; 64]);
         speakers.play(&silence);
-        speakers.start_slide(&silence);
+        speakers.start_slide_at_volume(&[&silence], 1.0);
         speakers.stop_slide();
         for skin in crate::osu::skin::list(&dir).unwrap() {
             let started = std::time::Instant::now();

@@ -1,0 +1,11 @@
+osu file format v14
+
+[Difficulty]
+OverallDifficulty:8
+
+[TimingPoints]
+0,500,4,1,0,100,1,0
+
+[HitObjects]
+256,192,500,1,0
+100,abc,1000,1,0

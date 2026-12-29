@@ -1,0 +1,17 @@
+osu file format v14
+
+[General]
+AudioFilename: drums.ogg
+Mode: 1
+
+[Metadata]
+Title:Drums
+Version:Oni
+
+[TimingPoints]
+0,300,4,1,0,100,1,0
+
+[HitObjects]
+256,192,300,1,0
+256,192,600,1,8
+256,192,900,1,2

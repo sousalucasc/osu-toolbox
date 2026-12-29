@@ -144,9 +144,17 @@ impl Details {
         if self.only_unknown() {
             return self.render_unknown(cx);
         }
+        let picture = self.render_header_picture(art, window, cx);
+        v_flex()
+            .flex_shrink_0()
+            .child(picture)
+            .child(self.render_stats(window, cx))
+    }
+
+    /// The cover, with the name of what is selected on it.
+    fn render_header_picture(&mut self, art: &Entity<Art>, window: &Window, cx: &mut App) -> Div {
         let cover = self.cover.render(art, window, cx);
         let theme = cx.theme();
-        let muted = theme.muted_foreground;
         let Some(map) = self.maps.first() else {
             return div();
         };
@@ -167,7 +175,7 @@ impl Details {
                 },
             )
         };
-        let picture = div()
+        div()
             .relative()
             .h(px(168.))
             .flex_shrink_0()
@@ -204,8 +212,16 @@ impl Details {
                             .text_xs()
                             .text_color(white().opacity(0.75)),
                     ),
-            );
+            )
+    }
 
+    /// Stars, tempo and length, and the difficulty settings of a single one.
+    fn render_stats(&mut self, window: &Window, cx: &App) -> Div {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let Some(map) = self.maps.first() else {
+            return div();
+        };
         let stars = |pick: fn(f32, f32) -> f32| {
             let all = self.maps.iter().map(|m| m.stars);
             all.reduce(pick).unwrap_or(0.0)
@@ -262,10 +278,7 @@ impl Details {
                 }))
         });
 
-        v_flex()
-            .flex_shrink_0()
-            .child(picture)
-            .child(v_flex().p_4().gap_4().child(facts).children(bars))
+        v_flex().p_4().gap_4().child(facts).children(bars)
     }
 
     /// What there is to say about beatmaps that are not installed.

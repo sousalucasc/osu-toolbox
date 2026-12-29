@@ -824,19 +824,14 @@ impl CollectionsView {
         }
         let art = self.art.clone();
         let details = self.details.render(&art, window, cx);
+        card.child(details)
+            .child(self.render_found_in(cx))
+            .child(self.render_actions(cx))
+    }
+
+    /// The collections that have the selected beatmap.
+    fn render_found_in(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let library = self.store.read(cx).library.clone();
-        let view = cx.entity();
-        let single = self.details.single().is_some();
-        let only_unknown = self.details.only_unknown();
-        let several_unknown = only_unknown && self.details.single_unknown().is_none();
-        let remove = (!self.chosen.is_empty()).then(|| {
-            Button::new("remove")
-                .debug_selector(|| "remove".into())
-                .ghost()
-                .icon(icon("trash"))
-                .label(self.remove_label())
-                .on_click(cx.listener(|this, _, _, cx| this.remove_marked(cx)))
-        });
         let theme = cx.theme();
         let chips: Vec<_> = self
             .found_in
@@ -863,7 +858,39 @@ impl CollectionsView {
                     }))
             })
             .collect();
-        let actions = v_flex()
+        v_flex()
+            .id("found-in")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px_4()
+            .gap_2()
+            .when(!chips.is_empty(), |el| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("In collections"),
+                )
+                .child(h_flex().flex_wrap().gap_1().children(chips))
+            })
+    }
+
+    /// The buttons under the details, for what is selected.
+    fn render_actions(&self, cx: &mut Context<Self>) -> Div {
+        let view = cx.entity();
+        let single = self.details.single().is_some();
+        let only_unknown = self.details.only_unknown();
+        let several_unknown = only_unknown && self.details.single_unknown().is_none();
+        let remove = (!self.chosen.is_empty()).then(|| {
+            Button::new("remove")
+                .debug_selector(|| "remove".into())
+                .ghost()
+                .icon(icon("trash"))
+                .label(self.remove_label())
+                .on_click(cx.listener(|this, _, _, cx| this.remove_marked(cx)))
+        });
+        v_flex()
             .flex_shrink_0()
             .p_4()
             .gap_2()
@@ -896,27 +923,7 @@ impl CollectionsView {
                         .dropdown_menu(move |menu, _, cx| Self::add_menu(menu, &view, cx)),
                 )
             })
-            .children(remove);
-        card.child(details)
-            .child(
-                v_flex()
-                    .id("found-in")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .px_4()
-                    .gap_2()
-                    .when(!chips.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child("In collections"),
-                        )
-                        .child(h_flex().flex_wrap().gap_1().children(chips))
-                    }),
-            )
-            .child(actions)
+            .children(remove)
     }
 
     /// The box for typing a name, over a dimmed screen.

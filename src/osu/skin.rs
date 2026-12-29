@@ -6,9 +6,11 @@ use std::path::{Path, PathBuf};
 
 use super::beatmap_file::safe_file_name;
 use super::reader::invalid;
+use color::Color;
 use element::{ElementId, Font, Fonts, Group};
 
 pub mod change;
+pub mod color;
 pub mod element;
 
 /// What a swap is about.
@@ -456,12 +458,16 @@ fn ini_get<'a>(ini: &'a str, key: &str) -> Option<&'a str> {
     None
 }
 
+fn is_color_key(key: &str) -> bool {
+    key.starts_with("Combo") && key[5..].parse::<u8>().is_ok()
+        || Color::ALL.iter().any(|color| color.key() == key)
+}
+
 /// Replaces the key, or removes it if `value` is `None` so the default applies.
 fn ini_set(ini: &str, key: &str, value: Option<&str>) -> String {
     let section = match key {
-        "SliderBall" | "SliderBorder" | "SliderTrackOverride" => "[Colours]",
+        k if is_color_key(k) => "[Colours]",
         k if k.ends_with("Prefix") || (k.ends_with("Overlap")) => "[Fonts]",
-        "InputOverlayText" => "[Colours]",
         _ => "[General]",
     };
     let mut lines: Vec<String> = Vec::new();

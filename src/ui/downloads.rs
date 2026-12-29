@@ -480,6 +480,7 @@ impl DownloadsView {
                 }));
         }
         Button::new("find")
+            .debug_selector(|| "find".into())
             .map(|b| {
                 if self.found.searched {
                     b.outline()
@@ -516,6 +517,8 @@ impl DownloadsView {
                     this.ask_to_remove_missing_on_no_server(window, cx)
                 }))
         });
+        // The wrapper has its own selector, so that it does not replace the
+        // button's.
         let actions = h_flex()
             .ml_auto()
             .min_w_0()
@@ -523,7 +526,11 @@ impl DownloadsView {
             .justify_end()
             .gap_2()
             .children(remove)
-            .child(action.debug_selector(|| "finder-action".into()).small());
+            .child(
+                div()
+                    .debug_selector(|| "finder-action".into())
+                    .child(action.small()),
+            );
         // In a narrow panel the actions go under the title. The note gets its
         // own line, so the buttons never cut it short.
         let header = panel_header("Missing from collections", "", cx)
@@ -1180,7 +1187,7 @@ mod tests {
             cx.simulate_resize(size(px(width), px(412.)));
             cx.update(|_, cx| split::show(super::ROW, split::Part::Left, cx));
             cx.run_until_parked();
-            fits("finder-action", width, cx);
+            fits("find", width, cx);
             cx.update(|_, cx| split::show(super::ROW, split::Part::Main, cx));
             cx.run_until_parked();
             fits("paste", width, cx);

@@ -1,6 +1,10 @@
 //! Shows the skin being mixed in action. A bot plays, until the player takes
 //! over with the mouse and the keyboard.
 
+#[cfg_attr(target_os = "linux", path = "skin_preview/on_gpu.rs")]
+#[cfg_attr(not(target_os = "linux"), path = "skin_preview/no_gpu.rs")]
+mod gpu;
+
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -44,6 +48,9 @@ pub struct SkinPreview {
     trail: Trail,
     last: Instant,
 
+    /// Draws instead of the CPU painter where it can.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    gpu: gpu::Gpu,
     drawing: bool,
     shown: Option<Arc<RenderImage>>,
     /// The picture before, which may still be on screen.
@@ -76,6 +83,7 @@ impl SkinPreview {
             trail: Trail::new(game.cursor),
             game,
             last: Instant::now(),
+            gpu: Default::default(),
             drawing: false,
             shown: None,
             previous: None,
@@ -364,6 +372,7 @@ impl SkinPreview {
         let tallest = window.viewport_size().height - px(HEIGHT_AROUND_PICTURE);
         let view = cx.entity();
         let place = self.place.clone();
+        let painted = view.clone();
         let theme = cx.theme();
         let playing = self.is_playing();
         div()
@@ -409,7 +418,8 @@ impl SkinPreview {
             .child(
                 canvas(
                     move |bounds, window, _| place.set((bounds, window.scale_factor())),
-                    move |_, _, window, _| {
+                    move |bounds, _, window, cx| {
+                        painted.update(cx, |this, cx| this.paint_gpu(bounds, window, cx));
                         // The whole window counts, or a fast hand would leave
                         // the cursor or a button behind.
                         let moving = view.clone();
@@ -595,10 +605,12 @@ impl Render for SkinPreview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.fit_stage(cx);
         if window.is_window_active() {
-            self.draw(cx);
-            if self.assets.is_some() {
-                // Only happens while this is on screen.
-                window.request_animation_frame();
+            if !self.show_on_gpu(window, cx) {
+                self.draw(cx);
+                if self.assets.is_some() {
+                    // Only happens while this is on screen.
+                    window.request_animation_frame();
+                }
             }
         } else {
             // Focusing the window again draws it all, which wakes this up.

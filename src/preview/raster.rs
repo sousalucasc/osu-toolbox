@@ -7,6 +7,9 @@ use image::RgbaImage;
 use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 
+#[cfg(target_os = "linux")]
+pub mod gpu;
+
 pub type Color = [f32; 3];
 
 pub const WHITE: Color = [1.0; 3];
@@ -126,6 +129,51 @@ impl Sprite {
     pub fn rotated(self, rotation: f32) -> Self {
         Self { rotation, ..self }
     }
+
+    /// `None` if nothing of the sprite would show.
+    fn placement(&self) -> Option<Placement<'_>> {
+        let alpha = self.alpha.clamp(0.0, 1.0);
+        let mut step = self.scale / self.texture.density;
+        if alpha <= 0.0 || step <= 0.0001 {
+            return None;
+        }
+        // The copy that is closest in size without being too small.
+        let levels = &self.texture.levels;
+        let mut level = 0;
+        while step <= 0.5 && level + 1 < levels.len() {
+            step *= 2.0;
+            level += 1;
+        }
+        let image = &levels[level];
+        let origin = if self.top_left {
+            (0.0, 0.0)
+        } else {
+            (image.width as f32 / 2.0, image.height as f32 / 2.0)
+        };
+        Some(Placement {
+            level,
+            image,
+            step,
+            origin,
+            flip: if self.flip { -1.0 } else { 1.0 },
+            alpha,
+        })
+    }
+}
+
+/// How a sprite lands on the picture, the same for both painters.
+struct Placement<'a> {
+    /// Which of the texture's copies `image` is.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    level: usize,
+    image: &'a Level,
+    /// Pixels of the picture per pixel of the image.
+    step: f32,
+    /// The pixel of the image that goes at the sprite's `at`.
+    origin: (f32, f32),
+    /// -1 mirrors the image.
+    flip: f32,
+    alpha: f32,
 }
 
 /// A shape given by how deep each pixel is in it, from 0 (outside) to 255.
@@ -134,6 +182,13 @@ pub struct DepthMap {
     pub top: i32,
     pub width: usize,
     pub depth: Vec<u8>,
+}
+
+#[cfg(target_os = "linux")]
+impl DepthMap {
+    fn height(&self) -> usize {
+        self.depth.len() / self.width
+    }
 }
 
 pub enum Draw {
@@ -185,27 +240,19 @@ pub fn render(width: usize, height: usize, background: Color, draws: &[Draw]) ->
 }
 
 fn draw_sprite(pixels: &mut [Color], width: usize, top: usize, sprite: &Sprite) {
-    let alpha = sprite.alpha.clamp(0.0, 1.0);
-    let texture = &sprite.texture;
-    let mut step = sprite.scale / texture.density;
-    if alpha <= 0.0 || step <= 0.0001 {
+    let Some(Placement {
+        image: level,
+        step,
+        origin,
+        flip,
+        alpha,
+        ..
+    }) = sprite.placement()
+    else {
         return;
-    }
-    // The copy that is closest in size without being too small.
-    let mut level = 0;
-    while step <= 0.5 && level + 1 < texture.levels.len() {
-        step *= 2.0;
-        level += 1;
-    }
-    let level = &texture.levels[level];
-    let (w, h) = (level.width as f32, level.height as f32);
-    let origin = if sprite.top_left {
-        (0.0, 0.0)
-    } else {
-        (w / 2.0, h / 2.0)
     };
+    let (w, h) = (level.width as f32, level.height as f32);
     let (sin, cos) = sprite.rotation.sin_cos();
-    let flip = if sprite.flip { -1.0 } else { 1.0 };
 
     // The box around the four corners.
     let corners = [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)].map(|(x, y)| {

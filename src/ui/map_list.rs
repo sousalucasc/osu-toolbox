@@ -13,6 +13,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::art::{Art, Size};
+use super::collections::shows_the_list_apart;
 use super::motion::{self, Tween};
 use super::{
     clipped, count, duration, empty, focus_home_after_pointer, icon, number, panel, star_pill,
@@ -816,7 +817,7 @@ impl MapList {
             .child(name)
     }
 
-    fn render_empty(&self, cx: &App) -> Div {
+    fn render_empty(&self, window: &Window, cx: &App) -> Div {
         if self.store.read(cx).loading {
             empty("refresh-cw", "Reading your beatmaps…", "", cx)
         } else if self.search.read(cx).value().is_empty() && self.scope.hides_beatmaps() {
@@ -843,12 +844,13 @@ impl MapList {
             )
         } else if self.search.read(cx).value().is_empty() {
             // Missing beatmaps show as unknown cards, so nothing is in it.
-            empty(
-                "library",
-                "This collection is empty",
-                "Drag beatmaps onto it on the left to add them.",
-                cx,
-            )
+            // Beatmaps can't be dragged from a part that is out of sight.
+            let hint = if shows_the_list_apart(window) {
+                "Use Add to collection on a beatmap to add it here."
+            } else {
+                "Drag beatmaps onto it on the left to add them."
+            };
+            empty("library", "This collection is empty", hint, cx)
         } else {
             empty(
                 "search",
@@ -897,7 +899,7 @@ impl Render for MapList {
         let header = self.render_header(cx).into_any_element();
         let total = count(self.rows.len(), "beatmap", "beatmaps");
         let list = if self.rows.is_empty() {
-            self.render_empty(cx).into_any_element()
+            self.render_empty(window, cx).into_any_element()
         } else {
             div()
                 .relative()

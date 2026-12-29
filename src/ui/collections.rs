@@ -39,6 +39,19 @@ enum Naming {
 
 /// The row that holds the screen.
 pub const ROW: &str = "collections";
+/// The narrowest the list of beatmaps gets beside the panels.
+const LIST_MIN: f32 = 480.0;
+
+/// Whether the window is too small to show the collections beside their
+/// beatmaps, for text that points from one to the other.
+pub fn shows_the_list_apart(window: &Window) -> bool {
+    split::shows_one_at_a_time(
+        window,
+        LIST_MIN,
+        SidePanel::Collections,
+        Some(SidePanel::BeatmapDetails),
+    )
+}
 
 pub struct CollectionsView {
     store: Entity<Store>,
@@ -757,7 +770,7 @@ impl CollectionsView {
             .into_any_element()
     }
 
-    fn render_collections(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_collections(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity();
         let targets = self.chosen.clone();
         let total = self.store.read(cx).library.collections().len();
@@ -790,6 +803,13 @@ impl CollectionsView {
                         Self::collection_menu(menu, &view, targets.clone(), cx)
                     }),
             );
+        let apart = shows_the_list_apart(window);
+        // Beatmaps can't be dragged from a part that is out of sight.
+        let hint = if apart {
+            "Use Add to collection on a beatmap to add it here. Drop a collection on another to merge them."
+        } else {
+            "Drag beatmaps here to add them. Drop a collection on another to merge them."
+        };
         let muted = cx.theme().muted_foreground;
         panel(cx)
             .size_full()
@@ -834,7 +854,8 @@ impl CollectionsView {
                     .py_3()
                     .text_xs()
                     .text_color(muted)
-                    .child("Drag beatmaps here to add them. Drop a collection on another to merge them."),
+                    .debug_selector(move || hint.into())
+                    .child(hint),
             )
     }
 
@@ -1047,13 +1068,13 @@ impl Render for CollectionsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.put_back_if_drag_ended(window, cx);
         let dim = self.dim.animate(window);
-        let collections = self.render_collections(cx).into_any_element();
+        let collections = self.render_collections(window, cx).into_any_element();
         let details = self.render_details(window, cx).into_any_element();
         let naming = self.render_naming(dim, cx);
         let leaving_copy = self.render_leaving_copy(window, cx);
         let row = split::row(ROW)
             .left(SidePanel::Collections, "Collections", collections)
-            .main(480.0, "Beatmaps", self.list.clone())
+            .main(LIST_MIN, "Beatmaps", self.list.clone())
             .right(SidePanel::BeatmapDetails, "Details", details);
         div()
             .relative()
@@ -1221,6 +1242,24 @@ pub(super) mod tests {
         cx.run_until_parked();
         let picture = cx.debug_bounds("details-picture").unwrap();
         assert_eq!(picture.size.height, px(168.));
+    }
+
+    #[gpui_kit::test]
+    fn the_hint_only_speaks_of_dragging_while_beatmaps_are_in_sight(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("collections-hint");
+        let (_, cx) = window_of(&osu, 900.0, 620.0, cx);
+        assert!(cx
+            .debug_bounds(
+                "Drag beatmaps here to add them. Drop a collection on another to merge them."
+            )
+            .is_some());
+        cx.simulate_resize(size(px(640.), px(480.)));
+        cx.run_until_parked();
+        assert!(cx
+            .debug_bounds(
+                "Use Add to collection on a beatmap to add it here. Drop a collection on another to merge them."
+            )
+            .is_some());
     }
 
     #[gpui_kit::test]

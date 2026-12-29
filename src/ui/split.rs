@@ -225,6 +225,28 @@ fn layout_for(
     }
 }
 
+fn row_width(window: &Window) -> f32 {
+    f32::from(window.viewport_size().width) - 2.0 * SCREEN_PADDING
+}
+
+/// Whether a row of these parts shows only one of them, for text that points
+/// at another one.
+pub fn shows_one_at_a_time(
+    window: &Window,
+    main_min: f32,
+    left: SidePanel,
+    right: Option<SidePanel>,
+) -> bool {
+    let right_min = right.map(SidePanel::min_width);
+    let layout = layout_for(
+        row_width(window),
+        main_min,
+        Some(left.min_width()),
+        right_min,
+    );
+    layout == Layout::OneAtATime
+}
+
 /// A part that can be put on a switch, with its name there.
 type NamedPart = (Part, &'static str, AnyElement);
 
@@ -503,11 +525,10 @@ impl Row {
     /// Moves the parts that don't fit side by side under a switch, so that
     /// only real columns are left.
     fn arrange(&mut self, window: &mut Window, cx: &mut App) {
-        let row_width = f32::from(window.viewport_size().width) - 2.0 * SCREEN_PADDING;
         let left_min = self.left.as_ref().map(|(panel, ..)| panel.min_width());
         let right_min = self.right.as_ref().map(|(panel, ..)| panel.min_width());
         let main_min = self.main_min();
-        let layout = layout_for(row_width, main_min, left_min, right_min);
+        let layout = layout_for(row_width(window), main_min, left_min, right_min);
         if layout == Layout::SideBySide {
             return;
         }

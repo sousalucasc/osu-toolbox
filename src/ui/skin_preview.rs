@@ -6,6 +6,8 @@ mod frame_stats;
 #[cfg_attr(target_os = "linux", path = "skin_preview/on_gpu.rs")]
 #[cfg_attr(not(target_os = "linux"), path = "skin_preview/no_gpu.rs")]
 mod gpu;
+mod map_choice;
+mod playback;
 
 use std::cell::Cell;
 use std::collections::HashSet;

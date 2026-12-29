@@ -55,6 +55,14 @@ impl Sources {
         })
     }
 
+    /// The base skin alone, as it was before anything was mixed in.
+    pub fn base_only(&self) -> Self {
+        Self {
+            base: self.base.clone(),
+            elements: vec![self.base.clone(); self.elements.len()],
+        }
+    }
+
     /// The skin that gives the element of this file name, such as `sliderb`.
     pub fn skin_of_element(&self, name: &str) -> &Arc<Skin> {
         ElementId::of_image_name(name).map_or(&self.base, |id| &self.elements[id.index()])
@@ -431,6 +439,19 @@ mod tests {
         let assets = Assets::load(&sources, mix.colors(), options);
         assert_eq!(assets.ball_tint, Some([0.4, 0.0, 0.0]), "the ball's");
         assert_eq!(assets.slider_border, [0.2, 0.0, 0.0], "the group's");
+    }
+
+    #[test]
+    fn before_the_mix_every_element_is_the_base_skins() {
+        let root = tempfile::tempdir().unwrap();
+        let (base, a) = (skin(root.path(), "base", 0), skin(root.path(), "a", 51));
+        let mut mix = Mix::new(Some(base));
+        mix.choose(Target::Group(Group::Sliders), a);
+
+        let before = Sources::of(&mix).unwrap().base_only();
+
+        assert_eq!(before.skin_of_element("sliderb").name, "base");
+        assert_eq!(before.skin_of_font(Font::Score).name, "base");
     }
 
     #[test]

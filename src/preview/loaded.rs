@@ -55,7 +55,7 @@ impl LoadedMap {
         Self::from_map(PlayMap::demo())
     }
 
-    fn from_map(map: PlayMap) -> Self {
+    pub fn from_map(map: PlayMap) -> Self {
         let map = Arc::new(map);
         let plan = Arc::new(Plan::new(&map));
         let replay = Arc::new(Replay::record(&map, Arc::clone(&plan)));

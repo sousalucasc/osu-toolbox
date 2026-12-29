@@ -6,6 +6,7 @@
 
 use std::io;
 use std::path::Path;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use osu_memory::{MemSource, ProcessMemory, SongSelect};
@@ -148,12 +149,23 @@ const SEARCH_DELAYS: [Duration; 3] = [
 /// How often to look at the screen once attached.
 const ATTACHED_POLL: Duration = Duration::from_millis(200);
 
+/// The last beatmap any watcher saw in song select.
+static LAST_SEEN: Mutex<Option<Picked>> = Mutex::new(None);
+
+/// The last beatmap a watcher saw in song select, even once osu! has moved on
+/// or closed. `None` until one was seen since the app started.
+pub fn last_seen() -> Option<Picked> {
+    LAST_SEEN.lock().ok()?.clone()
+}
+
 /// Follows osu! as it opens, closes and changes beatmaps.
 pub struct Watcher {
     memory: Box<dyn GameMemory + Send>,
     attached: bool,
     /// Searches in a row that found nothing.
     misses: u32,
+    /// Where the last beatmap seen goes.
+    seen: &'static Mutex<Option<Picked>>,
 }
 
 impl Watcher {
@@ -167,7 +179,15 @@ impl Watcher {
             memory: Box::new(memory),
             attached: false,
             misses: 0,
+            seen: &LAST_SEEN,
         }
+    }
+
+    /// For tests, which can't share [`last_seen`] as they run side by side.
+    #[cfg(test)]
+    fn remembering_in(mut self, seen: &'static Mutex<Option<Picked>>) -> Self {
+        self.seen = seen;
+        self
     }
 
     /// Takes a moment while it looks for osu!, so not for the UI thread.
@@ -204,8 +224,11 @@ impl Watcher {
         match screen {
             Screen::Elsewhere => Live::Elsewhere,
             Screen::SongSelect(picked) => {
-                if picked.is_some() {
+                if let Some(picked) = &picked {
                     self.misses = 0;
+                    if let Ok(mut seen) = self.seen.lock() {
+                        *seen = Some(picked.clone());
+                    }
                 }
                 Live::SongSelect(picked)
             }
@@ -303,6 +326,28 @@ mod tests {
         // The screens ran out: the game gave None, so it attaches again.
         assert_eq!(watcher.poll_process(Some(1)), Live::Searching);
         assert_eq!(attaches.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_map_seen_in_song_select_is_remembered() {
+        static SEEN: Mutex<Option<Picked>> = Mutex::new(None);
+        let picked = Picked {
+            md5: "seen".into(),
+            folder: "Folder".into(),
+            file: "map.osu".into(),
+        };
+        let screens = vec![
+            Screen::SongSelect(Some(picked.clone())),
+            Screen::Elsewhere,
+            Screen::SongSelect(None),
+        ];
+        let (game, _) = FakeGame::new(Attach::Ready, screens);
+        let mut watcher = Watcher::with_memory(game).remembering_in(&SEEN);
+        for _ in 0..4 {
+            watcher.poll_process(Some(1));
+        }
+        // Leaving song select keeps the last map it showed.
+        assert_eq!(*SEEN.lock().unwrap(), Some(picked));
     }
 
     #[test]

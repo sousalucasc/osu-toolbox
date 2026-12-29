@@ -6,10 +6,12 @@
 
 pub mod assets;
 pub mod autoplay;
+pub mod clock;
 pub mod game;
 pub mod map;
 mod motion;
 pub mod play;
 pub mod raster;
 pub mod scene;
+pub mod song;
 pub mod sounds;

@@ -373,7 +373,8 @@ mod tests {
                     .strip_prefix(dir)
                     .unwrap()
                     .to_string_lossy()
-                    .into_owned();
+                    // Windows writes `Fonts\num-1.png`; the tests spell paths with `/`.
+                    .replace('\\', "/");
                 if path.is_dir() {
                     found.insert(format!("{name}/"), String::new());
                     open.push(path);

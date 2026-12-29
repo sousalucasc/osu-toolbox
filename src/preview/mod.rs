@@ -7,6 +7,7 @@
 pub mod assets;
 pub mod autoplay;
 pub mod clock;
+pub mod hitsounds;
 pub mod loaded;
 pub mod map;
 mod motion;

@@ -832,7 +832,7 @@ impl MapList {
             empty(
                 "sparkles",
                 "No beatmaps of these modes",
-                "Choose another mode on the left.",
+                "Choose another mode.",
                 cx,
             )
         } else if self.search.read(cx).value().is_empty() && self.collections.is_empty() {

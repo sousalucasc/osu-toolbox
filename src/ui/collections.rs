@@ -806,7 +806,7 @@ impl CollectionsView {
         let apart = shows_the_list_apart(window);
         // Beatmaps can't be dragged from a part that is out of sight.
         let hint = if apart {
-            "Use Add to collection on a beatmap to add it here. Drop a collection on another to merge them."
+            "Add beatmaps with Add to collection. Drop one collection on another to merge."
         } else {
             "Drag beatmaps here to add them. Drop a collection on another to merge them."
         };
@@ -1257,7 +1257,7 @@ pub(super) mod tests {
         cx.run_until_parked();
         assert!(cx
             .debug_bounds(
-                "Use Add to collection on a beatmap to add it here. Drop a collection on another to merge them."
+                "Add beatmaps with Add to collection. Drop one collection on another to merge."
             )
             .is_some());
     }

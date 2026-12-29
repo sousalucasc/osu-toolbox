@@ -348,7 +348,7 @@ impl CleanerView {
         if !Kind::ALL.into_iter().any(|kind| self.can_choose(kind)) {
             ("All clean", "No beatmap has files of the chosen kinds.")
         } else {
-            ("Nothing chosen", "Choose what to delete on the left.")
+            ("Nothing chosen", "Choose what to delete.")
         }
     }
 

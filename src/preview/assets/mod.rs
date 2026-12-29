@@ -4,7 +4,6 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use image::{Rgba, RgbaImage};
 use rayon::prelude::*;
 
 use super::raster::{Color, Texture, WHITE};
@@ -12,6 +11,17 @@ use crate::osu::install;
 use crate::osu::skin::color::{Color as SkinColor, Colors, Rgb};
 use crate::osu::skin::element::{self, ElementId, Font};
 use crate::osu::skin::{Mix, Skin, Target};
+
+pub mod hud;
+pub mod screens;
+mod shapes;
+pub mod spinner;
+
+use hud::Hud;
+use screens::Screens;
+use spinner::Spinner;
+
+use shapes::{arrow, disc};
 
 type Image = Arc<Texture>;
 
@@ -149,12 +159,31 @@ pub struct Assets {
 
     judgements: [Vec<Image>; 7],
     pub particle_300: Option<Image>,
+
+    // The scene draws these once it shows spinners, the HUD and the screens.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub spinner: Spinner,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub hud: Hud,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub screens: Screens,
 }
 
 impl Assets {
     pub fn load(sources: &Sources, colors: &Colors, options: Options) -> Self {
         let base = &sources.base;
         let skin_for = |name: &str| sources.skin_of_element(name);
+        // The parts with the most images load beside the rest.
+        let ((judgements, follow_point), (spinner, (hud, screens))) = rayon::join(
+            || {
+                let follow_point = || frames(skin_for("followpoint"), "followpoint", "-");
+                rayon::join(|| judgement_frames(sources), follow_point)
+            },
+            || {
+                let others = || rayon::join(|| Hud::load(sources), || Screens::load(sources));
+                rayon::join(|| Spinner::load(sources), others)
+            },
+        );
         let chosen_image = |name: &str| image(skin_for(name), name);
 
         let hit_circle = hit_circle(sources);
@@ -198,7 +227,7 @@ impl Assets {
                 .iter()
                 .find_map(|key| skin_for("hitcircleoverlay").setting(key))
                 .is_none_or(|v| v.trim() != "0"),
-            follow_point: frames(skin_for("followpoint"), "followpoint", "-"),
+            follow_point,
 
             slider_ball: some_frames(frames(ball, "sliderb", ""), || disc(56.0, 48.0, 1.0)),
             ball_flips: flag(ball, "SliderBallFlip", true),
@@ -209,8 +238,11 @@ impl Assets {
             reverse_arrow: chosen_image("reversearrow").unwrap_or_else(arrow),
             slider_tick: chosen_image("sliderscorepoint"),
 
-            judgements: judgement_frames(sources),
+            judgements,
             particle_300: chosen_image("particle300"),
+            spinner,
+            hud,
+            screens,
 
             // Set just below, apart from the ball's, which is only there to say
             // that it takes a color of the skin.
@@ -234,6 +266,9 @@ impl Assets {
         if self.ball_tint.is_some() {
             self.ball_tint = Some(to_float(SkinColor::SliderBall).unwrap_or(WHITE));
         }
+        self.spinner.apply_colors(colors);
+        self.hud.apply_colors(colors);
+        self.screens.apply_colors(colors);
     }
 
     pub fn judgement(&self, judgement: Judgement) -> &[Image] {
@@ -255,6 +290,16 @@ impl Assets {
 
 fn image(skin: &Skin, name: &str) -> Option<Image> {
     Texture::load(&skin.image(name)?).map(Arc::new)
+}
+
+/// Several images at once, each from the skin it was chosen from.
+fn chosen_images<const N: usize>(sources: &Sources, names: [&str; N]) -> [Option<Image>; N] {
+    let loaded: Vec<Option<Image>> = names
+        .par_iter()
+        .map(|name| image(sources.skin_of_element(name), name))
+        .collect();
+    let mut loaded = loaded.into_iter();
+    std::array::from_fn(|_| loaded.next().flatten())
 }
 
 /// The frames of an animation (`name-0`, `name-1`…), or the still image.
@@ -328,38 +373,14 @@ fn judgement_frames(sources: &Sources) -> [Vec<Image>; 7] {
     hits
 }
 
-/// A plain disc or ring, for elements the skin leaves to osu!'s own skin,
-/// which can't be redistributed.
-fn disc(outer: f32, inner: f32, alpha: f32) -> Image {
-    let size = (outer * 2.0 + 4.0).ceil() as u32 * 2;
-    let center = size as f32 / 2.0 - 0.5;
-    let image = RgbaImage::from_fn(size, size, |x, y| {
-        let d = (x as f32 - center).hypot(y as f32 - center) / 2.0;
-        let edge = (outer - d + 0.5).clamp(0.0, 1.0);
-        let hole = if inner > 0.0 {
-            (d - inner + 0.5).clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
-        Rgba([255, 255, 255, (edge * hole * alpha * 255.0) as u8])
-    });
-    Arc::new(Texture::new(image, 2.0))
-}
-
-/// A plain arrow pointing right.
-fn arrow() -> Image {
-    let image = RgbaImage::from_fn(256, 256, |x, y| {
-        let (x, y) = (x as f32 - 104.0, (y as f32 - 127.5).abs());
-        let inside = (x + y - 52.0).abs() < 13.0 && x > -8.0;
-        Rgba([255, 255, 255, if inside { 255 } else { 0 }])
-    });
-    Arc::new(Texture::new(image, 2.0))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::osu::skin::element::Group;
+    use hud::digits;
+    use image::RgbaImage;
+    use screens::Grade;
+    use spinner::SpinnerStyle;
 
     /// A skin whose ball color says which one it is.
     fn skin(root: &Path, name: &str, red: u8) -> Arc<Skin> {
@@ -427,5 +448,217 @@ mod tests {
         assert_eq!(assets.slider_border, WHITE);
         assert_eq!(assets.slider_track, None);
         assert_eq!(assets.ball_tint, Some(WHITE));
+    }
+
+    /// A skin of blank images of these widths, by file name.
+    fn skin_of_images(root: &Path, name: &str, ini: &str, images: &[(&str, u32)]) -> Arc<Skin> {
+        let folder = root.join("Skins").join(name);
+        for (file, width) in images {
+            let path = folder.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            RgbaImage::new(*width, 4).save(&path).unwrap();
+        }
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("skin.ini"), ini).unwrap();
+        let skins = crate::osu::skin::list(root).unwrap();
+        Arc::new(skins.into_iter().find(|s| s.name == name).unwrap())
+    }
+
+    fn load_alone(skin: Arc<Skin>) -> Assets {
+        let mix = Mix::new(Some(skin));
+        let options = Options {
+            cursor_size: 1.0,
+            snaking_sliders: true,
+            tint_slider_ball: true,
+        };
+        Assets::load(&Sources::of(&mix).unwrap(), mix.colors(), options)
+    }
+
+    fn is_new_style(assets: &Assets) -> bool {
+        matches!(assets.spinner.style, SpinnerStyle::New(_))
+    }
+
+    #[test]
+    fn old_skins_get_the_old_spinner() {
+        let root = tempfile::tempdir().unwrap();
+        let top = [("spinner-top.png", 8)];
+        let version_1 = skin_of_images(root.path(), "v1", "[General]\nName: v1\n", &top);
+        let with_background = skin_of_images(
+            root.path(),
+            "background",
+            "[General]\nVersion: 2.5\n",
+            &[("spinner-top.png", 8), ("spinner-background.png", 8)],
+        );
+
+        assert!(!is_new_style(&load_alone(version_1)));
+        assert!(!is_new_style(&load_alone(with_background)));
+    }
+
+    #[test]
+    fn skins_with_spinner_top_get_the_new_spinner() {
+        let root = tempfile::tempdir().unwrap();
+        let ini = "[General]\nVersion: 2.5\n";
+        let skin = skin_of_images(root.path(), "new", ini, &[("spinner-top.png", 8)]);
+        let without_top = skin_of_images(root.path(), "none", ini, &[]);
+
+        let assets = load_alone(skin);
+        let SpinnerStyle::New(spinner) = &assets.spinner.style else {
+            panic!("the old style");
+        };
+        assert_eq!(spinner.top.width(), 8.0, "the skin's own");
+        assert!(!is_new_style(&load_alone(without_top)));
+    }
+
+    #[test]
+    fn score_digits_respect_overlap_and_prefix() {
+        let root = tempfile::tempdir().unwrap();
+        let ini = "[Fonts]\nScorePrefix: nums\\s\nScoreOverlap: 2\n\
+                   ComboPrefix: c\nComboOverlap: -3\n";
+        let files = [
+            ("nums/s-1.png", 10),
+            ("nums/s-5.png", 14),
+            ("nums/s-dot.png", 4),
+            ("score-1.png", 30),
+            ("c-1.png", 10),
+        ];
+        let assets = load_alone(skin_of_images(root.path(), "a", ini, &files));
+        let lefts = |placed: Vec<(&Arc<Texture>, f32)>| {
+            placed
+                .into_iter()
+                .map(|(image, x)| (image.width(), x))
+                .collect::<Vec<_>>()
+        };
+
+        // The score's digits are as wide as its 5, punctuation is not.
+        let score = digits(&assets.hud.score_font, "15.7");
+        assert_eq!(lefts(score), [(10.0, 2.0), (14.0, 12.0), (4.0, 24.0)]);
+        let combo = digits(&assets.hud.combo_font, "11x");
+        assert_eq!(lefts(combo), [(10.0, 0.0), (10.0, 13.0)], "a gap, no x");
+    }
+
+    #[test]
+    fn hit300g_falls_back_to_hit300() {
+        let root = tempfile::tempdir().unwrap();
+        let skin = skin_of_images(
+            root.path(),
+            "a",
+            "",
+            &[("hit300.png", 6), ("hit100k.png", 3)],
+        );
+        let assets = load_alone(skin);
+
+        let first = |judgement| assets.judgement(judgement)[0].clone();
+        assert!(Arc::ptr_eq(
+            &first(Judgement::Geki),
+            &first(Judgement::Hit300)
+        ));
+        assert!(Arc::ptr_eq(
+            &first(Judgement::Katu300),
+            &first(Judgement::Hit300)
+        ));
+        assert_eq!(first(Judgement::Katu100).width(), 3.0, "its own");
+    }
+
+    #[test]
+    fn a_part_comes_from_the_skin_it_was_chosen_from() {
+        let root = tempfile::tempdir().unwrap();
+        let base = skin_of_images(
+            root.path(),
+            "base",
+            "",
+            &[
+                ("scorebar-bg.png", 7),
+                ("score-1.png", 5),
+                ("ranking-a.png", 11),
+            ],
+        );
+        let chosen = skin_of_images(
+            root.path(),
+            "chosen",
+            "",
+            &[
+                ("score-1.png", 9),
+                ("scorebar-bg.png", 1),
+                ("ranking-a.png", 1),
+            ],
+        );
+        let mut mix = Mix::new(Some(base));
+        mix.choose(Target::Element(ElementId::of_font(Font::Score)), chosen);
+        let options = Options {
+            cursor_size: 1.0,
+            snaking_sliders: true,
+            tint_slider_ball: true,
+        };
+        let assets = Assets::load(&Sources::of(&mix).unwrap(), mix.colors(), options);
+
+        let one = assets.hud.score_font.digits[1].as_ref().unwrap();
+        assert_eq!(one.width(), 9.0, "the chosen skin's font");
+        assert_eq!(assets.hud.health.background.width(), 7.0, "the base's bar");
+        let grade = assets.screens.ranking.grade(Grade::A).unwrap();
+        assert_eq!(grade.width(), 11.0, "the base's grade");
+    }
+
+    #[test]
+    fn missing_hud_elements_have_their_fallbacks() {
+        let root = tempfile::tempdir().unwrap();
+        let ini = "[Fonts]\nComboPrefix: hide\n";
+        let assets = load_alone(skin_of_images(root.path(), "bare", ini, &[]));
+        let hud = &assets.hud;
+
+        // Plain shapes where osu! would use its own images.
+        assert!(hud.score_font.digits.iter().all(Option::is_some));
+        assert!(hud.score_font.percent.is_some() && hud.score_font.dot.is_some());
+        assert!(!hud.health.fill.is_empty());
+        assert!(!hud.health.new_style(), "no marker");
+        // A made-up prefix hides the combo, in osu! too.
+        assert!(hud.combo_font.digits.iter().all(Option::is_none));
+        assert!(digits(&hud.combo_font, "12x").is_empty());
+        // Words and drawings are left out.
+        assert!(hud.countdown.ready.is_none() && hud.section_pass.is_none());
+        assert!(hud.combo_bursts.is_empty() && hud.skip.is_empty());
+        assert_eq!(hud.key_overlay_text, [0.0, 0.0, 0.0], "osu!'s black");
+    }
+}
+
+#[cfg(test)]
+mod measure {
+    use super::*;
+
+    #[test]
+    #[ignore = "measurement: needs PREVIEW_SKIN to name a skin folder"]
+    fn times_loading_a_real_skin() {
+        let dir = std::path::PathBuf::from(std::env::var("PREVIEW_SKIN").expect("PREVIEW_SKIN"));
+        let osu_dir = dir.parent().and_then(Path::parent).unwrap();
+        let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+        let skins = crate::osu::skin::list(osu_dir).unwrap();
+        let skin = Arc::new(skins.into_iter().find(|s| s.name == name).unwrap());
+        let mix = Mix::new(Some(skin));
+        let sources = Sources::of(&mix).unwrap();
+        let options = Options {
+            cursor_size: 1.0,
+            snaking_sliders: true,
+            tint_slider_ball: true,
+        };
+        let resident_kb = || {
+            let statm = std::fs::read_to_string("/proc/self/statm").unwrap_or_default();
+            let pages = statm.split(' ').nth(1).and_then(|n| n.parse::<u64>().ok());
+            pages.unwrap_or(0) * 4
+        };
+        let before = resident_kb();
+        // The first load also warms the disk cache.
+        let first = Assets::load(&sources, mix.colors(), options);
+        let resident = resident_kb().saturating_sub(before);
+        drop(first);
+        let mut times = Vec::new();
+        for _ in 0..7 {
+            let started = std::time::Instant::now();
+            drop(Assets::load(&sources, mix.colors(), options));
+            times.push(started.elapsed());
+        }
+        times.sort();
+        println!(
+            "Assets::load: median {:?}, min {:?}; the first one made {resident} KB more resident",
+            times[3], times[0],
+        );
     }
 }

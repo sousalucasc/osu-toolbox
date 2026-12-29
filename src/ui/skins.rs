@@ -13,11 +13,16 @@ use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Disableable, Selectable, 
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
+mod colors;
+
+use colors::Swatches;
+
 use super::skin_preview::SkinPreview;
 use super::split::{self, SidePanel};
 use super::{clipped, count, empty, icon, panel, panel_header, tab_stop};
 use crate::osu::install;
 use crate::osu::skin::change::save_changes;
+use crate::osu::skin::color::{ColorChoices, Colors};
 use crate::osu::skin::element::{ElementId, Font, Group};
 use crate::osu::skin::{self, Skin, Target};
 use crate::preview::assets::{Options, Sources};
@@ -33,8 +38,15 @@ enum Mode {
     ChangeSkin,
 }
 
-/// What is being chosen: the base (`None`), a group or an element.
-type Slot = Option<Target>;
+/// What is being chosen in the list of skins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Slot {
+    Base,
+    /// A group or an element.
+    Part(Target),
+    /// All the colors at once.
+    Colors,
+}
 
 /// What was chosen for a group or an element. `None` keeps the base's, which
 /// an element needs while its group is swapped.
@@ -62,10 +74,29 @@ fn group_label(group: Group) -> (&'static str, &'static str) {
 
 fn slot_label(slot: Slot, mode: Mode) -> (&'static str, &'static str) {
     match slot {
-        None if mode == Mode::ChangeSkin => ("Skin to change", "layers"),
-        None => ("Base skin", "layers"),
-        Some(Target::Group(group)) => group_label(group),
-        Some(Target::Element(id)) => (id.element().label, group_label(id.element().group).1),
+        Slot::Base if mode == Mode::ChangeSkin => ("Skin to change", "layers"),
+        Slot::Base => ("Base skin", "layers"),
+        Slot::Part(Target::Group(group)) => group_label(group),
+        Slot::Part(Target::Element(id)) => (id.element().label, group_label(id.element().group).1),
+        Slot::Colors => ("Colors", "palette"),
+    }
+}
+
+/// What the colors of the result are before any is chosen, and what gave them.
+struct MixColors {
+    base: Arc<Skin>,
+    swaps: Vec<(Target, Arc<Skin>)>,
+    colors: Colors,
+}
+
+impl MixColors {
+    fn is_of(&self, base: &Arc<Skin>, swaps: &[(Target, Arc<Skin>)]) -> bool {
+        let same = |a: &(Target, Arc<Skin>), b: &(Target, Arc<Skin>)| {
+            a.0 == b.0 && Arc::ptr_eq(&a.1, &b.1)
+        };
+        Arc::ptr_eq(&self.base, base)
+            && self.swaps.len() == swaps.len()
+            && self.swaps.iter().zip(swaps).all(|(a, b)| same(a, b))
     }
 }
 
@@ -102,6 +133,14 @@ pub struct SkinsView {
     /// Groups that show their elements.
     open: HashSet<Group>,
     group_focus: [FocusHandle; Group::ALL.len()],
+    /// The colors chosen over those of the mix.
+    colors: ColorChoices,
+    /// The skin all the colors were copied from, until one is changed.
+    colors_from: Option<Arc<Skin>>,
+    mix_colors: Option<MixColors>,
+    swatches: Swatches,
+    colors_open: bool,
+    colors_focus: FocusHandle,
     /// A skin is being created or saved.
     writing: bool,
     list_focus: FocusHandle,
@@ -135,7 +174,13 @@ impl SkinsView {
             mode: Mode::NewSkin,
             base: None,
             swaps: Vec::new(),
-            slot: None,
+            slot: Slot::Base,
+            colors: ColorChoices::default(),
+            colors_from: None,
+            mix_colors: None,
+            swatches: Swatches::new(window, cx),
+            colors_open: false,
+            colors_focus: cx.focus_handle().tab_stop(true),
             open: HashSet::new(),
             group_focus: Group::ALL.map(|_| cx.focus_handle().tab_stop(true)),
             writing: false,
@@ -157,6 +202,7 @@ impl SkinsView {
             None => Some((*target, None)),
         };
         self.swaps = self.swaps.iter().filter_map(still_there).collect();
+        self.colors_from = self.colors_from.as_ref().and_then(find);
         if let Some(dir) = self.store.read(cx).library.osu_dir.clone() {
             self.options = Some(Options::read(&dir));
             self.volume = effect_volume(&dir);
@@ -198,8 +244,10 @@ impl SkinsView {
                 let chosen = self.chosen(target)?;
                 Some(chosen.unwrap_or(base).clone())
             });
+            let colors = self.result_colors();
             self.preview.update(cx, |preview, cx| {
-                preview.show(sources, options, self.volume, cx)
+                preview.show(sources, options, self.volume, cx);
+                preview.set_colors(&colors, cx);
             });
         }
     }
@@ -217,13 +265,21 @@ impl SkinsView {
 
     /// The skin each part of the result comes from.
     fn source(&self, slot: Slot) -> Option<&Arc<Skin>> {
-        let base = self.base.as_ref();
         match slot {
-            None => base,
-            Some(Target::Group(group)) => self.chosen(Target::Group(group)).flatten().or(base),
-            Some(Target::Element(id)) => match self.chosen(Target::Element(id)) {
+            Slot::Base => self.base.as_ref(),
+            Slot::Part(target) => self.source_of(target),
+            Slot::Colors if self.colors == ColorChoices::default() => self.base.as_ref(),
+            Slot::Colors => self.colors_from.as_ref(),
+        }
+    }
+
+    fn source_of(&self, target: Target) -> Option<&Arc<Skin>> {
+        let base = self.base.as_ref();
+        match target {
+            Target::Group(_) => self.chosen(target).flatten().or(base),
+            Target::Element(id) => match self.chosen(target) {
                 Some(chosen) => chosen.or(base),
-                None => self.source(Some(Target::Group(id.element().group))),
+                None => self.source_of(Target::Group(id.element().group)),
             },
         }
     }
@@ -231,15 +287,15 @@ impl SkinsView {
     /// The source of the slot, if it is not the base.
     fn other_than_base(&self, target: Target) -> Option<&Arc<Skin>> {
         let base = self.base.as_ref();
-        let source = self.source(Some(target));
+        let source = self.source_of(target);
         source.filter(|skin| base.is_none_or(|base| base.dir != skin.dir))
     }
 
     /// How many elements of the group don't come from where the group does.
     fn elements_apart(&self, group: Group) -> usize {
-        let of_group = self.source(Some(Target::Group(group))).map(|s| &s.dir);
+        let of_group = self.source_of(Target::Group(group)).map(|s| &s.dir);
         let apart = group.elements().filter(|id| {
-            let source = self.source(Some(Target::Element(*id)));
+            let source = self.source_of(Target::Element(*id));
             source.map(|s| &s.dir) != of_group
         });
         apart.count()
@@ -265,11 +321,15 @@ impl SkinsView {
 
     /// What the row of the slot says it has.
     fn row_value(&self, slot: Slot) -> String {
-        let Some(target) = slot else {
-            return match &self.base {
-                Some(base) => base.name.clone(),
-                None => "Choose from the list".to_owned(),
-            };
+        let target = match slot {
+            Slot::Part(target) => target,
+            Slot::Colors => return self.colors_value(),
+            Slot::Base => {
+                return match &self.base {
+                    Some(base) => base.name.clone(),
+                    None => "Choose from the list".to_owned(),
+                };
+            }
         };
         let own = self.other_than_base(target).map(|skin| skin.name.clone());
         let apart = match target {
@@ -309,14 +369,21 @@ impl SkinsView {
     }
 
     fn pick(&mut self, skin: Arc<Skin>, cx: &mut Context<Self>) {
-        if self.slot.is_some_and(is_sound) {
+        if matches!(self.slot, Slot::Part(target) if is_sound(target)) {
             self.preview.update(cx, |preview, _| preview.try_sound());
         }
         self.status = None;
-        let Some(target) = self.slot else {
-            self.base = Some(skin);
-            cx.notify();
-            return;
+        let target = match self.slot {
+            Slot::Part(target) => target,
+            Slot::Colors => {
+                self.copy_colors(skin, cx);
+                return;
+            }
+            Slot::Base => {
+                self.base = Some(skin);
+                cx.notify();
+                return;
+            }
         };
         self.forget(target);
         // Choosing the base itself is the same as not swapping, unless an
@@ -330,19 +397,36 @@ impl SkinsView {
         cx.notify();
     }
 
-    fn set_open(&mut self, group: Group, open: bool, cx: &mut Context<Self>) {
-        if open {
-            self.open.insert(group);
-        } else {
-            self.open.remove(&group);
-            // The chosen row is about to go.
-            if let Some(Target::Element(id)) = self.slot {
-                if id.element().group == group {
-                    self.slot = Some(Target::Group(group));
-                }
-            }
+    /// Whether the rows under a group, or under Colors, are showing.
+    fn is_open(&self, slot: Slot) -> bool {
+        match slot {
+            Slot::Part(Target::Group(group)) => self.open.contains(&group),
+            Slot::Colors => self.colors_open,
+            _ => false,
+        }
+    }
+
+    fn set_open(&mut self, slot: Slot, open: bool, cx: &mut Context<Self>) {
+        match slot {
+            Slot::Part(Target::Group(group)) => self.set_group_open(group, open),
+            Slot::Colors => self.colors_open = open,
+            _ => return,
         }
         cx.notify();
+    }
+
+    fn set_group_open(&mut self, group: Group, open: bool) {
+        if open {
+            self.open.insert(group);
+            return;
+        }
+        self.open.remove(&group);
+        // The chosen row is about to go.
+        if let Slot::Part(Target::Element(id)) = self.slot {
+            if id.element().group == group {
+                self.slot = Slot::Part(Target::Group(group));
+            }
+        }
     }
 
     /// Up and Down pick the skin above or below for the open part.
@@ -382,7 +466,7 @@ impl SkinsView {
     }
 
     fn can_save(&self, cx: &App) -> bool {
-        !self.writing && !self.store.read(cx).is_restoring_skin() && self.changed_groups() > 0
+        !self.writing && !self.store.read(cx).is_restoring_skin() && self.changed_parts() > 0
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
@@ -394,6 +478,7 @@ impl SkinsView {
             return;
         }
         let swaps = self.swaps_from(&skin);
+        let colors = self.colors.clone();
         let backups = library.data_dir.join("skin-backups");
         let name = skin.name.clone();
         self.store
@@ -406,7 +491,7 @@ impl SkinsView {
             let result = cx
                 .background_spawn(async move {
                     let swaps: Vec<_> = swaps.iter().map(|(part, skin)| (*part, &**skin)).collect();
-                    let backup = save_changes(&skin, &swaps, &Default::default(), &backups)?;
+                    let backup = save_changes(&skin, &swaps, &colors, &backups)?;
                     Ok::<_, std::io::Error>((backup, install::is_running(&dir)))
                 })
                 .await;
@@ -415,6 +500,7 @@ impl SkinsView {
                 match result {
                     Ok((backup, osu_is_open)) => {
                         this.swaps.clear();
+                        this.forget_colors();
                         let mut done = format!("Saved changes to {name}.");
                         // osu! only says which skin is in use when it closes,
                         // so this is said whenever it is open.
@@ -445,6 +531,7 @@ impl SkinsView {
         };
         let name = self.name.read(cx).value().trim().to_owned();
         let swaps = self.swaps_from(&base);
+        let colors = self.colors.clone();
         self.writing = true;
         self.status = None;
         cx.notify();
@@ -454,7 +541,7 @@ impl SkinsView {
             let result = cx
                 .background_spawn(async move {
                     let swaps: Vec<_> = swaps.iter().map(|(part, skin)| (*part, &**skin)).collect();
-                    skin::mix(&dir, &name, &base, &swaps, &Default::default())
+                    skin::mix(&dir, &name, &base, &swaps, &colors)
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -502,16 +589,21 @@ impl SkinsView {
         )
     }
 
-    /// The base, every group and, under an open one, its elements.
+    /// The base, every group and, under an open one, its elements. The colors
+    /// come last.
     fn render_slots(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let mut rows = vec![self.render_slot(None, cx).into_any_element()];
+        let mut rows = vec![self.render_slot(Slot::Base, cx).into_any_element()];
         for group in Group::ALL {
-            let slot = Some(Target::Group(group));
+            let slot = Slot::Part(Target::Group(group));
             rows.push(self.render_slot(slot, cx).into_any_element());
-            if self.open.contains(&group) {
+            if self.is_open(slot) {
                 let elements = group.elements();
                 rows.extend(elements.map(|id| self.render_element(id, cx).into_any_element()));
             }
+        }
+        rows.push(self.render_slot(Slot::Colors, cx).into_any_element());
+        if self.is_open(Slot::Colors) {
+            rows.extend(self.render_colors(cx));
         }
         rows
     }
@@ -545,23 +637,17 @@ impl SkinsView {
 
     fn render_back_to_base(&self, target: Target, cx: &mut Context<Self>) -> Option<Button> {
         let button = || {
-            Button::new("undo")
-                .ghost()
-                .small()
-                .icon(icon("rotate-ccw"))
-                .accessibility_label("Back to base")
-                .tooltip("Back to base")
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.back_to_base(target, cx);
-                }))
+            back_button("undo").on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.back_to_base(target, cx);
+            }))
         };
         self.differs_from_base(target).then(button)
     }
 
-    fn render_chevron(&self, group: Group, cx: &mut Context<Self>) -> impl IntoElement {
-        let open = self.open.contains(&group);
-        let (label, _) = group_label(group);
+    fn render_chevron(&self, slot: Slot, cx: &mut Context<Self>) -> impl IntoElement {
+        let open = self.is_open(slot);
+        let (label, _) = slot_label(slot, self.mode);
         let (icon_name, action) = if open {
             ("chevron-down", "Hide elements")
         } else {
@@ -571,15 +657,24 @@ impl SkinsView {
             .debug_selector(move || format!("open-{label}"))
             .ghost()
             .small()
-            // Right and Left on the row do the same, without 13 more stops.
+            // Right and Left on the row do the same, without 14 more stops.
             .tab_stop(false)
             .icon(icon(icon_name))
             .accessibility_label(format!("{action} of {label}"))
             .tooltip(action)
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
-                this.set_open(group, !open, cx);
+                this.set_open(slot, !open, cx);
             }))
+    }
+
+    /// The focus of a row that opens.
+    fn opening_focus(&self, slot: Slot) -> Option<&FocusHandle> {
+        match slot {
+            Slot::Part(Target::Group(group)) => Some(&self.group_focus[group as usize]),
+            Slot::Colors => Some(&self.colors_focus),
+            _ => None,
+        }
     }
 
     fn render_slot(&self, slot: Slot, cx: &mut Context<Self>) -> impl IntoElement {
@@ -592,26 +687,27 @@ impl SkinsView {
         } else {
             theme.muted_foreground
         };
-        let row = div()
+        let mut row = div()
             .id(label)
             .debug_selector(move || format!("slot-{label}"));
-        let row = match slot {
-            Some(Target::Group(group)) => row
-                .track_focus(&self.group_focus[group as usize])
-                .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+        let mut chevron = None;
+        if let Some(focus) = self.opening_focus(slot) {
+            row = row.track_focus(focus).on_key_down(cx.listener(
+                move |this, event: &KeyDownEvent, _, cx| {
                     match event.keystroke.key.as_str() {
-                        "right" => this.set_open(group, true, cx),
-                        "left" => this.set_open(group, false, cx),
+                        "right" => this.set_open(slot, true, cx),
+                        "left" => this.set_open(slot, false, cx),
                         _ => return,
                     }
                     cx.stop_propagation();
-                })),
-            _ => row,
-        };
-        let back_to_base = slot.and_then(|target| self.render_back_to_base(target, cx));
-        let chevron = match slot {
-            Some(Target::Group(group)) => Some(self.render_chevron(group, cx)),
-            _ => None,
+                },
+            ));
+            chevron = Some(self.render_chevron(slot, cx));
+        }
+        let back_to_base = match slot {
+            Slot::Base => None,
+            Slot::Part(target) => self.render_back_to_base(target, cx),
+            Slot::Colors => self.render_all_colors_back(cx),
         };
         self.row(row, slot, cx)
             .h(px(52.))
@@ -637,7 +733,7 @@ impl SkinsView {
     }
 
     fn render_element(&self, id: ElementId, cx: &mut Context<Self>) -> impl IntoElement {
-        let slot = Some(Target::Element(id));
+        let slot = Slot::Part(Target::Element(id));
         let label = id.element().label;
         let group = group_label(id.element().group).0;
         let value = self.row_value(slot);
@@ -669,10 +765,7 @@ impl SkinsView {
         let active = self.source(self.slot).is_some_and(|s| s.dir == skin.dir);
         let slot = self.slot;
         let theme = cx.theme();
-        let detail = slot.map(|part| match skin.count(part) {
-            0 => "Uses the osu! default".to_owned(),
-            n => count(n, "file", "files"),
-        });
+        let detail = skin_detail(&skin, slot);
         div()
             .w_full()
             .px_2()
@@ -742,7 +835,7 @@ impl SkinsView {
                     .justify_center()
                     .overflow_hidden()
                     .children(
-                        self.source(Some(Target::Element(ElementId::of_font(Font::Score))))
+                        self.source_of(Target::Element(ElementId::of_font(Font::Score)))
                             .into_iter()
                             .flat_map(|s| (0..=9).filter_map(|digit| s.score_number(digit)))
                             .map(|path| picture(path, 26.)),
@@ -770,7 +863,7 @@ impl SkinsView {
                 Some("First, choose the skin to change from the list.".to_owned())
             }
             (Mode::NewSkin, Some(_)) if !has_name => Some("Give the new skin a name.".to_owned()),
-            (Mode::NewSkin, Some(_)) => Some(match self.changed_groups() {
+            (Mode::NewSkin, Some(_)) => Some(match self.changed_parts() {
                 0 => "With no swaps, the new skin will be a copy of the base.".to_owned(),
                 n => format!("Base with {}.", count(n, "part swapped", "parts swapped")),
             }),
@@ -853,9 +946,35 @@ impl SkinsView {
     }
 }
 
+fn back_button(id: impl Into<gpui_kit::ElementId>) -> Button {
+    Button::new(id)
+        .ghost()
+        .small()
+        .icon(icon("rotate-ccw"))
+        .accessibility_label("Back to base")
+        .tooltip("Back to base")
+}
+
+/// What the list says a skin has of the part being chosen.
+fn skin_detail(skin: &Skin, slot: Slot) -> Option<String> {
+    let has_none = match slot {
+        Slot::Base => return None,
+        Slot::Part(part) => match skin.count(part) {
+            0 => true,
+            n => return Some(count(n, "file", "files")),
+        },
+        Slot::Colors => skin.colors == Colors::default(),
+    };
+    Some(if has_none {
+        "Uses the osu! default".to_owned()
+    } else {
+        "Own colors".to_owned()
+    })
+}
+
 /// Stands out what is not the base's.
 fn value_color(slot: Slot, value: &str, cx: &App) -> Hsla {
-    if slot.is_some() && value != SAME_AS_BASE {
+    if slot != Slot::Base && value != SAME_AS_BASE {
         cx.theme().primary
     } else {
         cx.theme().muted_foreground
@@ -873,13 +992,14 @@ fn picture(path: PathBuf, size: f32) -> Img {
 fn thumbnails(skin: &Skin, slot: Slot) -> Div {
     let first = |names: &[&str]| names.iter().find_map(|name| skin.image(name));
     let pictures: Vec<Option<PathBuf>> = match slot {
-        None => vec![
+        Slot::Colors => return colors::skin_swatches(&skin.colors),
+        Slot::Base => vec![
             first(&["hitcircleoverlay", "hitcircle"]),
             skin.circle_number(1),
             first(&["cursor"]),
         ],
-        Some(Target::Group(group)) => return group_thumbnails(skin, group),
-        Some(Target::Element(id)) => vec![skin.picture(id)],
+        Slot::Part(Target::Group(group)) => return group_thumbnails(skin, group),
+        Slot::Part(Target::Element(id)) => vec![skin.picture(id)],
     };
     picture_row(pictures)
 }
@@ -928,20 +1048,28 @@ fn picture_row(pictures: Vec<Option<PathBuf>>) -> Div {
 }
 
 impl Render for SkinsView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.refresh_mix_colors();
+        self.sync_swatches(window, cx);
         self.update_preview(cx);
         let total = self.store.read(cx).library.skins.len();
         let slots = self.render_slots(cx);
         let result = self.render_result(cx).into_any_element();
         let mode_switch = self.render_mode_switch(cx).into_any_element();
         let reset = Button::new("reset")
+            .debug_selector(|| "reset".into())
             .outline()
             .label("Start over")
-            .disabled(self.swaps.is_empty() && self.is_current(cx))
+            .disabled(
+                self.swaps.is_empty()
+                    && self.colors == ColorChoices::default()
+                    && self.is_current(cx),
+            )
             .on_click(cx.listener(|this, _, _, cx| {
                 this.base = this.current_skin(cx);
                 this.swaps.clear();
-                this.slot = None;
+                this.forget_colors();
+                this.slot = Slot::Base;
                 this.status = None;
                 cx.notify();
             }));
@@ -1008,13 +1136,16 @@ mod tests {
     // Not `super::*`: it would replace #[test] with GPUI's own.
     use gpui_kit::base::Root;
     use gpui_kit::{
-        div, px, size, AppContext, Context, Entity, IntoElement, ParentElement, Render, Styled,
-        TestAppContext, VisualTestContext, Window,
+        div, px, rgb, size, AppContext, Context, Entity, Focusable, IntoElement, MouseButton,
+        ParentElement, Render, Styled, TestAppContext, VisualTestContext, Window,
     };
 
-    use super::{Mode, SkinsView};
+    use super::colors::Swatch;
+    use super::{Mode, SkinsView, Slot};
+    use crate::osu::skin::color::{Color, Colors};
     use crate::osu::skin::element::{ElementId, Group};
     use crate::osu::skin::Target;
+    use crate::preview::assets::Options;
     use crate::store::tests::FakeOsu;
     use crate::ui::split;
 
@@ -1100,7 +1231,7 @@ mod tests {
         let (view, cx) = skins(&osu, &[long], cx);
         // The part with the most thumbnails.
         view.update(cx, |view, cx| {
-            view.slot = Some(Target::Group(Group::HitCircles));
+            view.slot = Slot::Part(Target::Group(Group::HitCircles));
             cx.notify();
         });
         cx.run_until_parked();
@@ -1207,7 +1338,7 @@ mod tests {
 
     fn take_cursor_from(view: &Entity<SkinsView>, skin: usize, cx: &mut VisualTestContext) {
         view.update(cx, |view, cx| {
-            view.slot = Some(Target::Group(Group::Cursor));
+            view.slot = Slot::Part(Target::Group(Group::Cursor));
             let skin = view.store.read(cx).library.skins[skin].clone();
             view.pick(skin, cx);
         });
@@ -1248,7 +1379,7 @@ mod tests {
         // The cursor of another skin, which is then the one being changed.
         take_cursor_from(&view, 1, cx);
         view.update(cx, |view, cx| {
-            view.slot = None;
+            view.slot = Slot::Base;
             let skin = view.store.read(cx).library.skins[1].clone();
             view.pick(skin, cx);
         });
@@ -1268,7 +1399,7 @@ mod tests {
     /// Picks the skin of this place in the list for the slot.
     fn take(view: &Entity<SkinsView>, slot: Target, skin: usize, cx: &mut VisualTestContext) {
         view.update(cx, |view, cx| {
-            view.slot = Some(slot);
+            view.slot = Slot::Part(slot);
             let skin = view.store.read(cx).library.skins[skin].clone();
             view.pick(skin, cx);
         });
@@ -1276,7 +1407,7 @@ mod tests {
     }
 
     fn value(view: &Entity<SkinsView>, slot: Target, cx: &mut VisualTestContext) -> String {
-        view.read_with(cx, |view, _| view.row_value(Some(slot)))
+        view.read_with(cx, |view, _| view.row_value(Slot::Part(slot)))
     }
 
     #[gpui_kit::test]
@@ -1290,7 +1421,7 @@ mod tests {
         click("skin-name-1", cx);
 
         view.read_with(cx, |view, _| {
-            assert_eq!(view.slot, Some(target("cursor")));
+            assert_eq!(view.slot, Slot::Part(target("cursor")));
         });
         assert_eq!(value(&view, target("cursor"), cx), "b");
         assert_eq!(value(&view, target("cursortrail"), cx), "Same as base");
@@ -1347,7 +1478,7 @@ mod tests {
         click("element-Cursor-Cursor", cx);
         click("open-Cursor", cx);
         view.read_with(cx, |view, _| {
-            assert_eq!(view.slot, Some(Target::Group(Group::Cursor)));
+            assert_eq!(view.slot, Slot::Part(Target::Group(Group::Cursor)));
         });
     }
 
@@ -1381,6 +1512,205 @@ mod tests {
         view.update(cx, |view, cx| view.back_to_base(target("cursor"), cx));
         assert_eq!(value(&view, target("cursor"), cx), "Same as base");
         view.read_with(cx, |view, _| assert!(view.swaps.is_empty()));
+    }
+
+    const RED: &str = "[Colours]\nCombo1: 255,0,0\nCombo2: 254,0,0\nMenuGlow: 253,0,0\n";
+    const BLUE: &str = "[Colours]\nCombo1: 0,0,255\nSliderBorder: 0,0,254\n";
+
+    /// Skins "a" and "b" with colors of their own, and the Colors group open.
+    fn two_colored<'a>(
+        osu: &FakeOsu,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<SkinsView>, &'a mut VisualTestContext) {
+        for (name, ini) in [("a", RED), ("b", BLUE)] {
+            let folder = osu.0.join("Skins").join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("skin.ini"), ini).unwrap();
+        }
+        let (view, cx) = two_cursors(osu, cx);
+        // Tall enough for every color row: a click outside the list misses.
+        cx.simulate_resize(size(px(1080.), px(1600.)));
+        cx.run_until_parked();
+        click("open-Colors", cx);
+        (view, cx)
+    }
+
+    fn result_colors(view: &Entity<SkinsView>, cx: &mut VisualTestContext) -> Colors {
+        view.read_with(cx, |view, _| view.result_colors())
+    }
+
+    fn ini_of(osu: &FakeOsu, skin: &str) -> Colors {
+        let path = osu.0.join("Skins").join(skin).join("skin.ini");
+        Colors::read(&std::fs::read_to_string(path).unwrap())
+    }
+
+    /// Picks a color in the picker of this swatch, as a palette click does.
+    fn choose(view: &Entity<SkinsView>, swatch: Swatch, color: u32, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            let state = view.read(cx).swatches.state(swatch).clone();
+            state.update(cx, |state, cx| {
+                state.select_color(rgb(color).into(), window, cx)
+            });
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn choosing_a_skin_on_the_colors_group_copies_all_its_colors(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("skin-copy-colors");
+        let (view, cx) = two_colored(&osu, cx);
+        click("slot-Colors", cx);
+        click("skin-name-1", cx);
+
+        assert_eq!(result_colors(&view, cx), Colors::read(BLUE));
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.row_value(Slot::Colors), "From b")
+        });
+        click("mode-change", cx);
+        click("save-changes", cx);
+        assert_eq!(ini_of(&osu, "a"), Colors::read(BLUE));
+        assert_eq!(result_colors(&view, cx), Colors::read(BLUE));
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.row_value(Slot::Colors), "Same as base")
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_color_is_chosen_in_its_picker_and_goes_back_to_base(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("skin-one-color");
+        let (view, cx) = two_colored(&osu, cx);
+        let glow = Swatch::Single(Color::MenuGlow);
+
+        choose(&view, glow, 0x010203, cx);
+
+        assert_eq!(
+            result_colors(&view, cx).get(Color::MenuGlow),
+            Some([1, 2, 3])
+        );
+        click("back-MenuGlow", cx);
+        assert_eq!(result_colors(&view, cx), Colors::read(RED));
+        assert!(cx.debug_bounds("back-MenuGlow").is_none());
+    }
+
+    #[gpui_kit::test]
+    fn combo_colors_are_added_and_removed_between_one_and_eight(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("skin-combo");
+        let (view, cx) = two_colored(&osu, cx);
+        let count = |view: &Entity<SkinsView>, cx: &mut VisualTestContext| {
+            result_colors(view, cx).combo_shown().len()
+        };
+        for expected in [3, 4, 5, 6, 7, 8] {
+            click("add-combo", cx);
+            assert_eq!(count(&view, cx), expected);
+        }
+        assert!(cx.debug_bounds("add-combo").is_none(), "eight is the most");
+
+        for expected in [7, 6, 5, 4, 3, 2, 1, 1] {
+            let place = cx.debug_bounds("swatch-Combo1").unwrap().center();
+            cx.simulate_mouse_down(place, MouseButton::Right, Default::default());
+            cx.run_until_parked();
+            assert_eq!(count(&view, cx), expected);
+        }
+        click("back-Combo", cx);
+        assert_eq!(result_colors(&view, cx), Colors::read(RED));
+    }
+
+    #[gpui_kit::test]
+    fn the_preview_and_a_new_skin_get_the_chosen_colors(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("skin-preview-colors");
+        let (view, cx) = two_colored(&osu, cx);
+        view.update(cx, |view, cx| {
+            view.options = Some(Options {
+                cursor_size: 1.0,
+                snaking_sliders: true,
+                tint_slider_ball: true,
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+
+        choose(&view, Swatch::Combo(0), 0x0000ff, cx);
+
+        view.read_with(cx, |view, cx| {
+            let assets = view.preview.read(cx).assets().unwrap();
+            assert_eq!(assets.combo_colors[0], [0.0, 0.0, 1.0]);
+        });
+        cx.update(|window, cx| {
+            let name = view.read(cx).name.clone();
+            name.update(cx, |name, cx| name.set_value("c", window, cx));
+            view.update(cx, |_, cx| cx.notify());
+        });
+        cx.run_until_parked();
+        click("create-skin", cx);
+        assert_eq!(ini_of(&osu, "c").combo, [[0, 0, 255], [254, 0, 0]]);
+        assert_eq!(ini_of(&osu, "a"), Colors::read(RED));
+    }
+
+    #[gpui_kit::test]
+    fn a_swatch_opens_a_picker_with_a_hex_field(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("skin-picker");
+        let (view, cx) = two_colored(&osu, cx);
+        // Left to the combo color, so it has nothing of its own to show.
+        let ball = Swatch::Single(Color::SliderBall);
+        let state = view.read_with(cx, |view, _| view.swatches.state(ball).clone());
+
+        click("swatch-SliderBall", cx);
+
+        state.read_with(cx, |state, _| {
+            assert!(state.is_open());
+            assert!(state.preview().is_some(), "the hex field needs a color");
+            assert_eq!(state.value(), None);
+        });
+        assert_eq!(result_colors(&view, cx).get(Color::SliderBall), None);
+    }
+
+    #[gpui_kit::test]
+    fn delete_removes_the_focused_combo_color(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("skin-combo-key");
+        let (view, cx) = two_colored(&osu, cx);
+        cx.update(|window, cx| {
+            let state = view.read(cx).swatches.state(Swatch::Combo(0)).clone();
+            state.focus_handle(cx).focus(window, cx);
+        });
+        cx.run_until_parked();
+
+        cx.simulate_keystrokes("delete");
+        cx.run_until_parked();
+
+        assert_eq!(result_colors(&view, cx).combo, [[254, 0, 0]]);
+    }
+
+    #[gpui_kit::test]
+    fn start_over_forgets_the_colors(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("skin-colors-reset");
+        let (view, cx) = two_colored(&osu, cx);
+        choose(&view, Swatch::Single(Color::SliderBall), 0x010203, cx);
+        click("reset", cx);
+        view.read_with(cx, |view, _| assert_eq!(view.colors, Default::default()));
+    }
+
+    #[gpui_kit::test]
+    #[ignore = "measurement"]
+    fn times_the_mix_panel(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("skin-frame-time");
+        let (_, cx) = two_colored(&osu, cx);
+        let frame = |cx: &mut VisualTestContext| {
+            let mut times: Vec<_> = (0..200)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    cx.update(|window, cx| {
+                        window.refresh();
+                        window.draw(cx).clear(cx);
+                    });
+                    started.elapsed()
+                })
+                .collect();
+            times.sort();
+            times[100]
+        };
+        println!("colors open: median frame {:?}", frame(cx));
+        click("open-Colors", cx);
+        println!("colors closed: median frame {:?}", frame(cx));
     }
 
     #[gpui_kit::test]

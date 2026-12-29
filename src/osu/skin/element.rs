@@ -1,6 +1,6 @@
 //! The groups of the mix and the single elements inside them, as one table.
 
-/// A slot of the mix. A later Colors group goes here, with no elements.
+/// A group of files in the mix. The colors have no files, so they are not one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Group {
     Cursor,

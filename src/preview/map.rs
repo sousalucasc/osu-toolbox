@@ -393,6 +393,12 @@ impl PlayMap {
         gone.min(shown)..shown
     }
 
+    /// The timing point's sample set, custom index and volume (0..=100)
+    /// for a sound at `t`, looked up the way hits look theirs up.
+    pub fn sample_point_at(&self, t: f64) -> (SampleSet, u32, u8) {
+        self.timing.sample_at(t + SAMPLE_LENIENCY)
+    }
+
     /// Whether `t` is inside a break.
     pub fn is_break(&self, t: f64) -> bool {
         self.breaks.iter().any(|b| b.start <= t && t < b.end)

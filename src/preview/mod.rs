@@ -8,6 +8,7 @@ pub mod assets;
 pub mod autoplay;
 pub mod clock;
 pub mod game;
+pub mod hitsounds;
 pub mod map;
 mod motion;
 pub mod play;

@@ -21,11 +21,48 @@ pub const KINDS: [(&str, &str); 6] = [
     ("Tick", "slidertick"),
     ("Slide", "sliderslide"),
 ];
+/// Every sound of a set: [`KINDS`], which have buttons, then the ones only
+/// gameplay plays.
+const SET_SOUNDS: [&str; 7] = [
+    KINDS[0].1,
+    KINDS[1].1,
+    KINDS[2].1,
+    KINDS[3].1,
+    KINDS[4].1,
+    KINDS[5].1,
+    "sliderwhistle",
+];
+/// The sounds of no set, after the sets' ones: the combo break, then the
+/// spinner's.
+const OTHERS: [&str; 3] = ["combobreak", "spinnerspin", "spinnerbonus"];
+
+/// A sound of a set, in the order of [`SET_SOUNDS`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetSound {
+    Normal,
+    Whistle,
+    Finish,
+    Clap,
+    Tick,
+    Slide,
+    /// Loops next to the slide on a slider with a whistle.
+    SlideWhistle,
+}
+
+/// The spinner's sounds, which are of no set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpinnerSound {
+    /// Loops while the spinner turns.
+    Spin,
+    /// Every spin past what the spinner needs.
+    Bonus,
+}
 
 /// The longest sound worth keeping, in seconds. Some skins have whole songs.
 const LONGEST: f32 = 8.0;
 
-/// A sound of [`SETS`] and [`KINDS`], or the combo break.
+/// A sound of [`SETS`] and [`KINDS`] (or the rest of a set's sounds, past
+/// them), or the combo break.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sample {
     Set(usize, usize),
@@ -37,10 +74,25 @@ impl Sample {
     pub const TICK: Sample = Sample::Set(0, 4);
     pub const SLIDE: Sample = Sample::Set(0, 5);
 
+    /// `sound` in a map's sample set.
+    pub fn of(set: SampleSet, sound: SetSound) -> Self {
+        Sample::Set(set_index(set), sound as usize)
+    }
+
     fn index(self) -> usize {
         match self {
-            Sample::Set(set, kind) => set * KINDS.len() + kind,
-            Sample::ComboBreak => SETS.len() * KINDS.len(),
+            Sample::Set(set, kind) => set * SET_SOUNDS.len() + kind,
+            Sample::ComboBreak => SETS.len() * SET_SOUNDS.len(),
+        }
+    }
+}
+
+impl SpinnerSound {
+    fn index(self) -> usize {
+        let after_combo_break = Sample::ComboBreak.index() + 1;
+        match self {
+            SpinnerSound::Spin => after_combo_break,
+            SpinnerSound::Bonus => after_combo_break + 1,
         }
     }
 }
@@ -56,15 +108,25 @@ pub enum Clip {
 }
 
 /// The sounds of a skin, ready to play.
-pub struct SoundBank(Vec<Clip>);
+pub struct SoundBank {
+    /// The sets' sounds, then [`OTHERS`].
+    clips: Vec<Clip>,
+    /// Whether the normal sound plays under a whistle, finish or clap
+    /// (skin.ini's `LayeredHitSounds`, on by default).
+    // The gameplay preview reads this from Phase 5 on.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub layered: bool,
+}
 
 impl SoundBank {
+    /// The spinner's sounds come from the hitsounds' skin too: the mix has no
+    /// part of its own for them.
     pub fn load(hitsounds: &Skin, combo_break: &Skin) -> Self {
         let mut names: Vec<String> = Vec::new();
         for (_, set) in SETS {
-            names.extend(KINDS.map(|(_, kind)| format!("{set}-{kind}")));
+            names.extend(SET_SOUNDS.map(|sound| format!("{set}-{sound}")));
         }
-        names.push("combobreak".into());
+        names.extend(OTHERS.map(String::from));
         let load = |name: &String| {
             let skin = match name.as_str() {
                 "combobreak" => combo_break,
@@ -72,11 +134,20 @@ impl SoundBank {
             };
             skin.sound(name).map_or(Clip::Missing, |path| decode(&path))
         };
-        Self(names.par_iter().map(load).collect())
+        Self {
+            clips: names.par_iter().map(load).collect(),
+            layered: is_layered(hitsounds),
+        }
     }
 
     pub fn clip(&self, sample: Sample) -> &Clip {
-        &self.0[sample.index()]
+        &self.clips[sample.index()]
+    }
+
+    // Only `hitsounds::play_cue` plays these, and tests don't open speakers.
+    #[allow(dead_code)]
+    pub fn spinner(&self, sound: SpinnerSound) -> Option<&SamplesBuffer> {
+        ready(&self.clips[sound.index()])
     }
 
     /// The hitsound of `kind` (an index into [`KINDS`]) in a map's sample set.
@@ -87,11 +158,20 @@ impl SoundBank {
     }
 
     pub fn get(&self, sample: Sample) -> Option<&SamplesBuffer> {
-        match self.clip(sample) {
-            Clip::Ready(sound) => Some(sound),
-            _ => None,
-        }
+        ready(self.clip(sample))
     }
+}
+
+fn ready(clip: &Clip) -> Option<&SamplesBuffer> {
+    match clip {
+        Clip::Ready(sound) => Some(sound),
+        _ => None,
+    }
+}
+
+/// skin.ini's `LayeredHitSounds`: only "0" turns it off.
+fn is_layered(skin: &Skin) -> bool {
+    skin.setting("LayeredHitSounds").map(str::trim) != Some("0")
 }
 
 /// Where a sample set sits in [`SETS`].
@@ -134,7 +214,8 @@ fn decode(path: &Path) -> Clip {
 pub struct Speakers {
     device: MixerDeviceSink,
     volume: f32,
-    slide: Option<Player>,
+    /// The slide and, on a slider with a whistle, the whistle's slide.
+    slide: Vec<Player>,
     /// Only held: dropping it stops the loop. Used from Phase 5 on.
     #[allow(dead_code)]
     spin: Option<Player>,
@@ -148,7 +229,7 @@ impl Speakers {
         Some(Self {
             device,
             volume,
-            slide: None,
+            slide: Vec::new(),
             spin: None,
         })
     }
@@ -181,26 +262,33 @@ impl Speakers {
 
     /// The sound that goes on while a slider is followed.
     pub fn start_slide(&mut self, sound: &SamplesBuffer) {
-        self.start_slide_at_volume(sound, 1.0);
+        self.start_slide_at_volume(&[sound], 1.0);
     }
 
-    /// Like [`Speakers::start_slide`], at `volume` of the effect volume.
+    /// Like [`Speakers::start_slide`], with every sound in `sounds` looping
+    /// together, at `volume` of the effect volume.
     // The gameplay preview uses this from Phase 5 on. Tests don't open speakers.
     #[allow(dead_code)]
-    pub fn start_slide_at_volume(&mut self, sound: &SamplesBuffer, volume: f32) {
-        self.slide = Some(self.looping(sound, volume));
+    pub fn start_slide_at_volume(&mut self, sounds: &[&SamplesBuffer], volume: f32) {
+        self.slide = sounds
+            .iter()
+            .map(|sound| self.looping(sound, volume))
+            .collect();
     }
 
-    /// Dropping the player silences it.
+    /// Dropping the players silences them.
     pub fn stop_slide(&mut self) {
-        self.slide = None;
+        self.slide.clear();
     }
 
-    /// The sound that goes on while a spinner spins, next to any slide.
+    /// The sound that goes on while a spinner spins, next to any slide. Asked
+    /// again while it is on, it goes on as it was rather than start over.
     // The gameplay preview uses this from Phase 5 on. Tests don't open speakers.
     #[allow(dead_code)]
     pub fn start_spin(&mut self, sound: &SamplesBuffer, volume: f32) {
-        self.spin = Some(self.looping(sound, volume));
+        if self.spin.is_none() {
+            self.spin = Some(self.looping(sound, volume));
+        }
     }
 
     // The gameplay preview uses this from Phase 5 on. Tests don't open speakers.
@@ -243,19 +331,50 @@ mod tests {
     #[test]
     fn every_sample_has_its_own_place() {
         let mut places: Vec<_> = (0..SETS.len())
-            .flat_map(|set| (0..KINDS.len()).map(move |kind| Sample::Set(set, kind).index()))
+            .flat_map(|set| (0..SET_SOUNDS.len()).map(move |kind| Sample::Set(set, kind).index()))
             .collect();
         places.push(Sample::ComboBreak.index());
-        assert_eq!(places, (0..19).collect::<Vec<_>>());
+        places.push(SpinnerSound::Spin.index());
+        places.push(SpinnerSound::Bonus.index());
+        assert_eq!(places, (0..24).collect::<Vec<_>>());
     }
 
     fn bank_of_distinct_sounds() -> SoundBank {
         let one = 1.try_into().unwrap();
         let rate = 44100.try_into().unwrap();
-        let clips = (0..=SETS.len() * KINDS.len())
+        let clips = (0..SETS.len() * SET_SOUNDS.len() + OTHERS.len())
             .map(|i| Clip::Ready(SamplesBuffer::new(one, rate, vec![0.0; i + 1])))
             .collect();
-        SoundBank(clips)
+        SoundBank {
+            clips,
+            layered: true,
+        }
+    }
+
+    #[test]
+    fn set_sounds_name_their_files() {
+        assert_eq!(SET_SOUNDS[SetSound::Slide as usize], "sliderslide");
+        assert_eq!(SET_SOUNDS[SetSound::SlideWhistle as usize], "sliderwhistle");
+        assert_eq!(
+            Sample::of(SampleSet::Drum, SetSound::Clap),
+            Sample::Set(2, 3)
+        );
+    }
+
+    #[test]
+    fn layered_hitsounds_are_on_unless_the_skin_turns_them_off() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, ini) in [("On", ""), ("Off", "[General]\nLayeredHitSounds: 0\n")] {
+            let skin = dir.path().join("Skins").join(name);
+            std::fs::create_dir_all(&skin).unwrap();
+            std::fs::write(skin.join("skin.ini"), ini).unwrap();
+        }
+        let skins = crate::osu::skin::list(dir.path()).unwrap();
+        for skin in &skins {
+            let bank = SoundBank::load(skin, skin);
+            assert_eq!(bank.layered, skin.name == "On", "{}", skin.name);
+        }
+        assert_eq!(skins.len(), 2);
     }
 
     #[test]
@@ -297,7 +416,7 @@ mod tests {
         for skin in crate::osu::skin::list(&dir).unwrap() {
             let started = std::time::Instant::now();
             let bank = SoundBank::load(&skin, &skin);
-            let count = |wanted: fn(&Clip) -> bool| bank.0.iter().filter(|c| wanted(c)).count();
+            let count = |wanted: fn(&Clip) -> bool| bank.clips.iter().filter(|c| wanted(c)).count();
             println!(
                 "{:45} {:4} ms, {} ready, {} silent, {} missing, {} unreadable",
                 skin.name,

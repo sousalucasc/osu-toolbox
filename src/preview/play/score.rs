@@ -93,7 +93,10 @@ impl Score {
                 self.heal(HpChange::SpinnerBonus, map);
             }
             Event::ComboBreak { .. } => self.combo = 0,
-            Event::FollowStart { .. } | Event::FollowLost { .. } | Event::SpinnerTurn { .. } => {}
+            Event::SliderTail { .. }
+            | Event::FollowStart { .. }
+            | Event::FollowLost { .. }
+            | Event::SpinnerTurn { .. } => {}
         }
     }
 
@@ -170,7 +173,13 @@ mod tests {
         // 100 + 1 * 4 * 4.
         assert_eq!(score.score, 600 + 116);
         assert_eq!((score.combo, score.max_combo), (3, 3));
-        score.apply(&Event::ComboBreak { time: 3000.0 }, &map);
+        score.apply(
+            &Event::ComboBreak {
+                time: 3000.0,
+                combo: 3,
+            },
+            &map,
+        );
         assert_eq!((score.combo, score.max_combo), (0, 3));
         score.apply(
             &Event::SliderTick {

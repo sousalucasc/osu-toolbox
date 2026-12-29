@@ -127,10 +127,17 @@ pub enum Event {
         hit: bool,
     },
     /// The end of a slider, checked 36 ms before it (stable's legacy last
-    /// tick). Its sound plays with the slider's `Judged`.
+    /// tick). Its sound plays at the end, with `SliderTail`.
     SliderEnd {
         object: usize,
         part: usize,
+        time: f64,
+        hit: bool,
+    },
+    /// A slider is over, right before its `Judged`: its last edge sounds
+    /// if `hit`, that is if its end was followed.
+    SliderTail {
+        object: usize,
         time: f64,
         hit: bool,
     },
@@ -159,8 +166,10 @@ pub enum Event {
         object: usize,
         time: f64,
     },
+    /// `combo` is the combo it broke.
     ComboBreak {
         time: f64,
+        combo: u32,
     },
 }
 
@@ -172,12 +181,13 @@ impl Event {
             | Event::SliderTick { time, .. }
             | Event::SliderRepeat { time, .. }
             | Event::SliderEnd { time, .. }
+            | Event::SliderTail { time, .. }
             | Event::FollowStart { time, .. }
             | Event::FollowLost { time, .. }
             | Event::SpinnerTurn { time, .. }
             | Event::SpinnerSpin { time, .. }
             | Event::SpinnerBonus { time, .. }
-            | Event::ComboBreak { time } => time,
+            | Event::ComboBreak { time, .. } => time,
         }
     }
 }
@@ -477,6 +487,13 @@ impl Play {
             self.update_follow(ix, slider, t);
             return;
         }
+        let end_hit =
+            end_part(slider).is_some_and(|part| self.states[ix].parts[part] == Some(true));
+        self.emit(Event::SliderTail {
+            object: ix,
+            time: end,
+            hit: end_hit,
+        });
         let state = &self.states[ix];
         let head = usize::from(state.head.is_some_and(Outcome::is_hit));
         let parts = state.parts.iter().filter(|p| **p == Some(true)).count();
@@ -699,8 +716,9 @@ impl Play {
     }
 
     fn break_combo(&mut self, time: f64) {
-        if self.score.combo > 0 {
-            self.emit(Event::ComboBreak { time });
+        let combo = self.score.combo;
+        if combo > 0 {
+            self.emit(Event::ComboBreak { time, combo });
         }
     }
 
@@ -745,9 +763,20 @@ impl Play {
             Event::SpinnerTurn {
                 object, rotations, ..
             } => self.states[object].spin = rotations,
-            Event::SpinnerSpin { .. } | Event::SpinnerBonus { .. } | Event::ComboBreak { .. } => {}
+            Event::SliderTail { .. }
+            | Event::SpinnerSpin { .. }
+            | Event::SpinnerBonus { .. }
+            | Event::ComboBreak { .. } => {}
         }
     }
+}
+
+/// Where a slider's end (the legacy last tick) is among its parts. Not
+/// always the last: a tick can come after it.
+fn end_part(slider: &Slider) -> Option<usize> {
+    slider.events[1..]
+        .iter()
+        .position(|event| event.kind == SliderEventKind::LegacyLastTick)
 }
 
 /// A slider's ticks, repeats and end: its events but the head and tail.

@@ -8,6 +8,7 @@ use super::beatmap_file::safe_file_name;
 use super::reader::invalid;
 
 pub mod change;
+pub mod element;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Part {

@@ -6,6 +6,7 @@
 
 pub mod assets;
 pub mod game;
+pub mod map;
 mod motion;
 pub mod raster;
 pub mod scene;

@@ -787,8 +787,9 @@ mod tests {
         let out = std::env::var_os("PREVIEW_OUT").map(std::path::PathBuf::from);
         let stage = Stage::new(640, 480);
         for (ix, skin) in skin::list(&dir).unwrap().into_iter().enumerate() {
-            let sources = Sources::new(&Arc::new(skin), |_| None);
-            let assets = Assets::load(&sources, options);
+            let mix = skin::Mix::new(Some(Arc::new(skin)));
+            let sources = Sources::of(&mix).expect("the mix has a base");
+            let assets = Assets::load(&sources, mix.colors(), options);
             let mut game = Game::new(Who::Bot);
             let mut trail = Trail::new(game.cursor);
             let mut slowest = 0.0f64;

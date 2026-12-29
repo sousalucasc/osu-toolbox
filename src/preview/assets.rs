@@ -10,26 +10,24 @@ use rayon::prelude::*;
 use super::raster::{Color, Texture, WHITE};
 use crate::osu::install;
 use crate::osu::skin::color::{Color as SkinColor, Colors, Rgb};
-use crate::osu::skin::element::{self, ElementId, Font, Group};
-use crate::osu::skin::{Skin, Target};
+use crate::osu::skin::element::{self, ElementId, Font};
+use crate::osu::skin::{Mix, Skin, Target};
 
 type Image = Arc<Texture>;
 
-/// Where each element of the mix comes from.
+/// The skin each element of a mix is taken from.
 #[derive(Clone)]
 pub struct Sources {
     pub base: Arc<Skin>,
     /// The skin of each element, by its place in the table.
     elements: Vec<Arc<Skin>>,
-    /// Where the options of the slider track come from.
-    slider_group: Arc<Skin>,
 }
 
 impl PartialEq for Sources {
     fn eq(&self, other: &Self) -> bool {
         // A reload makes new skins, which may have changed on disk.
         fn all(sources: &Sources) -> impl Iterator<Item = *const Skin> + '_ {
-            let skins = [&sources.base, &sources.slider_group].into_iter();
+            let skins = std::iter::once(&sources.base);
             skins.chain(&sources.elements).map(Arc::as_ptr)
         }
         all(self).eq(all(other))
@@ -37,33 +35,29 @@ impl PartialEq for Sources {
 }
 
 impl Sources {
-    /// The base for everything, except what `swap` gives for a group or for an
-    /// element, which wins over its group.
-    pub fn new(base: &Arc<Skin>, swap: impl Fn(Target) -> Option<Arc<Skin>>) -> Self {
-        let group = |group| swap(Target::Group(group)).unwrap_or_else(|| base.clone());
-        let element =
-            |id: ElementId| swap(Target::Element(id)).unwrap_or_else(|| group(id.element().group));
-        Self {
+    /// Nothing to show until the mix has a base.
+    pub fn of(mix: &Mix) -> Option<Self> {
+        let base = mix.base()?;
+        let skin_of = |id| mix.source(Target::Element(id)).unwrap_or(base).clone();
+        Some(Self {
             base: base.clone(),
-            elements: ElementId::all().map(element).collect(),
-            slider_group: group(Group::Sliders),
-        }
+            elements: ElementId::all().map(skin_of).collect(),
+        })
     }
 
     /// The skin that gives the element of this file name, such as `sliderb`.
-    pub fn element(&self, name: &str) -> &Arc<Skin> {
-        ElementId::named(name).map_or(&self.base, |id| &self.elements[id.index()])
+    pub fn skin_of_element(&self, name: &str) -> &Arc<Skin> {
+        ElementId::of_image_name(name).map_or(&self.base, |id| &self.elements[id.index()])
     }
 
-    /// The skin that gives this font.
-    pub fn font(&self, font: Font) -> &Arc<Skin> {
+    pub fn skin_of_font(&self, font: Font) -> &Arc<Skin> {
         &self.elements[ElementId::of_font(font).index()]
     }
 
     /// The skins of the hitsounds and of the combo break.
-    pub fn sounds(&self) -> (&Arc<Skin>, &Arc<Skin>) {
+    pub fn sound_skins(&self) -> (&Arc<Skin>, &Arc<Skin>) {
         let of = |file: &str| {
-            let mut owners = element::owners(file, self.base.fonts());
+            let mut owners = element::elements_of_file(file, self.base.fonts());
             owners
                 .next()
                 .map_or(&self.base, |id| &self.elements[id.index()])
@@ -158,106 +152,87 @@ pub struct Assets {
 }
 
 impl Assets {
-    pub fn load(sources: &Sources, options: Options) -> Self {
+    pub fn load(sources: &Sources, colors: &Colors, options: Options) -> Self {
         let base = &sources.base;
-        let from = |name: &str| sources.element(name);
-        let own = |name: &str| image(from(name), name);
-        let flag = |skin: &Skin, key: &str, default: bool| {
-            skin.setting(key).map_or(default, |v| v.trim() != "0")
-        };
+        let skin_for = |name: &str| sources.skin_of_element(name);
+        let chosen_image = |name: &str| image(skin_for(name), name);
 
-        let hit_circle = Circle {
-            base: own("hitcircle").unwrap_or_else(|| disc(59.0, 0.0, 0.8)),
-            overlay: own("hitcircleoverlay").or_else(|| {
-                // Only if the circle is osu!'s own too.
-                from("hitcircle")
-                    .image("hitcircle")
-                    .is_none()
-                    .then(|| disc(59.0, 53.0, 1.0))
-            }),
-        };
+        let hit_circle = hit_circle(sources);
         // With its own image, a slider circle no longer uses hitcircleoverlay.
-        let slider_circle = |name: &str| match own(name) {
+        let slider_circle = |name: &str| match chosen_image(name) {
             Some(base) => Circle {
                 base,
-                overlay: own(&format!("{name}overlay")),
+                overlay: chosen_image(&format!("{name}overlay")),
             },
             None => hit_circle.clone(),
         };
-        let ball = from("sliderb");
-        let own_ball_color = ball.colors.get(SkinColor::SliderBall).map(shade);
-        let ball_tint = if flag(ball, "AllowSliderBallTint", false) && options.tint_slider_ball {
-            None
-        } else {
-            Some(own_ball_color.unwrap_or(WHITE))
-        };
-        let names = [
-            "hit0", "hit50", "hit100", "hit300", "hit100k", "hit300k", "hit300g",
-        ];
-        let mut hits = names.map(|name| frames(from(name), name, "-"));
-        for (special, plain) in [(4, 2), (5, 3), (6, 3)] {
-            if hits[special].is_empty() {
-                hits[special] = hits[plain].clone();
-            }
-        }
+        let ball = skin_for("sliderb");
+        let tinted_by_combo = flag(ball, "AllowSliderBallTint", false) && options.tint_slider_ball;
 
-        Self {
+        let mut assets = Self {
             options,
             version: version(base),
-            combo_colors: combo_colors(&base.colors),
             frame_rate: base
                 .setting("AnimationFramerate")
                 .and_then(|v| v.trim().parse().ok())
                 .filter(|rate| *rate > 0.0),
 
-            cursor: own("cursor").unwrap_or_else(|| disc(14.0, 0.0, 1.0)),
-            cursor_middle: own("cursormiddle"),
-            cursor_trail: own("cursortrail"),
-            cursor_rotates: flag(from("cursor"), "CursorRotate", true),
-            cursor_expands: flag(from("cursor"), "CursorExpand", true),
-            cursor_centered: flag(from("cursor"), "CursorCentre", true),
-            trail_rotates: flag(from("cursortrail"), "CursorTrailRotate", true),
+            cursor: chosen_image("cursor").unwrap_or_else(|| disc(14.0, 0.0, 1.0)),
+            cursor_middle: chosen_image("cursormiddle"),
+            cursor_trail: chosen_image("cursortrail"),
+            cursor_rotates: flag(skin_for("cursor"), "CursorRotate", true),
+            cursor_expands: flag(skin_for("cursor"), "CursorExpand", true),
+            cursor_centered: flag(skin_for("cursor"), "CursorCentre", true),
+            trail_rotates: flag(skin_for("cursortrail"), "CursorTrailRotate", true),
 
             slider_head: slider_circle("sliderstartcircle"),
             slider_end: slider_circle("sliderendcircle"),
             hit_circle,
-            approach_circle: own("approachcircle").unwrap_or_else(|| disc(62.0, 58.0, 1.0)),
+            approach_circle: chosen_image("approachcircle")
+                .unwrap_or_else(|| disc(62.0, 58.0, 1.0)),
             numbers: [1, 2, 3, 4].map(|digit| {
-                let path = sources.font(Font::Circle).circle_number(digit)?;
+                let path = sources.skin_of_font(Font::Circle).circle_number(digit)?;
                 Texture::load(&path).map(Arc::new)
             }),
             overlay_above_number: ["HitCircleOverlayAboveNumber", "HitCircleOverlayAboveNumer"]
                 .iter()
-                .find_map(|key| from("hitcircleoverlay").setting(key))
+                .find_map(|key| skin_for("hitcircleoverlay").setting(key))
                 .is_none_or(|v| v.trim() != "0"),
-            follow_point: frames(from("followpoint"), "followpoint", "-"),
+            follow_point: frames(skin_for("followpoint"), "followpoint", "-"),
 
             slider_ball: some_frames(frames(ball, "sliderb", ""), || disc(56.0, 48.0, 1.0)),
             ball_flips: flag(ball, "SliderBallFlip", true),
-            ball_tint,
             follow_circle: some_frames(
-                frames(from("sliderfollowcircle"), "sliderfollowcircle", "-"),
+                frames(skin_for("sliderfollowcircle"), "sliderfollowcircle", "-"),
                 || disc(120.0, 114.0, 0.8),
             ),
-            reverse_arrow: own("reversearrow").unwrap_or_else(arrow),
-            slider_tick: own("sliderscorepoint"),
-            slider_border: border(&sources.slider_group.colors),
-            slider_track: track(&sources.slider_group.colors),
+            reverse_arrow: chosen_image("reversearrow").unwrap_or_else(arrow),
+            slider_tick: chosen_image("sliderscorepoint"),
 
-            judgements: hits,
-            particle_300: own("particle300"),
-        }
+            judgements: judgement_frames(sources),
+            particle_300: chosen_image("particle300"),
+
+            // Set just below, apart from the ball's, which is only there to say
+            // that it takes a color of the skin.
+            combo_colors: Vec::new(),
+            ball_tint: (!tinted_by_combo).then_some(WHITE),
+            slider_border: WHITE,
+            slider_track: None,
+        };
+        assets.apply_colors(colors);
+        assets
     }
 
     /// Takes the colors of the mix, without reading any image again.
-    pub fn paint(&mut self, colors: &Colors) {
-        self.combo_colors = combo_colors(colors);
-        self.slider_border = border(colors);
-        self.slider_track = track(colors);
+    pub fn apply_colors(&mut self, colors: &Colors) {
+        let to_float = |color| colors.get(color).map(to_float_color);
+        let combo = colors.combo_shown().iter().copied();
+        self.combo_colors = combo.map(to_float_color).collect();
+        self.slider_border = to_float(SkinColor::SliderBorder).unwrap_or(WHITE);
+        self.slider_track = to_float(SkinColor::SliderTrack);
         // `None` is a ball tinted with the combo color, whatever the skin says.
         if self.ball_tint.is_some() {
-            let own = colors.get(SkinColor::SliderBall).map(shade);
-            self.ball_tint = Some(own.unwrap_or(WHITE));
+            self.ball_tint = Some(to_float(SkinColor::SliderBall).unwrap_or(WHITE));
         }
     }
 
@@ -316,20 +291,41 @@ fn version(skin: &Skin) -> f32 {
     }
 }
 
-fn shade(rgb: Rgb) -> Color {
+fn to_float_color(rgb: Rgb) -> Color {
     rgb.map(|channel| f32::from(channel) / 255.0)
 }
 
-fn combo_colors(colors: &Colors) -> Vec<Color> {
-    colors.combo_shown().iter().copied().map(shade).collect()
+/// An option of the skin.ini that is on unless it is "0".
+fn flag(skin: &Skin, key: &str, default: bool) -> bool {
+    skin.setting(key).map_or(default, |v| v.trim() != "0")
 }
 
-fn border(colors: &Colors) -> Color {
-    colors.get(SkinColor::SliderBorder).map_or(WHITE, shade)
+fn hit_circle(sources: &Sources) -> Circle {
+    let circle = sources.skin_of_element("hitcircle");
+    let overlay = sources.skin_of_element("hitcircleoverlay");
+    Circle {
+        base: image(circle, "hitcircle").unwrap_or_else(|| disc(59.0, 0.0, 0.8)),
+        overlay: image(overlay, "hitcircleoverlay").or_else(|| {
+            // Only if the circle is osu!'s own too.
+            let has_own_circle = circle.image("hitcircle").is_some();
+            (!has_own_circle).then(|| disc(59.0, 53.0, 1.0))
+        }),
+    }
 }
 
-fn track(colors: &Colors) -> Option<Color> {
-    colors.get(SkinColor::SliderTrack).map(shade)
+/// The frames of each judgement, in the order of [`Judgement`].
+fn judgement_frames(sources: &Sources) -> [Vec<Image>; 7] {
+    let names = [
+        "hit0", "hit50", "hit100", "hit300", "hit100k", "hit300k", "hit300g",
+    ];
+    let mut hits = names.map(|name| frames(sources.skin_of_element(name), name, "-"));
+    // A skin without the special ones shows the plain ones.
+    for (special, plain) in [(4, 2), (5, 3), (6, 3)] {
+        if hits[special].is_empty() {
+            hits[special] = hits[plain].clone();
+        }
+    }
+    hits
 }
 
 /// A plain disc or ring, for elements the skin leaves to osu!'s own skin,
@@ -363,6 +359,7 @@ fn arrow() -> Image {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::osu::skin::element::Group;
 
     /// A skin whose ball color says which one it is.
     fn skin(root: &Path, name: &str, red: u8) -> Arc<Skin> {
@@ -382,22 +379,21 @@ mod tests {
             skin(root.path(), "a", 51),
             skin(root.path(), "b", 102),
         );
-        let ball = Target::Element(ElementId::named("sliderb").unwrap());
-        let sources = Sources::new(&base, |target| match target {
-            Target::Group(Group::Sliders) => Some(a.clone()),
-            _ if target == ball => Some(b.clone()),
-            _ => None,
-        });
+        let ball = Target::Element(ElementId::of_image_name("sliderb").unwrap());
+        let mut mix = Mix::new(Some(base.clone()));
+        mix.choose(Target::Group(Group::Sliders), a);
+        mix.choose(ball, b);
+        let sources = Sources::of(&mix).unwrap();
 
-        assert_eq!(sources.element("sliderb").name, "b");
-        assert_eq!(sources.element("sliderfollowcircle").name, "a");
-        assert_eq!(sources.element("cursor").name, "base");
+        assert_eq!(sources.skin_of_element("sliderb").name, "b");
+        assert_eq!(sources.skin_of_element("sliderfollowcircle").name, "a");
+        assert_eq!(sources.skin_of_element("cursor").name, "base");
         let options = Options {
             cursor_size: 1.0,
             snaking_sliders: true,
             tint_slider_ball: false,
         };
-        let assets = Assets::load(&sources, options);
+        let assets = Assets::load(&sources, mix.colors(), options);
         assert_eq!(assets.ball_tint, Some([0.4, 0.0, 0.0]), "the ball's");
         assert_eq!(assets.slider_border, [0.2, 0.0, 0.0], "the group's");
     }
@@ -411,9 +407,11 @@ mod tests {
             snaking_sliders: true,
             tint_slider_ball: true,
         };
-        let mut assets = Assets::load(&Sources::new(&base, |_| None), options);
+        let mix = Mix::new(Some(base.clone()));
+        let sources = Sources::of(&mix).unwrap();
+        let mut assets = Assets::load(&sources, mix.colors(), options);
 
-        assets.paint(&Colors::read(
+        assets.apply_colors(&Colors::read(
             "[Colours]\nCombo1: 51,0,0\nCombo2: 102,0,0\nSliderBorder: 0,51,0\n\
              SliderTrackOverride: 0,0,51\nSliderBall: 255,0,255\n",
         ));
@@ -423,7 +421,7 @@ mod tests {
         assert_eq!(assets.slider_track, Some([0.0, 0.0, 0.2]));
         assert_eq!(assets.ball_tint, Some([1.0, 0.0, 1.0]));
 
-        assets.paint(&Colors::default());
+        assets.apply_colors(&Colors::default());
 
         assert_eq!(assets.combo_colors.len(), 4);
         assert_eq!(assets.slider_border, WHITE);

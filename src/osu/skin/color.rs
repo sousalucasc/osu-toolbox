@@ -1,6 +1,6 @@
 //! The colors a skin.ini can set, and the ones chosen for the mix.
 
-use super::{ini_set, ini_settings};
+use super::ini;
 
 pub type Rgb = [u8; 3];
 
@@ -70,13 +70,13 @@ impl Color {
 }
 
 /// `255,192,0`, with or without spaces. An alpha after it is ignored.
-pub fn parse(text: &str) -> Option<Rgb> {
+pub fn parse_rgb(text: &str) -> Option<Rgb> {
     let mut parts = text.split(',').map(|part| part.trim().parse::<u8>().ok());
     let mut next = || parts.next().flatten();
     Some([next()?, next()?, next()?])
 }
 
-fn format(rgb: Rgb) -> String {
+fn to_ini_value(rgb: Rgb) -> String {
     let [red, green, blue] = rgb;
     format!("{red},{green},{blue}")
 }
@@ -95,6 +95,11 @@ fn combo_place(key: &str) -> Option<usize> {
     (1..=MAX_COMBO).contains(&number).then(|| number - 1)
 }
 
+/// Whether the key belongs to the [Colours] section.
+pub fn is_color_key(key: &str) -> bool {
+    combo_place(key).is_some() || Color::of_key(key).is_some()
+}
+
 /// The colors a skin.ini sets.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Colors {
@@ -108,7 +113,7 @@ impl Colors {
     pub fn read(ini: &str) -> Self {
         let mut combo = [None; MAX_COMBO];
         let mut singles = [None; Color::ALL.len()];
-        for (key, value) in ini_settings(ini) {
+        for (key, value) in ini::settings(ini) {
             if let Some(place) = combo_place(key) {
                 combo[place].get_or_insert(value);
             } else if let Some(color) = Color::of_key(key) {
@@ -116,8 +121,8 @@ impl Colors {
             }
         }
         Self {
-            combo: combo.into_iter().flatten().filter_map(parse).collect(),
-            singles: singles.map(|value| value.and_then(parse)),
+            combo: combo.into_iter().flatten().filter_map(parse_rgb).collect(),
+            singles: singles.map(|value| value.and_then(parse_rgb)),
         }
     }
 
@@ -135,45 +140,69 @@ impl Colors {
     }
 }
 
+/// What was chosen for one color.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColorChoice {
+    /// What the mix already has.
+    #[default]
+    FromMix,
+    OsuDefault,
+    Value(Rgb),
+}
+
+impl ColorChoice {
+    /// The color of another skin, which may leave it to osu!.
+    fn of(value: Option<Rgb>) -> Self {
+        value.map_or(ColorChoice::OsuDefault, ColorChoice::Value)
+    }
+
+    fn applied_to(self, mix: Option<Rgb>) -> Option<Rgb> {
+        match self {
+            ColorChoice::FromMix => mix,
+            ColorChoice::OsuDefault => None,
+            ColorChoice::Value(rgb) => Some(rgb),
+        }
+    }
+}
+
 /// The colors chosen over the ones the mix already has.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ColorChoices {
     /// `None` keeps them. An empty list leaves them to osu!.
     pub combo: Option<Vec<Rgb>>,
-    /// The inner `None` leaves the color to osu!.
-    pub(super) singles: [Option<Option<Rgb>>; Color::ALL.len()],
+    pub(super) singles: [ColorChoice; Color::ALL.len()],
 }
 
 impl ColorChoices {
     /// Every color of another skin, including the ones it leaves to osu!.
-    pub fn copy_of(colors: &Colors) -> Self {
+    pub fn all_from(colors: &Colors) -> Self {
         Self {
             combo: Some(colors.combo.clone()),
-            singles: colors.singles.map(Some),
+            singles: colors.singles.map(ColorChoice::of),
         }
     }
 
     pub fn set(&mut self, color: Color, value: Option<Rgb>) {
-        self.singles[color as usize] = Some(value);
+        self.singles[color as usize] = ColorChoice::of(value);
     }
 
-    pub fn keep(&mut self, color: Color) {
-        self.singles[color as usize] = None;
+    pub fn use_from_mix(&mut self, color: Color) {
+        self.singles[color as usize] = ColorChoice::FromMix;
     }
 
     /// The colors of the result, over those of the mix.
-    pub fn over(&self, mix: &Colors) -> Colors {
+    pub fn applied_to(&self, mix: &Colors) -> Colors {
         Colors {
             combo: self.combo.clone().unwrap_or_else(|| mix.combo.clone()),
             singles: Color::ALL.map(|color| {
                 let chosen = self.singles[color as usize];
-                chosen.unwrap_or(mix.get(color))
+                chosen.applied_to(mix.get(color))
             }),
         }
     }
 
     pub fn is_changed(&self, color: Color, mix: &Colors) -> bool {
-        self.over(mix).get(color) != mix.get(color)
+        self.applied_to(mix).get(color) != mix.get(color)
     }
 
     pub fn is_combo_changed(&self, mix: &Colors) -> bool {
@@ -181,7 +210,7 @@ impl ColorChoices {
     }
 
     /// How many colors differ from the mix, the combo ones counting as one.
-    pub fn changed(&self, mix: &Colors) -> usize {
+    pub fn count_changed(&self, mix: &Colors) -> usize {
         let singles = Color::ALL.iter().filter(|c| self.is_changed(**c, mix));
         singles.count() + usize::from(self.is_combo_changed(mix))
     }
@@ -191,14 +220,17 @@ impl ColorChoices {
         if let Some(combo) = &self.combo {
             // Each key goes right under the header, so the last is set first.
             for number in (1..=MAX_COMBO).rev() {
-                let value = combo.get(number - 1).map(|rgb| format(*rgb));
-                ini = ini_set(&ini, &combo_key(number), value.as_deref());
+                let value = combo.get(number - 1).map(|rgb| to_ini_value(*rgb));
+                ini = ini::set(&ini, &combo_key(number), value.as_deref());
             }
         }
         for color in Color::ALL {
-            if let Some(chosen) = self.singles[color as usize] {
-                ini = ini_set(&ini, color.key(), chosen.map(format).as_deref());
-            }
+            let value = match self.singles[color as usize] {
+                ColorChoice::FromMix => continue,
+                ColorChoice::OsuDefault => None,
+                ColorChoice::Value(rgb) => Some(to_ini_value(rgb)),
+            };
+            ini = ini::set(&ini, color.key(), value.as_deref());
         }
         ini
     }
@@ -206,16 +238,16 @@ impl ColorChoices {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{ini_get, ini_set};
+    use super::super::ini;
     use super::*;
 
     #[test]
     fn reads_colors_with_or_without_spaces_and_alpha() {
-        assert_eq!(parse("255,192,0"), Some([255, 192, 0]));
-        assert_eq!(parse("255, 0, 255, 128"), Some([255, 0, 255]));
-        assert_eq!(parse("255,0"), None);
-        assert_eq!(parse("300,0,0"), None);
-        assert_eq!(parse("red"), None);
+        assert_eq!(parse_rgb("255,192,0"), Some([255, 192, 0]));
+        assert_eq!(parse_rgb("255, 0, 255, 128"), Some([255, 0, 255]));
+        assert_eq!(parse_rgb("255,0"), None);
+        assert_eq!(parse_rgb("300,0,0"), None);
+        assert_eq!(parse_rgb("red"), None);
     }
 
     #[test]
@@ -257,7 +289,7 @@ mod tests {
         let mut keys: Vec<String> = Color::ALL.map(|c| c.key().to_owned()).to_vec();
         keys.extend((1..=8).map(|n| format!("Combo{n}")));
         for key in keys {
-            let new = ini_set(ini, &key, Some("1,2,3"));
+            let new = ini::set(ini, &key, Some("1,2,3"));
             let expected = format!("[Colours]\r\n{key}: 1,2,3\r\n[Fonts]");
             assert!(new.contains(&expected), "{key}: {new:?}");
         }
@@ -276,7 +308,7 @@ mod tests {
         choices.combo = Some(vec![[4, 5, 6], [7, 8, 9]]);
         let ini = choices.apply("[General]\n".to_owned());
         assert!(ini.contains("Combo1: 4,5,6\r\nCombo2: 7,8,9"), "{ini:?}");
-        assert_eq!(ini_get(&ini, "MenuGlow"), Some("1,2,3"));
+        assert_eq!(ini::get(&ini, "MenuGlow"), Some("1,2,3"));
     }
 
     #[test]
@@ -297,13 +329,13 @@ mod tests {
         let mut choices = ColorChoices::default();
         choices.set(Color::SliderBall, None);
         let new = choices.apply("[Colours]\nSliderBall: 1,1,1\n".to_owned());
-        assert_eq!(ini_get(&new, "SliderBall"), None);
+        assert_eq!(ini::get(&new, "SliderBall"), None);
     }
 
     #[test]
     fn copying_all_colors_takes_the_missing_ones_too() {
         let donor = Colors::read("[Colours]\nCombo1: 1,1,1\nSliderBorder: 2,2,2\n");
-        let choices = ColorChoices::copy_of(&donor);
+        let choices = ColorChoices::all_from(&donor);
         let base = "[Colours]\nCombo1: 7,7,7\nCombo2: 7,7,7\nMenuGlow: 7,7,7\n";
         assert_eq!(Colors::read(&choices.apply(base.to_owned())), donor);
     }
@@ -312,12 +344,12 @@ mod tests {
     fn counts_only_what_differs_from_the_base() {
         let base = Colors::read("[Colours]\nMenuGlow: 1,1,1\n");
         let mut choices = ColorChoices::default();
-        assert_eq!(choices.changed(&base), 0);
+        assert_eq!(choices.count_changed(&base), 0);
         choices.set(Color::MenuGlow, Some([1, 1, 1]));
         choices.combo = Some(Vec::new());
-        assert_eq!(choices.changed(&base), 0);
+        assert_eq!(choices.count_changed(&base), 0);
         choices.set(Color::MenuGlow, Some([2, 2, 2]));
         choices.combo = Some(vec![[1, 1, 1]]);
-        assert_eq!(choices.changed(&base), 2);
+        assert_eq!(choices.count_changed(&base), 2);
     }
 }

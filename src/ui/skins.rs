@@ -21,10 +21,10 @@ use super::skin_preview::SkinPreview;
 use super::split::{self, SidePanel};
 use super::{clipped, count, empty, icon, panel, panel_header, tab_stop};
 use crate::osu::install;
-use crate::osu::skin::change::save_changes;
 use crate::osu::skin::color::{ColorChoices, Colors};
 use crate::osu::skin::element::{ElementId, Font, Group};
-use crate::osu::skin::{self, Skin, Target};
+use crate::osu::skin::mix::create_skin;
+use crate::osu::skin::{Mix, Skin, Target};
 use crate::preview::assets::{Options, Sources};
 use crate::preview::sounds::effect_volume;
 use crate::store::{Store, StoreEvent};
@@ -47,10 +47,6 @@ enum Slot {
     /// All the colors at once.
     Colors,
 }
-
-/// What was chosen for a group or an element. `None` keeps the base's, which
-/// an element needs while its group is swapped.
-type Swap = (Target, Option<Arc<Skin>>);
 
 const SAME_AS_BASE: &str = "Same as base";
 
@@ -79,24 +75,6 @@ fn slot_label(slot: Slot, mode: Mode) -> (&'static str, &'static str) {
         Slot::Part(Target::Group(group)) => group_label(group),
         Slot::Part(Target::Element(id)) => (id.element().label, group_label(id.element().group).1),
         Slot::Colors => ("Colors", "palette"),
-    }
-}
-
-/// What the colors of the result are before any is chosen, and what gave them.
-struct MixColors {
-    base: Arc<Skin>,
-    swaps: Vec<(Target, Arc<Skin>)>,
-    colors: Colors,
-}
-
-impl MixColors {
-    fn is_of(&self, base: &Arc<Skin>, swaps: &[(Target, Arc<Skin>)]) -> bool {
-        let same = |a: &(Target, Arc<Skin>), b: &(Target, Arc<Skin>)| {
-            a.0 == b.0 && Arc::ptr_eq(&a.1, &b.1)
-        };
-        Arc::ptr_eq(&self.base, base)
-            && self.swaps.len() == swaps.len()
-            && self.swaps.iter().zip(swaps).all(|(a, b)| same(a, b))
     }
 }
 
@@ -129,22 +107,18 @@ pub struct SkinsView {
     mode: Mode,
     /// The skin the player uses in osu!, as of the last load.
     in_use: Option<Arc<Skin>>,
-    base: Option<Arc<Skin>>,
-    swaps: Vec<Swap>,
+    mix: Mix,
     slot: Slot,
     /// Groups that show their elements.
     open: HashSet<Group>,
     group_focus: [FocusHandle; Group::ALL.len()],
-    /// The colors chosen over those of the mix.
-    colors: ColorChoices,
     /// The skin all the colors were copied from, until one is changed.
     colors_from: Option<Arc<Skin>>,
-    mix_colors: Option<MixColors>,
     swatches: Swatches,
     colors_open: bool,
     colors_focus: FocusHandle,
-    /// A skin is being created or saved.
-    writing: bool,
+    /// A new skin is being created. Saving into one is the store's to say.
+    creating: bool,
     list_focus: FocusHandle,
     status: Option<Result<String, String>>,
     scroll: UniformListScrollHandle,
@@ -155,10 +129,10 @@ impl SkinsView {
     pub fn new(store: Entity<Store>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("New skin name"));
         let subscriptions = vec![
-            cx.subscribe(&store, |this: &mut Self, _, event, cx| {
-                if let StoreEvent::Loaded = event {
-                    this.keep_existing(cx);
-                }
+            cx.subscribe(&store, |this: &mut Self, _, event, cx| match event {
+                StoreEvent::Loaded => this.keep_existing(cx),
+                StoreEvent::SkinSaved(result) => this.show_saved(result, cx),
+                StoreEvent::CollectionsChanged | StoreEvent::Train(_) => {}
             }),
             cx.subscribe(&name, |this: &mut Self, _, event, cx| {
                 if let InputEvent::Change = event {
@@ -175,18 +149,15 @@ impl SkinsView {
             options: None,
             mode: Mode::NewSkin,
             in_use: None,
-            base: None,
-            swaps: Vec::new(),
+            mix: Mix::default(),
             slot: Slot::Base,
-            colors: ColorChoices::default(),
             colors_from: None,
-            mix_colors: None,
             swatches: Swatches::new(window, cx),
             colors_open: false,
             colors_focus: cx.focus_handle().tab_stop(true),
             open: HashSet::new(),
             group_focus: Group::ALL.map(|_| cx.focus_handle().tab_stop(true)),
-            writing: false,
+            creating: false,
             list_focus: cx.focus_handle().tab_stop(true),
             status: None,
             scroll: UniformListScrollHandle::new(),
@@ -199,20 +170,15 @@ impl SkinsView {
     fn keep_existing(&mut self, cx: &mut Context<Self>) {
         let skins = &self.store.read(cx).library.skins;
         let find = |old: &Arc<Skin>| skins.iter().find(|s| s.dir == old.dir).cloned();
-        self.base = self.base.as_ref().and_then(find);
-        let still_there = |(target, old): &Swap| match old {
-            Some(old) => Some((*target, Some(find(old)?))),
-            None => Some((*target, None)),
-        };
-        self.swaps = self.swaps.iter().filter_map(still_there).collect();
+        self.mix = self.mix.with_skins_from(skins);
         self.colors_from = self.colors_from.as_ref().and_then(find);
         if let Some(dir) = self.store.read(cx).library.osu_dir.clone() {
             self.options = Some(Options::read(&dir));
             self.volume = effect_volume(&dir);
         }
         self.in_use = self.read_skin_in_use(cx);
-        if self.base.is_none() {
-            self.base = self.in_use.clone();
+        if let (None, Some(in_use)) = (self.mix.base(), &self.in_use) {
+            self.mix.set_base(in_use.clone());
         }
         self.scroll_to_choice(cx);
         cx.notify();
@@ -237,23 +203,20 @@ impl SkinsView {
     }
 
     fn is_base_in_use(&self) -> bool {
-        let dir = |skin: &Option<Arc<Skin>>| skin.as_ref().map(|s| s.dir.clone());
-        dir(&self.base) == dir(&self.in_use)
+        fn dir(skin: Option<&Arc<Skin>>) -> Option<&PathBuf> {
+            skin.map(|s| &s.dir)
+        }
+        dir(self.mix.base()) == dir(self.in_use.as_ref())
     }
 
     /// Keeps the preview playing what is chosen.
     fn update_preview(&self, cx: &mut Context<Self>) {
-        if let (Some(base), Some(options)) = (&self.base, self.options) {
-            let sources = Sources::new(base, |target| {
-                let chosen = self.chosen(target)?;
-                Some(chosen.unwrap_or(base).clone())
-            });
-            let colors = self.result_colors();
-            self.preview.update(cx, |preview, cx| {
-                preview.show(sources, options, self.volume, cx);
-                preview.set_colors(&colors, cx);
-            });
-        }
+        let (Some(sources), Some(options)) = (Sources::of(&self.mix), self.options) else {
+            return;
+        };
+        self.preview.update(cx, |preview, cx| {
+            preview.show(sources, self.mix.colors(), options, self.volume, cx);
+        });
     }
 
     /// Another section is about to open.
@@ -261,113 +224,55 @@ impl SkinsView {
         self.preview.update(cx, |preview, cx| preview.leave(cx));
     }
 
-    /// What was chosen for exactly this group or element, if anything.
-    fn chosen(&self, target: Target) -> Option<Option<&Arc<Skin>>> {
-        let swap = self.swaps.iter().find(|(t, _)| *t == target)?;
-        Some(swap.1.as_ref())
-    }
-
     /// The skin each part of the result comes from.
     fn source(&self, slot: Slot) -> Option<&Arc<Skin>> {
         match slot {
-            Slot::Base => self.base.as_ref(),
-            Slot::Part(target) => self.source_of(target),
-            Slot::Colors if self.colors == ColorChoices::default() => self.base.as_ref(),
+            Slot::Base => self.mix.base(),
+            Slot::Part(target) => self.mix.source(target),
+            Slot::Colors if *self.mix.color_choices() == ColorChoices::default() => self.mix.base(),
             Slot::Colors => self.colors_from.as_ref(),
         }
     }
 
-    fn source_of(&self, target: Target) -> Option<&Arc<Skin>> {
-        let base = self.base.as_ref();
-        match target {
-            Target::Group(_) => self.chosen(target).flatten().or(base),
-            Target::Element(id) => match self.chosen(target) {
-                Some(chosen) => chosen.or(base),
-                None => self.source_of(Target::Group(id.element().group)),
-            },
+    /// Whether the row of the slot has something that is not the base's.
+    fn differs_from_base(&self, slot: Slot) -> bool {
+        match slot {
+            Slot::Base => false,
+            Slot::Part(target) => self.mix.differs(target),
+            Slot::Colors => self.mix.count_changed_colors() > 0,
         }
-    }
-
-    /// The source of the slot, if it is not the base.
-    fn other_than_base(&self, target: Target) -> Option<&Arc<Skin>> {
-        let base = self.base.as_ref();
-        let source = self.source_of(target);
-        source.filter(|skin| base.is_none_or(|base| base.dir != skin.dir))
-    }
-
-    /// How many elements of the group don't come from where the group does.
-    fn elements_apart(&self, group: Group) -> usize {
-        let of_group = self.source_of(Target::Group(group)).map(|s| &s.dir);
-        let apart = group.elements().filter(|id| {
-            let source = self.source_of(Target::Element(*id));
-            source.map(|s| &s.dir) != of_group
-        });
-        apart.count()
-    }
-
-    fn differs_from_base(&self, target: Target) -> bool {
-        match target {
-            Target::Element(_) => self.other_than_base(target).is_some(),
-            Target::Group(group) => {
-                let mut elements = group.elements().map(Target::Element);
-                self.other_than_base(target).is_some()
-                    || elements.any(|element| self.other_than_base(element).is_some())
-            }
-        }
-    }
-
-    fn changed_groups(&self) -> usize {
-        let groups = Group::ALL.into_iter();
-        groups
-            .filter(|group| self.differs_from_base(Target::Group(*group)))
-            .count()
     }
 
     /// What the row of the slot says it has.
     fn row_value(&self, slot: Slot) -> String {
-        let target = match slot {
-            Slot::Part(target) => target,
-            Slot::Colors => return self.colors_value(),
-            Slot::Base => {
-                return match &self.base {
-                    Some(base) => base.name.clone(),
-                    None => "Choose from the list".to_owned(),
-                };
-            }
-        };
-        let own = self.other_than_base(target).map(|skin| skin.name.clone());
-        let apart = match target {
-            Target::Group(group) => self.elements_apart(group),
-            Target::Element(_) => 0,
-        };
-        let apart = (apart > 0).then(|| count(apart, "element changed", "elements changed"));
-        match (own, apart) {
-            (Some(name), Some(apart)) => format!("{name}, {apart}"),
-            (Some(name), None) => name,
-            (None, Some(apart)) => apart,
-            (None, None) => SAME_AS_BASE.to_owned(),
+        match slot {
+            Slot::Base => match self.mix.base() {
+                Some(base) => base.name.clone(),
+                None => "Choose from the list".to_owned(),
+            },
+            Slot::Part(target) => self.part_value(target),
+            Slot::Colors => self.colors_value(),
         }
     }
 
-    fn forget(&mut self, target: Target) {
-        self.swaps.retain(|(t, _)| *t != target);
+    fn part_value(&self, target: Target) -> String {
+        let own = self.mix.other_than_base(target).map(|skin| &*skin.name);
+        let apart = match target {
+            Target::Group(group) => self.mix.elements_from_elsewhere(group),
+            Target::Element(_) => 0,
+        };
+        if apart == 0 {
+            return own.unwrap_or(SAME_AS_BASE).to_owned();
+        }
+        let apart = count(apart, "element changed", "elements changed");
+        match own {
+            Some(name) => format!("{name}, {apart}"),
+            None => apart,
+        }
     }
 
     fn back_to_base(&mut self, target: Target, cx: &mut Context<Self>) {
-        self.forget(target);
-        match target {
-            Target::Group(group) => {
-                for id in group.elements() {
-                    self.forget(Target::Element(id));
-                }
-            }
-            // Its group may still be swapped.
-            Target::Element(_) => {
-                if self.other_than_base(target).is_some() {
-                    self.swaps.push((target, None));
-                }
-            }
-        }
+        self.mix.back_to_base(target);
         self.status = None;
         cx.notify();
     }
@@ -377,26 +282,10 @@ impl SkinsView {
             self.preview.update(cx, |preview, _| preview.try_sound());
         }
         self.status = None;
-        let target = match self.slot {
-            Slot::Part(target) => target,
-            Slot::Colors => {
-                self.copy_colors(skin, cx);
-                return;
-            }
-            Slot::Base => {
-                self.base = Some(skin);
-                cx.notify();
-                return;
-            }
-        };
-        self.forget(target);
-        // Choosing the base itself is the same as not swapping, unless an
-        // element has to stay apart from its group.
-        let is_base = self.base.as_ref().is_some_and(|base| base.dir == skin.dir);
-        if !is_base {
-            self.swaps.push((target, Some(skin)));
-        } else if matches!(target, Target::Element(_)) && self.other_than_base(target).is_some() {
-            self.swaps.push((target, None));
+        match self.slot {
+            Slot::Base => self.mix.set_base(skin),
+            Slot::Part(target) => self.mix.choose(target, skin),
+            Slot::Colors => self.copy_colors(skin),
         }
         cx.notify();
     }
@@ -460,94 +349,54 @@ impl SkinsView {
         self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
     }
 
-    /// The swaps as the skin functions take them, with the base itself where
-    /// an element keeps it.
-    fn swaps_from(&self, base: &Arc<Skin>) -> Vec<(Target, Arc<Skin>)> {
-        let swaps = self.swaps.iter();
-        swaps
-            .map(|(target, skin)| (*target, skin.as_ref().unwrap_or(base).clone()))
-            .collect()
-    }
-
     fn can_save(&self, cx: &App) -> bool {
-        !self.writing && !self.store.read(cx).is_restoring_skin() && self.changed_parts() > 0
+        let is_busy = self.creating || self.store.read(cx).is_writing_skin();
+        !is_busy && self.mix.changed_parts() > 0
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
-        let library = self.store.read(cx).library.clone();
-        let (Some(dir), Some(skin)) = (library.osu_dir.clone(), self.base.clone()) else {
-            return;
-        };
         if !self.can_save(cx) {
             return;
         }
-        let swaps = self.swaps_from(&skin);
-        let colors = self.colors.clone();
-        let backups = library.data_dir.join("skin-backups");
-        let name = skin.name.clone();
-        self.writing = true;
         self.status = None;
+        let mix = self.mix.clone();
+        self.store.update(cx, |store, cx| store.save_skin(mix, cx));
         cx.notify();
+    }
 
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn(async move {
-                    let swaps: Vec<_> = swaps.iter().map(|(part, skin)| (*part, &**skin)).collect();
-                    let backup = save_changes(&skin, &swaps, &colors, &backups)?;
-                    Ok::<_, std::io::Error>((backup, install::is_running(&dir)))
-                })
-                .await;
-            this.update(cx, |this, cx| {
-                this.writing = false;
-                match result {
-                    Ok((backup, osu_is_open)) => {
-                        this.swaps.clear();
-                        this.forget_colors();
-                        let mut done = format!("Saved changes to {name}.");
-                        // osu! only says which skin is in use when it closes,
-                        // so this is said whenever it is open.
-                        if osu_is_open {
-                            done.push_str(
-                                " osu! shows the change after you pick the skin again or restart it.",
-                            );
-                        }
-                        this.store
-                            .update(cx, |store, cx| store.skin_changed(done, backup, cx));
-                    }
-                    Err(e) => {
-                        this.status = Some(Err(format!("Could not save the changes: {e}")));
-                        this.store.update(cx, |store, cx| store.reload_same_folder(cx));
-                    }
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+    fn show_saved(&mut self, result: &Result<(), String>, cx: &mut Context<Self>) {
+        match result {
+            Ok(()) => {
+                self.mix.clear_swaps();
+                self.clear_chosen_colors();
+                self.status = None;
+            }
+            Err(reason) => self.status = Some(Err(reason.clone())),
+        }
+        cx.notify();
     }
 
     fn create(&mut self, cx: &mut Context<Self>) {
         let library = self.store.read(cx).library.clone();
-        let (Some(dir), Some(base)) = (library.osu_dir.clone(), self.base.clone()) else {
+        let Some(dir) = library.osu_dir.clone() else {
             return;
         };
+        if self.mix.base().is_none() {
+            return;
+        }
         let name = self.name.read(cx).value().trim().to_owned();
-        let swaps = self.swaps_from(&base);
-        let colors = self.colors.clone();
-        self.writing = true;
+        let mix = self.mix.clone();
+        self.creating = true;
         self.status = None;
         cx.notify();
 
         cx.spawn(async move |this, cx| {
             let label = name.clone();
             let result = cx
-                .background_spawn(async move {
-                    let swaps: Vec<_> = swaps.iter().map(|(part, skin)| (*part, &**skin)).collect();
-                    skin::mix(&dir, &name, &base, &swaps, &colors)
-                })
+                .background_spawn(async move { create_skin(&dir, &name, &mix) })
                 .await;
             this.update(cx, |this, cx| {
-                this.writing = false;
+                this.creating = false;
                 this.status = Some(match result {
                     Ok(_) => {
                         this.store
@@ -644,7 +493,7 @@ impl SkinsView {
                 this.back_to_base(target, cx);
             }))
         };
-        self.differs_from_base(target).then(button)
+        self.mix.differs(target).then(button)
     }
 
     fn render_chevron(&self, slot: Slot, cx: &mut Context<Self>) -> impl IntoElement {
@@ -682,7 +531,7 @@ impl SkinsView {
     fn render_slot(&self, slot: Slot, cx: &mut Context<Self>) -> impl IntoElement {
         let (label, icon_name) = slot_label(slot, self.mode);
         let value = self.row_value(slot);
-        let value_color = value_color(slot, &value, cx);
+        let value_color = value_color(self.differs_from_base(slot), cx);
         let theme = cx.theme();
         let icon_color = if self.slot == slot {
             theme.primary
@@ -739,7 +588,7 @@ impl SkinsView {
         let label = id.element().label;
         let group = group_label(id.element().group).0;
         let value = self.row_value(slot);
-        let value_color = value_color(slot, &value, cx);
+        let value_color = value_color(self.differs_from_base(slot), cx);
         let back_to_base = self.render_back_to_base(Target::Element(id), cx);
         let row = div()
             .id(("element", id.index()))
@@ -820,7 +669,7 @@ impl SkinsView {
         let theme = cx.theme();
         v_flex()
             .gap_3()
-            .map(|el| match self.base {
+            .map(|el| match self.mix.base() {
                 Some(_) => el.child(div().flex_shrink_0().child(self.preview.clone())),
                 None => el.child(
                     h_flex()
@@ -839,7 +688,8 @@ impl SkinsView {
                     .justify_center()
                     .overflow_hidden()
                     .children(
-                        self.source_of(Target::Element(ElementId::of_font(Font::Score)))
+                        self.mix
+                            .source(Target::Element(ElementId::of_font(Font::Score)))
                             .into_iter()
                             .flat_map(|s| (0..=9).filter_map(|digit| s.score_number(digit)))
                             .map(|path| picture(path, 26.)),
@@ -849,11 +699,11 @@ impl SkinsView {
 
     /// What the button under the preview will do.
     fn effect_hint(&self) -> Option<String> {
-        let base = self.base.as_ref()?;
+        let base = self.mix.base()?;
         Some(match self.mode {
             Mode::NewSkin => "Makes a new skin. Your skins aren't changed.".to_owned(),
             Mode::ChangeSkin => format!(
-                "Changes are saved into {}. A backup is kept first, and Undo puts it back.",
+                "Changes are saved into {}. A backup is made first. You can undo.",
                 base.name
             ),
         })
@@ -861,13 +711,13 @@ impl SkinsView {
 
     /// What is still missing, or what has been chosen so far.
     fn next_step_hint(&self, has_name: bool) -> Option<String> {
-        match (self.mode, &self.base) {
+        match (self.mode, self.mix.base()) {
             (Mode::NewSkin, None) => Some("First, choose the base skin from the list.".to_owned()),
             (Mode::ChangeSkin, None) => {
                 Some("First, choose the skin to change from the list.".to_owned())
             }
             (Mode::NewSkin, Some(_)) if !has_name => Some("Give the new skin a name.".to_owned()),
-            (Mode::NewSkin, Some(_)) => Some(match self.changed_parts() {
+            (Mode::NewSkin, Some(_)) => Some(match self.mix.changed_parts() {
                 0 => "With no swaps, the new skin will be a copy of the base.".to_owned(),
                 n => format!("Base with {}.", count(n, "part swapped", "parts swapped")),
             }),
@@ -889,8 +739,8 @@ impl SkinsView {
                     .debug_selector(|| "create-skin".into())
                     .primary()
                     .label("Create skin")
-                    .loading(self.writing)
-                    .disabled(self.writing || self.base.is_none() || !has_name)
+                    .loading(self.creating)
+                    .disabled(self.creating || self.mix.base().is_none() || !has_name)
                     .on_click(cx.listener(|this, _, _, cx| this.create(cx))),
             )
     }
@@ -901,7 +751,7 @@ impl SkinsView {
                 .debug_selector(|| "save-changes".into())
                 .primary()
                 .label("Save changes")
-                .loading(self.writing)
+                .loading(self.store.read(cx).is_writing_skin())
                 .disabled(!self.can_save(cx))
                 .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
         )
@@ -961,24 +811,21 @@ fn back_button(id: impl Into<gpui_kit::ElementId>) -> Button {
 
 /// What the list says a skin has of the part being chosen.
 fn skin_detail(skin: &Skin, slot: Slot) -> Option<String> {
-    let has_none = match slot {
-        Slot::Base => return None,
-        Slot::Part(part) => match skin.count(part) {
-            0 => true,
-            n => return Some(count(n, "file", "files")),
-        },
-        Slot::Colors => skin.colors == Colors::default(),
-    };
-    Some(if has_none {
-        "Uses the osu! default".to_owned()
-    } else {
-        "Own colors".to_owned()
-    })
+    const USES_DEFAULT: &str = "Uses the osu! default";
+    match slot {
+        Slot::Base => None,
+        Slot::Part(part) => Some(match skin.count(part) {
+            0 => USES_DEFAULT.to_owned(),
+            n => count(n, "file", "files"),
+        }),
+        Slot::Colors if skin.colors == Colors::default() => Some(USES_DEFAULT.to_owned()),
+        Slot::Colors => Some("Own colors".to_owned()),
+    }
 }
 
 /// Stands out what is not the base's.
-fn value_color(slot: Slot, value: &str, cx: &App) -> Hsla {
-    if slot != Slot::Base && value != SAME_AS_BASE {
+fn value_color(differs: bool, cx: &App) -> Hsla {
+    if differs {
         cx.theme().primary
     } else {
         cx.theme().muted_foreground
@@ -1051,53 +898,31 @@ fn picture_row(pictures: Vec<Option<PathBuf>>) -> Div {
     )
 }
 
-impl Render for SkinsView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.refresh_mix_colors();
-        self.sync_swatches(window, cx);
-        self.update_preview(cx);
-        let total = self.store.read(cx).library.skins.len();
-        let slots = self.render_slots(cx);
-        let result = self.render_result(cx).into_any_element();
-        let mode_switch = self.render_mode_switch(cx).into_any_element();
-        let reset = Button::new("reset")
+impl SkinsView {
+    fn render_reset_button(&self, cx: &mut Context<Self>) -> Button {
+        let has_no_choices =
+            !self.mix.has_swaps() && *self.mix.color_choices() == ColorChoices::default();
+        Button::new("reset")
             .debug_selector(|| "reset".into())
             .outline()
             .label("Start over")
-            .disabled(
-                self.swaps.is_empty()
-                    && self.colors == ColorChoices::default()
-                    && self.is_base_in_use(),
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.base = this.in_use.clone();
-                this.swaps.clear();
-                this.forget_colors();
-                this.slot = Slot::Base;
-                this.status = None;
-                cx.notify();
-            }));
-        let list = if total == 0 {
-            empty(
-                "palette",
-                "No skins found",
-                "The osu! Skins folder is empty.",
-                cx,
-            )
-            .into_any_element()
-        } else {
-            uniform_list(
-                "skins",
-                total,
-                cx.processor(|this, range: Range<usize>, _, cx| {
-                    range.map(|ix| this.render_skin(ix, cx)).collect()
-                }),
-            )
-            .track_scroll(&self.scroll)
-            .size_full()
-            .into_any_element()
-        };
-        let mix = panel(cx)
+            .disabled(has_no_choices && self.is_base_in_use())
+            .on_click(cx.listener(|this, _, _, cx| this.start_over(cx)))
+    }
+
+    fn start_over(&mut self, cx: &mut Context<Self>) {
+        self.mix = Mix::new(self.in_use.clone());
+        self.colors_from = None;
+        self.slot = Slot::Base;
+        self.status = None;
+        cx.notify();
+    }
+
+    fn render_mix_panel(&self, cx: &mut Context<Self>) -> Div {
+        let slots = self.render_slots(cx);
+        let mode_switch = self.render_mode_switch(cx).into_any_element();
+        let reset = self.render_reset_button(cx);
+        panel(cx)
             .size_full()
             .child(panel_header("Mix", "", cx).child(reset.small()))
             .child(mode_switch)
@@ -1111,8 +936,35 @@ impl Render for SkinsView {
                     .gap(px(2.))
                     .overflow_y_scroll()
                     .children(slots),
-            );
-        let choices = panel(cx)
+            )
+    }
+
+    fn render_skin_list(&self, total: usize, cx: &mut Context<Self>) -> AnyElement {
+        if total == 0 {
+            return empty(
+                "palette",
+                "No skins found",
+                "The osu! Skins folder is empty.",
+                cx,
+            )
+            .into_any_element();
+        }
+        uniform_list(
+            "skins",
+            total,
+            cx.processor(|this, range: Range<usize>, _, cx| {
+                range.map(|ix| this.render_skin(ix, cx)).collect()
+            }),
+        )
+        .track_scroll(&self.scroll)
+        .size_full()
+        .into_any_element()
+    }
+
+    fn render_choices_panel(&self, cx: &mut Context<Self>) -> Div {
+        let total = self.store.read(cx).library.skins.len();
+        let list = self.render_skin_list(total, cx);
+        panel(cx)
             .size_full()
             .child(panel_header(
                 format!("Choose: {}", slot_label(self.slot, self.mode).0),
@@ -1130,7 +982,17 @@ impl Render for SkinsView {
                     .min_h_0()
                     .child(list)
                     .vertical_scrollbar(&self.scroll),
-            );
+            )
+    }
+}
+
+impl Render for SkinsView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_swatches(window, cx);
+        self.update_preview(cx);
+        let mix = self.render_mix_panel(cx);
+        let choices = self.render_choices_panel(cx);
+        let result = self.render_result(cx).into_any_element();
         split::row(&SPLIT).left(mix).main(choices).right(result)
     }
 }
@@ -1223,7 +1085,7 @@ mod tests {
         ];
         for (key, name) in steps {
             cx.simulate_keystrokes(key);
-            let base = view.read_with(cx, |view, _| view.base.clone());
+            let base = view.read_with(cx, |view, _| view.mix.base().cloned());
             assert_eq!(base.unwrap().name, name, "{key}");
         }
     }
@@ -1251,7 +1113,8 @@ mod tests {
         let osu = FakeOsu::new("skin-short");
         let (view, cx) = skins(&osu, &["a"], cx);
         view.update(cx, |view, cx| {
-            view.base = Some(view.store.read(cx).library.skins[0].clone());
+            view.mix
+                .set_base(view.store.read(cx).library.skins[0].clone());
             cx.notify();
         });
         cx.simulate_resize(size(px(900.), px(480.)));
@@ -1270,7 +1133,8 @@ mod tests {
         let osu = FakeOsu::new("skin-sizes");
         let (view, cx) = skins(&osu, &["a"], cx);
         view.update(cx, |view, cx| {
-            view.base = Some(view.store.read(cx).library.skins[0].clone());
+            view.mix
+                .set_base(view.store.read(cx).library.skins[0].clone());
             cx.notify();
         });
         let buttons = [
@@ -1327,7 +1191,8 @@ mod tests {
         // Tall enough for the whole result panel.
         cx.simulate_resize(size(px(1080.), px(900.)));
         view.update(cx, |view, cx| {
-            view.base = Some(view.store.read(cx).library.skins[0].clone());
+            view.mix
+                .set_base(view.store.read(cx).library.skins[0].clone());
             cx.notify();
         });
         cx.run_until_parked();
@@ -1365,7 +1230,7 @@ mod tests {
 
         assert_eq!(cursor_of(&osu, "a"), "b");
         view.read_with(cx, |view, cx| {
-            assert!(view.swaps.is_empty());
+            assert!(!view.mix.has_swaps());
             let notice = view.store.read(cx).notice.clone().unwrap();
             assert_eq!(notice.text, "Saved changes to a.");
             assert!(notice.undo.is_some());
@@ -1429,7 +1294,7 @@ mod tests {
     }
 
     fn target(name: &str) -> Target {
-        Target::Element(ElementId::named(name).unwrap())
+        Target::Element(ElementId::of_image_name(name).unwrap())
     }
 
     /// Picks the skin of this place in the list for the slot.
@@ -1534,7 +1399,7 @@ mod tests {
 
         view.update(cx, |view, cx| view.back_to_base(group, cx));
         assert_eq!(value(&view, group, cx), "Same as base");
-        view.read_with(cx, |view, _| assert!(view.swaps.is_empty()));
+        view.read_with(cx, |view, _| assert!(!view.mix.has_swaps()));
     }
 
     #[gpui_kit::test]
@@ -1547,7 +1412,7 @@ mod tests {
 
         view.update(cx, |view, cx| view.back_to_base(target("cursor"), cx));
         assert_eq!(value(&view, target("cursor"), cx), "Same as base");
-        view.read_with(cx, |view, _| assert!(view.swaps.is_empty()));
+        view.read_with(cx, |view, _| assert!(!view.mix.has_swaps()));
     }
 
     const RED: &str = "[Colours]\nCombo1: 255,0,0\nCombo2: 254,0,0\nMenuGlow: 253,0,0\n";
@@ -1572,7 +1437,7 @@ mod tests {
     }
 
     fn result_colors(view: &Entity<SkinsView>, cx: &mut VisualTestContext) -> Colors {
-        view.read_with(cx, |view, _| view.result_colors())
+        view.read_with(cx, |view, _| view.mix.colors().clone())
     }
 
     fn ini_of(osu: &FakeOsu, skin: &str) -> Colors {
@@ -1722,7 +1587,9 @@ mod tests {
         let (view, cx) = two_colored(&osu, cx);
         choose(&view, Swatch::Single(Color::SliderBall), 0x010203, cx);
         click("reset", cx);
-        view.read_with(cx, |view, _| assert_eq!(view.colors, Default::default()));
+        view.read_with(cx, |view, _| {
+            assert_eq!(*view.mix.color_choices(), Default::default())
+        });
     }
 
     #[gpui_kit::test]

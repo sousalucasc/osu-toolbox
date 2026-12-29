@@ -276,7 +276,7 @@ impl MapList {
             cx.subscribe(&store, |this: &mut Self, _, event, cx| match event {
                 StoreEvent::Loaded => this.loaded(cx),
                 StoreEvent::CollectionsChanged => this.refresh(cx),
-                StoreEvent::Train(_) => {}
+                StoreEvent::Train(_) | StoreEvent::SkinSaved(_) => {}
             }),
             cx.subscribe(&search, |this: &mut Self, _, event, cx| {
                 if let InputEvent::Change = event {

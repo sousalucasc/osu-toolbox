@@ -88,14 +88,21 @@ impl SkinPreview {
         }
     }
 
-    /// Changes the skin. Until the new one is loaded, the old one plays on.
+    /// Changes the skin or its colors. Until a new skin is loaded, the old one
+    /// plays on.
     pub fn show(
         &mut self,
         sources: Sources,
+        colors: &Colors,
         options: Options,
         volume: f32,
         cx: &mut Context<Self>,
     ) {
+        if self.colors != *colors {
+            self.colors = colors.clone();
+            self.apply_colors_to_assets();
+            cx.notify();
+        }
         if self.sources.as_ref() == Some(&sources) {
             return;
         }
@@ -104,17 +111,19 @@ impl SkinPreview {
             self.speakers = None;
         }
         self.sources = Some(sources.clone());
+        let colors = self.colors.clone();
         self.loading = Some(cx.spawn(async move |this, cx| {
             let (assets, sounds) = cx
                 .background_spawn(async move {
-                    let assets = Assets::load(&sources, options);
-                    let (hitsounds, combo_break) = sources.sounds();
+                    let assets = Assets::load(&sources, &colors, options);
+                    let (hitsounds, combo_break) = sources.sound_skins();
                     (assets, SoundBank::load(hitsounds, combo_break))
                 })
                 .await;
             this.update(cx, |this, cx| {
                 this.assets = Some(Arc::new(assets));
-                this.paint();
+                // They may have changed while the images were loading.
+                this.apply_colors_to_assets();
                 this.sounds = Some(Arc::new(sounds));
                 if std::mem::take(&mut this.try_sound) {
                     this.play(Sample::HIT);
@@ -125,18 +134,9 @@ impl SkinPreview {
         }));
     }
 
-    /// Changes the colors of what is playing.
-    pub fn set_colors(&mut self, colors: &Colors, cx: &mut Context<Self>) {
-        if self.colors != *colors {
-            self.colors = colors.clone();
-            self.paint();
-            cx.notify();
-        }
-    }
-
-    fn paint(&mut self) {
+    fn apply_colors_to_assets(&mut self) {
         if let Some(assets) = &mut self.assets {
-            Arc::make_mut(assets).paint(&self.colors);
+            Arc::make_mut(assets).apply_colors(&self.colors);
         }
     }
 

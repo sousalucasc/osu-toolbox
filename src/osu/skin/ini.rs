@@ -1,5 +1,7 @@
 //! Reads and changes a skin.ini, keeping what it does not change as it was.
 
+use super::color;
+
 /// What a skin without a skin.ini is given. osu! takes such a skin as one of
 /// the latest version.
 pub const DEFAULT: &str = "[General]\r\nVersion: latest\r\n";
@@ -17,7 +19,7 @@ pub enum Encoding {
 
 pub fn decode(bytes: &[u8]) -> (String, Encoding) {
     let utf16 = |unit: fn([u8; 2]) -> u16| {
-        let units = bytes.chunks_exact(2).map(|pair| unit([pair[0], pair[1]]));
+        let units = bytes.as_chunks().0.iter().map(|pair| unit(*pair));
         let decoded = char::decode_utf16(units);
         decoded
             .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
@@ -53,6 +55,87 @@ pub fn encode(text: &str, encoding: Encoding) -> Vec<u8> {
         Encoding::Utf16LittleEndian => text.encode_utf16().flat_map(u16::to_le_bytes).collect(),
         Encoding::Utf16BigEndian => text.encode_utf16().flat_map(u16::to_be_bytes).collect(),
     }
+}
+
+/// The key and value of a line, if it sets one.
+fn entry(line: &str) -> Option<(&str, &str)> {
+    let line = without_mark(line);
+    if line.starts_with("//") {
+        return None;
+    }
+    let (key, value) = line.split_once(':')?;
+    let value = value.split("//").next().unwrap_or("").trim();
+    Some((key.trim(), value))
+}
+
+/// A line without the spaces around it and the byte order mark of a first line.
+fn without_mark(line: &str) -> &str {
+    line.trim_start_matches('\u{feff}').trim()
+}
+
+/// The keys with a value outside the [Mania] sections, which repeat.
+pub fn settings(ini: &str) -> impl Iterator<Item = (&str, &str)> {
+    let mut mania = false;
+    ini.lines().filter_map(move |line| {
+        let header = without_mark(line);
+        if header.starts_with('[') {
+            mania = header.eq_ignore_ascii_case("[mania]");
+            return None;
+        }
+        if mania {
+            return None;
+        }
+        entry(line).filter(|(_, value)| !value.is_empty())
+    })
+}
+
+/// First match for the key outside the [Mania] sections.
+pub fn get<'a>(ini: &'a str, key: &str) -> Option<&'a str> {
+    let mut settings = settings(ini);
+    settings.find_map(|(k, value)| k.eq_ignore_ascii_case(key).then_some(value))
+}
+
+/// The section a key goes in.
+fn section_of(key: &str) -> &'static str {
+    if color::is_color_key(key) {
+        "[Colours]"
+    } else if key.ends_with("Prefix") || key.ends_with("Overlap") {
+        "[Fonts]"
+    } else {
+        "[General]"
+    }
+}
+
+/// Replaces the key, or removes it if `value` is `None` so the default applies.
+pub fn set(ini: &str, key: &str, value: Option<&str>) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let mut mania = false;
+    for line in ini.lines() {
+        let header = without_mark(line);
+        if header.starts_with('[') {
+            mania = header.eq_ignore_ascii_case("[mania]");
+        }
+        let same = entry(line).is_some_and(|(k, _)| k.eq_ignore_ascii_case(key));
+        if mania || !same {
+            lines.push(line.to_owned());
+        }
+    }
+    if let Some(value) = value {
+        let section = section_of(key);
+        let entry = format!("{key}: {value}");
+        match lines
+            .iter()
+            .position(|line| without_mark(line).eq_ignore_ascii_case(section))
+        {
+            Some(ix) => lines.insert(ix + 1, entry),
+            None => {
+                // Adding it at the end is fine: each section has its own header.
+                lines.push(section.to_owned());
+                lines.push(entry);
+            }
+        }
+    }
+    lines.join("\r\n") + "\r\n"
 }
 
 #[cfg(test)]

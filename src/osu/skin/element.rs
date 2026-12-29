@@ -58,6 +58,17 @@ pub enum Font {
     Combo,
 }
 
+impl Font {
+    /// The skin.ini option that chooses its file names.
+    pub const fn prefix_key(self) -> &'static str {
+        match self {
+            Font::Circle => "HitCirclePrefix",
+            Font::Score => "ScorePrefix",
+            Font::Combo => "ComboPrefix",
+        }
+    }
+}
+
 /// What the files of each font of a skin start with.
 #[derive(Debug, Clone, Copy)]
 pub struct Fonts<'a> {
@@ -193,7 +204,8 @@ const ELEMENTS: &[Element] = &[
     ]),
     named(HitCircles, "Approach circle", &["approachcircle"]),
     named(HitCircles, "Follow points", &["followpoint"]),
-    font(HitCircles, "Numbers", Font::Circle).with_keys(&["HitCirclePrefix", "HitCircleOverlap"]),
+    font(HitCircles, "Numbers", Font::Circle)
+        .with_keys(&[Font::Circle.prefix_key(), "HitCircleOverlap"]),
     named(SliderEnds, "Start circle", &["sliderstartcircle"]),
     named(
         SliderEnds,
@@ -250,8 +262,8 @@ const ELEMENTS: &[Element] = &[
         "Lighting",
         &["lighting", "lightingn", "lightingl"],
     ),
-    font(Score, "Score font", Font::Score).with_keys(&["ScorePrefix", "ScoreOverlap"]),
-    font(Score, "Combo font", Font::Combo).with_keys(&["ComboPrefix", "ComboOverlap"]),
+    font(Score, "Score font", Font::Score).with_keys(&[Font::Score.prefix_key(), "ScoreOverlap"]),
+    font(Score, "Combo font", Font::Combo).with_keys(&[Font::Combo.prefix_key(), "ComboOverlap"]),
     named(
         Score,
         "Grades in play",
@@ -350,7 +362,7 @@ impl ElementId {
     }
 
     /// The image element that claims a file of this name, such as `sliderb`.
-    pub fn named(stem: &str) -> Option<ElementId> {
+    pub fn of_image_name(stem: &str) -> Option<ElementId> {
         ElementId::all().find(|id| id.element().stems.claims_image(stem))
     }
 
@@ -373,13 +385,13 @@ pub fn count() -> usize {
 /// skin. Only fonts with the same prefix share a file.
 ///
 /// It runs for every file of every skin, so it does not allocate a list.
-pub fn owners(file: &str, fonts: Fonts) -> impl Iterator<Item = ElementId> {
+pub fn elements_of_file(file: &str, fonts: Fonts) -> impl Iterator<Item = ElementId> {
     let lower = file.to_lowercase();
     let (stem, extension) = lower.rsplit_once('.').unwrap_or((&lower, ""));
     let stem = stem.strip_suffix("@2x").unwrap_or(stem);
     // osu! only plays sounds at the top of the folder.
     let is_sound = matches!(extension, "wav" | "ogg" | "mp3") && !lower.contains('/');
-    let is_image = matches!(extension, "png" | "jpg" | "jpeg");
+    let is_image = is_image_file(&lower);
 
     let by_font = FONT_PLACES.map(|(font, id)| {
         let is_of_it = is_image && is_of_font(stem, fonts.prefix(font));
@@ -395,6 +407,15 @@ pub fn owners(file: &str, fonts: Fonts) -> impl Iterator<Item = ElementId> {
         None
     };
     by_font.into_iter().chain([by_name]).flatten()
+}
+
+/// Whether the name is of a picture, as opposed to a sound or the skin.ini.
+pub fn is_image_file(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(_, extension)| {
+        ["png", "jpg", "jpeg"]
+            .iter()
+            .any(|image| extension.eq_ignore_ascii_case(image))
+    })
 }
 
 fn first_element(claims: impl Fn(&Stems) -> bool) -> Option<ElementId> {
@@ -442,7 +463,9 @@ mod tests {
 
     /// The labels of every element that owns the file.
     fn owners_of(file: &str, fonts: Fonts) -> Vec<&'static str> {
-        owners(file, fonts).map(|id| id.element().label).collect()
+        elements_of_file(file, fonts)
+            .map(|id| id.element().label)
+            .collect()
     }
 
     fn assert_owned(cases: &[(&str, &str)]) {
@@ -586,18 +609,18 @@ mod tests {
     #[test]
     fn an_element_is_found_by_the_name_the_preview_asks_for() {
         assert_eq!(
-            ElementId::named("sliderb").unwrap().element().label,
+            ElementId::of_image_name("sliderb").unwrap().element().label,
             "Slider ball"
         );
         assert_eq!(
-            ElementId::named("hit300g").unwrap().element().label,
+            ElementId::of_image_name("hit300g").unwrap().element().label,
             "300 (geki)"
         );
     }
 
     #[test]
     fn a_group_moves_its_own_ini_keys_as_well_as_those_of_its_elements() {
-        let keys = |name| ElementId::named(name).unwrap().element().ini_keys;
+        let keys = |name| ElementId::of_image_name(name).unwrap().element().ini_keys;
         assert!(keys("cursor").contains(&"CursorRotate"));
         assert!(keys("cursortrail").contains(&"CursorTrailRotate"));
         assert!(keys("sliderb").contains(&"SliderBall"));

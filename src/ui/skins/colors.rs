@@ -8,9 +8,9 @@ use gpui_kit::component::{h_flex, v_flex, ActiveTheme, Sizable};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use super::{back_button, MixColors, SkinsView, SAME_AS_BASE};
+use super::{back_button, SkinsView, SAME_AS_BASE};
 use crate::osu::skin::color::{Color, ColorChoices, Colors, Rgb, DEFAULT_COMBO, MAX_COMBO};
-use crate::osu::skin::{self, Skin};
+use crate::osu::skin::Skin;
 use crate::ui::{clipped, count, icon};
 
 /// One square that opens a color picker.
@@ -170,47 +170,8 @@ pub(super) fn skin_swatches(colors: &Colors) -> Div {
 }
 
 impl SkinsView {
-    pub(super) fn refresh_mix_colors(&mut self) {
-        let Some(base) = self.base.clone() else {
-            self.mix_colors = None;
-            return;
-        };
-        let swaps = self.swaps_from(&base);
-        if self
-            .mix_colors
-            .as_ref()
-            .is_some_and(|m| m.is_of(&base, &swaps))
-        {
-            return;
-        }
-        let colors = {
-            let borrowed: Vec<_> = swaps.iter().map(|(part, skin)| (*part, &**skin)).collect();
-            skin::mixed_colors(&base, &borrowed)
-        };
-        self.mix_colors = Some(MixColors {
-            base,
-            swaps,
-            colors,
-        });
-    }
-
-    /// The colors before any is chosen.
-    fn colors_of_mix(&self) -> Colors {
-        let mix = self.mix_colors.as_ref();
-        mix.map(|m| m.colors.clone()).unwrap_or_default()
-    }
-
-    pub(super) fn result_colors(&self) -> Colors {
-        self.colors.over(&self.colors_of_mix())
-    }
-
-    pub(super) fn changed_parts(&self) -> usize {
-        let colors_changed = self.colors.changed(&self.colors_of_mix()) > 0;
-        self.changed_groups() + usize::from(colors_changed)
-    }
-
     pub(super) fn colors_value(&self) -> String {
-        let changed = self.colors.changed(&self.colors_of_mix());
+        let changed = self.mix.count_changed_colors();
         match &self.colors_from {
             _ if changed == 0 => SAME_AS_BASE.to_owned(),
             Some(skin) => format!("From {}", skin.name),
@@ -220,7 +181,7 @@ impl SkinsView {
 
     /// Gives each picker the color of its swatch, if it has another.
     pub(super) fn sync_swatches(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let result = self.result_colors();
+        let result = self.mix.colors().clone();
         for swatch in Swatch::all() {
             let wanted = swatch.value_in(&result);
             let state = self.swatches.state(swatch);
@@ -236,19 +197,20 @@ impl SkinsView {
         }
     }
 
-    pub(super) fn copy_colors(&mut self, skin: Arc<Skin>, cx: &mut Context<Self>) {
-        let is_base = self.base.as_ref().is_some_and(|base| base.dir == skin.dir);
+    pub(super) fn copy_colors(&mut self, skin: Arc<Skin>) {
+        let is_base = self.mix.base().is_some_and(|base| base.dir == skin.dir);
         if is_base {
-            self.forget_colors();
+            self.clear_chosen_colors();
         } else {
-            self.colors = ColorChoices::copy_of(&skin.colors);
+            let colors = ColorChoices::all_from(&skin.colors);
+            self.mix.edit_colors(|chosen| *chosen = colors);
             self.colors_from = Some(skin);
         }
-        cx.notify();
     }
 
-    pub(super) fn forget_colors(&mut self) {
-        self.colors = ColorChoices::default();
+    pub(super) fn clear_chosen_colors(&mut self) {
+        self.mix
+            .edit_colors(|chosen| *chosen = ColorChoices::default());
         self.colors_from = None;
     }
 
@@ -261,32 +223,36 @@ impl SkinsView {
     fn set_color(&mut self, swatch: Swatch, rgb: Rgb, cx: &mut Context<Self>) {
         match swatch {
             Swatch::Combo(place) => {
-                let mut combo = self.result_colors().combo_shown().to_vec();
+                let mut combo = self.mix.colors().combo_shown().to_vec();
                 if let Some(color) = combo.get_mut(place) {
                     *color = rgb;
                     self.set_combo(combo, cx);
                 }
             }
             Swatch::Single(color) => {
-                if self.colors_of_mix().get(color) == Some(rgb) {
-                    self.colors.keep(color);
-                } else {
-                    self.colors.set(color, Some(rgb));
-                }
+                let is_of_mix = self.mix.colors_before_choices().get(color) == Some(rgb);
+                self.mix.edit_colors(|chosen| {
+                    if is_of_mix {
+                        chosen.use_from_mix(color);
+                    } else {
+                        chosen.set(color, Some(rgb));
+                    }
+                });
                 self.colors_edited(cx);
             }
         }
     }
 
     fn set_combo(&mut self, combo: Vec<Rgb>, cx: &mut Context<Self>) {
-        let is_of_mix = self.colors_of_mix().combo_shown() == combo;
-        self.colors.combo = (!is_of_mix).then_some(combo);
+        let is_of_mix = self.mix.colors_before_choices().combo_shown() == combo;
+        self.mix
+            .edit_colors(|chosen| chosen.combo = (!is_of_mix).then_some(combo));
         self.colors_edited(cx);
     }
 
     /// The new one is a color of osu!'s own, to tell it from the last.
     fn add_combo_color(&mut self, cx: &mut Context<Self>) {
-        let mut combo = self.result_colors().combo_shown().to_vec();
+        let mut combo = self.mix.colors().combo_shown().to_vec();
         if combo.len() < MAX_COMBO {
             combo.push(DEFAULT_COMBO[combo.len() % DEFAULT_COMBO.len()]);
             self.set_combo(combo, cx);
@@ -294,7 +260,7 @@ impl SkinsView {
     }
 
     fn remove_combo_color(&mut self, place: usize, cx: &mut Context<Self>) {
-        let mut combo = self.result_colors().combo_shown().to_vec();
+        let mut combo = self.mix.colors().combo_shown().to_vec();
         if combo.len() > 1 && place < combo.len() {
             combo.remove(place);
             self.set_combo(combo, cx);
@@ -305,19 +271,19 @@ impl SkinsView {
         let button = || {
             back_button("undo").on_click(cx.listener(|this, _, _, cx| {
                 cx.stop_propagation();
-                this.forget_colors();
+                this.clear_chosen_colors();
                 this.colors_edited(cx);
             }))
         };
-        (self.colors.changed(&self.colors_of_mix()) > 0).then(button)
+        (self.mix.count_changed_colors() > 0).then(button)
     }
 
     /// The rows under Colors.
     pub(super) fn render_colors(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let mix = self.colors_of_mix();
-        let result = self.colors.over(&mix);
-        let mut rows = vec![self.render_combo_row(&mix, &result, cx)];
-        rows.extend(Color::ALL.map(|color| self.render_color_row(color, &mix, &result, cx)));
+        let mix = self.mix.colors_before_choices();
+        let result = self.mix.colors();
+        let mut rows = vec![self.render_combo_row(mix, result, cx)];
+        rows.extend(Color::ALL.map(|color| self.render_color_row(color, mix, result, cx)));
         rows
     }
 
@@ -327,13 +293,13 @@ impl SkinsView {
         result: &Colors,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let changed = self.colors.is_combo_changed(mix);
+        let changed = self.mix.color_choices().is_combo_changed(mix);
         let is_default = result.combo.is_empty();
         let back = changed.then(|| {
             back_button("back-combo")
                 .debug_selector(|| "back-Combo".into())
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.colors.combo = None;
+                    this.mix.edit_colors(|chosen| chosen.combo = None);
                     this.colors_edited(cx);
                 }))
         });
@@ -416,13 +382,13 @@ impl SkinsView {
         result: &Colors,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let changed = self.colors.is_changed(color, mix);
+        let changed = self.mix.color_choices().is_changed(color, mix);
         let is_default = result.get(color).is_none();
         let back = changed.then(|| {
             back_button(("back-color", color as usize))
                 .debug_selector(move || format!("back-{}", color.key()))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.colors.keep(color);
+                    this.mix.edit_colors(|chosen| chosen.use_from_mix(color));
                     this.colors_edited(cx);
                 }))
         });

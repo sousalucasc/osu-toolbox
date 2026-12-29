@@ -547,8 +547,13 @@ impl CollectionsView {
         let this = view.read(cx);
         if this.details.only_unknown() {
             let remove = this.remove_label();
+            let copy = if this.details.single_unknown().is_some() {
+                "Copy hash"
+            } else {
+                "Copy hashes"
+            };
             return menu
-                .item(menu_item("Copy hash", "copy", view, |this, _, cx| {
+                .item(menu_item(copy, "copy", view, |this, _, cx| {
                     this.copy_unknown_hashes(cx)
                 }))
                 .item(menu_item(remove, "trash", view, |this, _, cx| {
@@ -877,7 +882,7 @@ impl CollectionsView {
                         .debug_selector(|| "copy-hashes".into())
                         .primary()
                         .icon(icon("copy"))
-                        .label("Copy hash")
+                        .label("Copy hashes")
                         .on_click(cx.listener(|this, _, _, cx| this.copy_unknown_hashes(cx))),
                 )
             })

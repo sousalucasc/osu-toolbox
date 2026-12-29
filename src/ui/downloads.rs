@@ -170,7 +170,11 @@ impl DownloadsView {
         if doomed.is_empty() {
             return;
         }
-        let pronoun = if doomed.len() == 1 { "it" } else { "them" };
+        let subject = if doomed.len() == 1 {
+            "It is"
+        } else {
+            "They are"
+        };
         let view = cx.entity();
         let request = Request {
             question: Question {
@@ -178,7 +182,7 @@ impl DownloadsView {
                     "Remove {} from every collection?",
                     count(doomed.len(), "beatmap", "beatmaps")
                 ),
-                message: format!("No download server has {pronoun}. You can undo this."),
+                message: format!("{subject} not on any server. You can undo this."),
                 rows: Vec::new(),
                 action: "remove".to_owned(),
             },
@@ -503,13 +507,19 @@ impl DownloadsView {
                 .debug_selector(|| "remove-nobody-has".into())
                 .outline()
                 .small()
-                .label(format!("Remove {} nobody has", thousands(nobody_has)))
+                .label(format!(
+                    "Remove {} not on any server",
+                    thousands(nobody_has)
+                ))
                 .on_click(
                     cx.listener(|this, _, window, cx| this.ask_to_remove_nobody_has(window, cx)),
                 )
         });
         let actions = h_flex()
             .ml_auto()
+            .min_w_0()
+            .flex_wrap()
+            .justify_end()
             .gap_2()
             .children(remove)
             .child(action.debug_selector(|| "finder-action".into()).small());

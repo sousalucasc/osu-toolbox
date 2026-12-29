@@ -220,7 +220,8 @@ impl SkinsView {
     }
 
     /// Another section is about to open.
-    pub fn leave(&self, cx: &mut Context<Self>) {
+    pub fn leave(&mut self, cx: &mut Context<Self>) {
+        self.close_any_picker(cx);
         self.preview.update(cx, |preview, cx| preview.leave(cx));
     }
 
@@ -991,8 +992,7 @@ impl SkinsView {
 }
 
 impl Render for SkinsView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.sync_swatches(window, cx);
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.update_preview(cx);
         let mix = self.render_mix_panel(cx);
         let choices = self.render_choices_panel(cx);
@@ -1006,17 +1006,19 @@ mod tests {
     // Not `super::*`: it would replace #[test] with GPUI's own.
     use gpui_kit::base::Root;
     use gpui_kit::{
-        div, px, rgb, size, AppContext, Context, Entity, Focusable, IntoElement, MouseButton,
-        ParentElement, Render, Styled, TestAppContext, VisualTestContext, Window,
+        div, point, px, size, AppContext, Context, Entity, IntoElement, MouseButton, ParentElement,
+        Pixels, Point, Render, Styled, TestAppContext, VisualTestContext, Window,
     };
 
     use super::colors::Swatch;
     use super::{Mode, SkinsView, Slot};
-    use crate::osu::skin::color::{Color, Colors};
+    use crate::osu::skin::color::{Color, Colors, Rgb};
+    use crate::osu::skin::color_space::{gamut_map, max_chroma, to_bytes};
     use crate::osu::skin::element::{ElementId, Group};
     use crate::osu::skin::Target;
     use crate::preview::assets::Options;
     use crate::store::tests::FakeOsu;
+    use crate::ui::color_picker::PickerColor;
     use crate::ui::split;
 
     /// The view, padded like a screen in the app.
@@ -1449,14 +1451,45 @@ mod tests {
         Colors::read(&std::fs::read_to_string(path).unwrap())
     }
 
-    /// Picks a color in the picker of this swatch, as a palette click does.
+    /// Picks a color in the picker of this swatch, then closes it.
     fn choose(view: &Entity<SkinsView>, swatch: Swatch, color: u32, cx: &mut VisualTestContext) {
+        let [_, red, green, blue] = color.to_be_bytes();
         cx.update(|window, cx| {
-            let state = view.read(cx).swatches.state(swatch).clone();
-            state.update(cx, |state, cx| {
-                state.select_color(rgb(color).into(), window, cx)
+            view.update(cx, |view, cx| view.open_picker(swatch, window, cx));
+            let picker = view.read(cx).swatches.picker.clone();
+            picker.update(cx, |picker, cx| {
+                picker.pick_rgb([red, green, blue], window, cx)
             });
         });
+        // The pick is told about after the update, so close in another.
+        cx.run_until_parked();
+        view.update(cx, |view, cx| view.close_any_picker(cx));
+        cx.run_until_parked();
+    }
+
+    fn glow(view: &Entity<SkinsView>, cx: &mut VisualTestContext) -> Option<Rgb> {
+        result_colors(view, cx).get(Color::MenuGlow)
+    }
+
+    fn picked(view: &Entity<SkinsView>, cx: &mut VisualTestContext) -> PickerColor {
+        view.read_with(cx, |view, cx| view.swatches.picker.read(cx).color())
+    }
+
+    /// Replaces what a field of the open picker says.
+    fn retype(field: &'static str, text: &str, cx: &mut VisualTestContext) {
+        click(field, cx);
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input(text);
+        cx.run_until_parked();
+    }
+
+    fn drag(from: Point<Pixels>, to: Point<Pixels>, cx: &mut VisualTestContext) {
+        cx.simulate_mouse_down(from, MouseButton::Left, Default::default());
+        // The first move starts the drag, the second is the one it hears.
+        for _ in 0..2 {
+            cx.simulate_mouse_move(to, Some(MouseButton::Left), Default::default());
+        }
+        cx.simulate_mouse_up(to, MouseButton::Left, Default::default());
         cx.run_until_parked();
     }
 
@@ -1552,21 +1585,186 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn a_swatch_opens_a_picker_with_a_hex_field(cx: &mut TestAppContext) {
+    fn opening_a_picker_changes_nothing_until_a_color_is_typed(cx: &mut TestAppContext) {
         let osu = FakeOsu::new("skin-picker");
         let (view, cx) = two_colored(&osu, cx);
-        // Left to the combo color, so it has nothing of its own to show.
-        let ball = Swatch::Single(Color::SliderBall);
-        let state = view.read_with(cx, |view, _| view.swatches.state(ball).clone());
 
+        // Left to the combo color, so it has nothing of its own to show.
         click("swatch-SliderBall", cx);
 
-        state.read_with(cx, |state, _| {
-            assert!(state.is_open());
-            assert!(state.preview().is_some(), "the hex field needs a color");
-            assert_eq!(state.value(), None);
-        });
+        assert!(cx.debug_bounds("color-picker").is_some());
         assert_eq!(result_colors(&view, cx).get(Color::SliderBall), None);
+        retype("field-Hex", "#010203", cx);
+        let ball = result_colors(&view, cx).get(Color::SliderBall);
+        assert_eq!(ball, Some([1, 2, 3]));
+    }
+
+    #[gpui_kit::test]
+    fn a_color_of_the_skin_is_picked_with_one_click(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("skin-own-colors");
+        let (view, cx) = two_colored(&osu, cx);
+        click("swatch-MenuGlow", cx);
+
+        click("skin-color-0", cx);
+
+        assert_eq!(glow(&view, cx), Some([255, 0, 0]));
+    }
+
+    #[gpui_kit::test]
+    fn the_triangle_handle_stops_at_the_edge_of_the_stripes(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("skin-triangle");
+        let (view, cx) = two_colored(&osu, cx);
+        click("swatch-MenuGlow", cx);
+        click("tab-oklch", cx);
+        let triangle = cx.debug_bounds("picker-triangle").unwrap();
+        let halfway = triangle.center().y;
+
+        drag(
+            point(triangle.left() + px(5.), halfway),
+            point(triangle.right() + px(40.), halfway),
+            cx,
+        );
+
+        let color = picked(&view, cx);
+        let oklch = color.oklch();
+        assert!((oklch.l - 0.5).abs() < 0.01, "{oklch:?}");
+        assert_eq!(oklch.c, max_chroma(oklch.l, oklch.h));
+        assert!(!color.is_closest_only());
+        assert_eq!(glow(&view, cx), Some(color.rgb()));
+    }
+
+    #[gpui_kit::test]
+    fn chroma_typed_past_srgb_saves_the_closest_color(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("skin-gamut");
+        let (view, cx) = two_colored(&osu, cx);
+        click("swatch-MenuGlow", cx);
+        click("tab-oklch", cx);
+
+        retype("field-OkChroma", "0.4", cx);
+
+        let color = picked(&view, cx);
+        assert_eq!(color.oklch().c, 0.4);
+        assert!(cx.debug_bounds("closest-color").is_some());
+        let closest = to_bytes(gamut_map(color.oklch()));
+        assert_eq!(glow(&view, cx), Some(closest));
+    }
+
+    #[gpui_kit::test]
+    fn arrows_nudge_a_number_and_shift_takes_ten(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("skin-nudge");
+        let (view, cx) = two_colored(&osu, cx);
+        click("swatch-MenuGlow", cx);
+        retype("field-Hex", "#646464", cx);
+
+        click("field-Red", cx);
+        cx.simulate_keystrokes("up");
+        assert_eq!(glow(&view, cx), Some([101, 100, 100]));
+        cx.simulate_keystrokes("shift-up");
+        assert_eq!(glow(&view, cx), Some([111, 100, 100]));
+        cx.simulate_keystrokes("down");
+        assert_eq!(glow(&view, cx), Some([110, 100, 100]));
+    }
+
+    #[gpui_kit::test]
+    fn dragging_on_a_number_changes_it(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("skin-scrub");
+        let (view, cx) = two_colored(&osu, cx);
+        click("swatch-MenuGlow", cx);
+        retype("field-Hex", "#646464", cx);
+        let from = cx.debug_bounds("field-Green").unwrap().center();
+
+        drag(from, point(from.x + px(40.), from.y), cx);
+
+        assert_eq!(glow(&view, cx), Some([100, 110, 100]));
+    }
+
+    #[gpui_kit::test]
+    fn arrows_move_the_focused_square_and_bars(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("skin-square-keys");
+        let (view, cx) = two_colored(&osu, cx);
+        click("swatch-MenuGlow", cx);
+        click("picker-square", cx);
+        let before = picked(&view, cx).hsv();
+
+        cx.simulate_keystrokes("shift-left up");
+
+        let after = picked(&view, cx).hsv();
+        assert!((after.s - (before.s - 0.1)).abs() < 0.001, "{after:?}");
+        assert!((after.v - (before.v + 0.01)).abs() < 0.001, "{after:?}");
+
+        click("bar-Hue", cx);
+        let hue = picked(&view, cx).hsl().h;
+        cx.simulate_keystrokes("right");
+        assert!((picked(&view, cx).hsl().h - (hue + 1.0)).abs() < 0.001);
+    }
+
+    #[gpui_kit::test]
+    fn the_picker_opens_on_the_tab_used_last(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("skin-tab");
+        let (_, cx) = two_colored(&osu, cx);
+        click("swatch-MenuGlow", cx);
+        click("tab-oklch", cx);
+        click("picker-close", cx);
+        assert!(cx.debug_bounds("color-picker").is_none());
+
+        click("swatch-SliderBorder", cx);
+
+        assert!(cx.debug_bounds("picker-triangle").is_some());
+        assert!(cx.debug_bounds("picker-square").is_none());
+    }
+
+    #[gpui_kit::test]
+    fn a_picker_opens_and_closes_from_the_keyboard(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("skin-picker-keys");
+        let (view, cx) = two_colored(&osu, cx);
+        cx.update(|window, cx| {
+            let focus = view.read(cx).swatches.focus_of(Swatch::Combo(0)).clone();
+            focus.focus(window, cx);
+        });
+        cx.run_until_parked();
+
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("color-picker").is_some());
+        // Not the combo color's to take while its picker is open.
+        cx.simulate_keystrokes("delete");
+        assert_eq!(result_colors(&view, cx), Colors::read(RED));
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("color-picker").is_none());
+    }
+
+    #[gpui_kit::test]
+    fn pressing_another_swatch_moves_the_picker_to_it(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("skin-picker-move");
+        let (view, cx) = two_colored(&osu, cx);
+        click("swatch-MenuGlow", cx);
+
+        click("swatch-SliderBorder", cx);
+        retype("field-Hex", "#010203", cx);
+
+        let colors = result_colors(&view, cx);
+        assert_eq!(colors.get(Color::SliderBorder), Some([1, 2, 3]));
+        assert_eq!(colors.get(Color::MenuGlow), Some([253, 0, 0]));
+    }
+
+    #[gpui_kit::test]
+    fn both_tabs_fit_the_smallest_window(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("skin-picker-fit");
+        let (_, cx) = two_colored(&osu, cx);
+        click("swatch-SliderBorder", cx);
+        cx.simulate_resize(size(px(1080.), px(620.)));
+        cx.run_until_parked();
+
+        for tab in ["tab-hsl", "tab-oklch"] {
+            click(tab, cx);
+            let picker = cx.debug_bounds("color-picker").unwrap();
+            println!("{tab}: {picker:?}");
+            assert!(picker.top() >= px(0.), "{tab} {picker:?}");
+            assert!(picker.bottom() <= px(620.), "{tab} {picker:?}");
+            assert_eq!(picker.size.width, px(248.));
+        }
     }
 
     #[gpui_kit::test]
@@ -1574,8 +1772,8 @@ mod tests {
         let osu = FakeOsu::new("skin-combo-key");
         let (view, cx) = two_colored(&osu, cx);
         cx.update(|window, cx| {
-            let state = view.read(cx).swatches.state(Swatch::Combo(0)).clone();
-            state.focus_handle(cx).focus(window, cx);
+            let focus = view.read(cx).swatches.focus_of(Swatch::Combo(0)).clone();
+            focus.focus(window, cx);
         });
         cx.run_until_parked();
 
@@ -1618,6 +1816,44 @@ mod tests {
         println!("colors open: median frame {:?}", frame(cx));
         click("open-Colors", cx);
         println!("colors closed: median frame {:?}", frame(cx));
+    }
+
+    #[gpui_kit::test]
+    #[ignore = "measurement"]
+    fn times_the_picker(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("skin-picker-time");
+        let (_, cx) = two_colored(&osu, cx);
+        let median = |mut times: Vec<std::time::Duration>| {
+            times.sort();
+            times[times.len() / 2]
+        };
+
+        let started = std::time::Instant::now();
+        click("swatch-MenuGlow", cx);
+        println!("first open: {:?}", started.elapsed());
+
+        for (control, tab) in [
+            ("picker-square", "tab-hsl"),
+            ("picker-hue", "tab-hsl"),
+            ("picker-triangle", "tab-oklch"),
+            ("bar-OkHue", "tab-oklch"),
+        ] {
+            click(tab, cx);
+            let area = cx.debug_bounds(control).unwrap();
+            cx.simulate_mouse_down(area.center(), MouseButton::Left, Default::default());
+            let times = (0..200)
+                .map(|step| {
+                    let across = 0.1 + 0.8 * (step % 50) as f32 / 50.0;
+                    let to = point(area.left() + area.size.width * across, area.center().y);
+                    let started = std::time::Instant::now();
+                    cx.simulate_mouse_move(to, Some(MouseButton::Left), Default::default());
+                    cx.run_until_parked();
+                    started.elapsed()
+                })
+                .collect();
+            println!("dragging {control}: median frame {:?}", median(times));
+            cx.simulate_mouse_up(area.center(), MouseButton::Left, Default::default());
+        }
     }
 
     #[gpui_kit::test]

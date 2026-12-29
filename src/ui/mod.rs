@@ -4,6 +4,7 @@ pub mod art;
 pub mod cleaner;
 pub mod clipped;
 pub mod collections;
+pub(crate) mod color_picker;
 pub mod confirm;
 pub mod details;
 pub mod downloads;

@@ -64,7 +64,11 @@ pub fn rgb_to_hsl(rgb: Floats) -> Hsl {
     let room = 1.0 - (2.0 * l - 1.0).abs();
     Hsl {
         h: hue_of(rgb, high, chroma),
-        s: if room > 0.0 { (chroma / room).min(1.0) } else { 0.0 },
+        s: if room > 0.0 {
+            (chroma / room).min(1.0)
+        } else {
+            0.0
+        },
         l,
     }
 }
@@ -374,13 +378,20 @@ mod tests {
     fn gamut_mapping_keeps_lightness_and_hue() {
         for h in (0..360).step_by(15) {
             for l in [0.3, 0.5, 0.7, 0.9] {
-                let wanted = Oklch { l, c: 0.4, h: h as f32 };
+                let wanted = Oklch {
+                    l,
+                    c: 0.4,
+                    h: h as f32,
+                };
                 let mapped = gamut_map(wanted);
                 assert!(mapped.iter().all(|v| (0.0..=1.0).contains(v)));
                 // Same lightness and hue, give or take what browsers allow:
                 // a difference nobody can see.
                 let found = rgb_to_oklch(mapped);
-                let same_l_and_h = Oklch { c: found.c, ..wanted };
+                let same_l_and_h = Oklch {
+                    c: found.c,
+                    ..wanted
+                };
                 let off = difference(mapped.map(decode_gamma), same_l_and_h);
                 assert!(off <= 0.021, "hue {h} at {l} is off by {off}");
             }
@@ -421,7 +432,12 @@ mod tests {
         assert_eq!(parse_oklch("oklch(62% 0.18 25)"), Some(expected));
         assert_eq!(parse_oklch(" OKLCH( 0.62  0.18 25deg ) "), Some(expected));
         assert_eq!(format_oklch(expected), "oklch(62% 0.180 25)");
-        for bad in ["oklch(62% 0.18 2", "oklch(62% 0.18)", "62% 0.18 25", "oklch(a b c)"] {
+        for bad in [
+            "oklch(62% 0.18 2",
+            "oklch(62% 0.18)",
+            "62% 0.18 25",
+            "oklch(a b c)",
+        ] {
             assert_eq!(parse_oklch(bad), None, "{bad}");
         }
     }

@@ -28,6 +28,11 @@ const LIFTED_SCALE: f32 = 1.03;
 const INSIDE_SCALE: f32 = 0.9;
 const INSIDE_OPACITY: f32 = 0.8;
 const GONE_SCALE: f32 = 0.6;
+/// How much of a row's opacity is taken away while it is carried.
+const LIFTED_ROW_FADE: f32 = 0.6;
+const CARD_SHADOW_OPACITY: f32 = 0.45;
+/// The size of the total on the copy, next to the name.
+const CARD_TOTAL_TEXT_SCALE: f32 = 0.85;
 
 /// The drag of collections; the view knows which ones.
 struct DraggedCollections;
@@ -37,7 +42,7 @@ pub(super) struct Drag {
     /// The collection the button went down on, and where.
     pressed: Option<(usize, Point<Pixels>)>,
     /// The collection pressed, once the pointer has gone far enough.
-    armed: Option<usize>,
+    ready_to_drag: Option<usize>,
     carried: Option<Carried>,
     /// The collection a drop would merge into.
     over: Option<usize>,
@@ -52,7 +57,7 @@ impl Default for Drag {
     fn default() -> Self {
         Self {
             pressed: None,
-            armed: None,
+            ready_to_drag: None,
             carried: None,
             over: None,
             lifted: Vec::new(),
@@ -118,14 +123,18 @@ impl CollectionsView {
             }),
         )
         // GPUI starts a drag after 2px, so it only hears of one past ours.
-        .when(drag.armed == Some(ix), |row| {
+        .when(drag.ready_to_drag == Some(ix), |row| {
             row.on_drag(DraggedCollections, move |_, held_at, _, cx| {
                 view.update(cx, |this, cx| this.start_carrying(ix, held_at, cx))
             })
         })
         .on_drag_move(cx.listener(
             move |this, event: &DragMoveEvent<DraggedCollections>, _, cx| {
-                this.carried_over(ix, is_onto(event.bounds, event.event.position), cx)
+                this.update_drop_target(
+                    ix,
+                    is_over_middle_of_row(event.bounds, event.event.position),
+                    cx,
+                )
             },
         ))
         .on_drop(
@@ -135,7 +144,7 @@ impl CollectionsView {
         )
         // GPUI has no grayscale for text, so the muted color stands in.
         .when(dim > 0.0, |row| {
-            row.opacity(1.0 - 0.6 * dim).text_color(muted)
+            row.opacity(1.0 - LIFTED_ROW_FADE * dim).text_color(muted)
         })
         // Only an outline: a row that grew would push the others.
         .when(is_target, |row| {
@@ -152,12 +161,12 @@ impl CollectionsView {
 
     pub(super) fn forget_press(&mut self, cx: &mut Context<Self>) {
         self.drag.pressed = None;
-        if self.drag.armed.take().is_some() {
+        if self.drag.ready_to_drag.take().is_some() {
             cx.notify();
         }
     }
 
-    pub(super) fn arm_drag(
+    pub(super) fn allow_drag_after_threshold(
         &mut self,
         event: &MouseMoveEvent,
         _: &mut Window,
@@ -167,11 +176,11 @@ impl CollectionsView {
             return;
         };
         let held = event.pressed_button == Some(MouseButton::Left);
-        if !held || self.drag.armed == Some(ix) {
+        if !held || self.drag.ready_to_drag == Some(ix) {
             return;
         }
         if (event.position - at).magnitude() >= DRAGS_AFTER {
-            self.drag.armed = Some(ix);
+            self.drag.ready_to_drag = Some(ix);
             cx.notify();
         }
     }
@@ -197,7 +206,7 @@ impl CollectionsView {
             width: list_width - px(ROW_INSET),
         };
         self.drag.pressed = None;
-        self.drag.armed = None;
+        self.drag.ready_to_drag = None;
         self.drag.leaving = None;
         self.drag.lifted = sources.clone();
         self.drag.dim = Tween::between(0.0, 1.0, motion::FAST);
@@ -223,7 +232,7 @@ impl CollectionsView {
     }
 
     /// Lights the row at `ix` up, or lets it go, as the pointer moves.
-    fn carried_over(&mut self, ix: usize, onto: bool, cx: &mut Context<Self>) {
+    fn update_drop_target(&mut self, ix: usize, onto: bool, cx: &mut Context<Self>) {
         let Some(carried) = &self.drag.carried else {
             return;
         };
@@ -242,7 +251,7 @@ impl CollectionsView {
         if self.drag.over != Some(target) {
             return;
         }
-        let Some(mut sources) = self.let_go(Ending::Dropped, window) else {
+        let Some(mut sources) = self.end_drag(Ending::Dropped, window) else {
             return;
         };
         sources.retain(|ix| *ix != target);
@@ -250,14 +259,14 @@ impl CollectionsView {
     }
 
     /// GPUI says nothing when a drag ends without a drop, so each frame looks.
-    pub(super) fn notice_drag_end(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn put_back_if_drag_ended(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.drag.carried.is_some() && !cx.has_active_drag() {
-            self.let_go(Ending::PutBack, window);
+            self.end_drag(Ending::PutBack, window);
         }
     }
 
     /// Ends the drag and returns the collections that were carried.
-    fn let_go(&mut self, ending: Ending, window: &mut Window) -> Option<Vec<usize>> {
+    fn end_drag(&mut self, ending: Ending, window: &mut Window) -> Option<Vec<usize>> {
         let carried = self.drag.carried.take()?;
         self.drag.over = None;
         match ending {
@@ -282,7 +291,7 @@ impl CollectionsView {
     /// The rows are no longer the ones that were picked up.
     pub(super) fn forget_drag(&mut self) {
         self.drag.pressed = None;
-        self.drag.armed = None;
+        self.drag.ready_to_drag = None;
         self.drag.carried = None;
         self.drag.over = None;
         self.drag.lifted.clear();
@@ -317,8 +326,8 @@ impl CollectionsView {
         let (scale, opacity) = match leaving.ending {
             _ if motion::reduced() => (1.0, 1.0 - done),
             Ending::Dropped => (
-                mix(INSIDE_SCALE, GONE_SCALE, done),
-                mix(INSIDE_OPACITY, 0.0, done),
+                lerp(INSIDE_SCALE, GONE_SCALE, done),
+                lerp(INSIDE_OPACITY, 0.0, done),
             ),
             Ending::PutBack => (LIFTED_SCALE, 1.0 - done),
         };
@@ -342,12 +351,12 @@ impl Render for CollectionCopy {
         self.inside.go(if over_a_target { 1.0 } else { 0.0 }, LIFT);
         let (lift, inside) = (self.lift.animate(window), self.inside.animate(window));
         let (scale, opacity) = if motion::reduced() {
-            (1.0, lift * mix(1.0, INSIDE_OPACITY, inside))
+            (1.0, lift * lerp(1.0, INSIDE_OPACITY, inside))
         } else {
-            let lifted = mix(1.0, LIFTED_SCALE, lift);
+            let lifted = lerp(1.0, LIFTED_SCALE, lift);
             (
-                mix(lifted, INSIDE_SCALE, inside),
-                mix(1.0, INSIDE_OPACITY, inside),
+                lerp(lifted, INSIDE_SCALE, inside),
+                lerp(1.0, INSIDE_OPACITY, inside),
             )
         };
         card_element(&self.card, scale, opacity, cx)
@@ -362,7 +371,7 @@ fn card_element(card: &Card, scale: f32, opacity: f32, cx: &App) -> Div {
     let height = px(ROW_HEIGHT * scale);
     let text = theme.font_size * scale;
     let shadow = BoxShadow {
-        color: black().opacity(0.45),
+        color: black().opacity(CARD_SHADOW_OPACITY),
         offset: point(px(0.), px(12.)),
         blur_radius: px(28.),
         spread_radius: px(0.),
@@ -389,7 +398,7 @@ fn card_element(card: &Card, scale: f32, opacity: f32, cx: &App) -> Div {
             .child(
                 div()
                     .flex_shrink_0()
-                    .text_size(text * 0.85)
+                    .text_size(text * CARD_TOTAL_TEXT_SCALE)
                     .font_weight(FontWeight::NORMAL)
                     .text_color(theme.muted_foreground)
                     .child(card.total.clone()),
@@ -397,13 +406,13 @@ fn card_element(card: &Card, scale: f32, opacity: f32, cx: &App) -> Div {
     )
 }
 
-fn mix(from: f32, to: f32, amount: f32) -> f32 {
+fn lerp(from: f32, to: f32, amount: f32) -> f32 {
     from + (to - from) * amount
 }
 
 /// Whether the pointer is in the middle half of a row. The top and bottom
 /// quarters are dead, so a row brushed on the way doesn't light up.
-fn is_onto(row: Bounds<Pixels>, pointer: Point<Pixels>) -> bool {
+fn is_over_middle_of_row(row: Bounds<Pixels>, pointer: Point<Pixels>) -> bool {
     let quarter = row.size.height / 4.0;
     let across = pointer.x >= row.left() && pointer.x <= row.right();
     let in_the_middle = pointer.y >= row.top() + quarter && pointer.y <= row.bottom() - quarter;
@@ -428,7 +437,7 @@ mod tests {
 
     use super::super::tests::Screen;
     use super::super::CollectionsView;
-    use super::{cancel_on_escape, is_onto};
+    use super::{cancel_on_escape, is_over_middle_of_row};
     use crate::osu::collection_db::Collection;
     use crate::osu::osu_db::Beatmap;
     use crate::store::tests::FakeOsu;
@@ -544,7 +553,7 @@ mod tests {
     #[test]
     fn only_the_middle_half_of_a_row_is_onto_it() {
         let row = Bounds::new(point(px(10.), px(100.)), size(px(200.), px(40.)));
-        let at = |x: f32, y: f32| is_onto(row, point(px(x), px(y)));
+        let at = |x: f32, y: f32| is_over_middle_of_row(row, point(px(x), px(y)));
         assert!(at(50., 110.));
         assert!(at(50., 120.));
         assert!(at(50., 130.));

@@ -794,7 +794,7 @@ impl CollectionsView {
                     .on_key_down(cx.listener(Self::list_key_down))
                     // The pointer leaves the keyboard to the screen, where
                     // typing searches.
-                    .on_mouse_move(cx.listener(Self::arm_drag))
+                    .on_mouse_move(cx.listener(Self::allow_drag_after_threshold))
                     .capture_any_mouse_down(cx.listener(|this, _, window, cx| {
                         this.forget_press(cx);
                         this.home.focus(window, cx);
@@ -1031,7 +1031,7 @@ fn pick<'a>(library: &'a Library, targets: &[usize]) -> Vec<&'a Collection> {
 
 impl Render for CollectionsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.notice_drag_end(window, cx);
+        self.put_back_if_drag_ended(window, cx);
         let dim = self.dim.animate(window);
         let collections = self.render_collections(cx).into_any_element();
         let details = self.render_details(window, cx).into_any_element();

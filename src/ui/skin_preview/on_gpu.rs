@@ -9,7 +9,6 @@ use gpui_kit::{Bounds, Context, Pixels, WeakEntity, Window};
 use super::frame_stats::FrameStats;
 use super::{SkinPreview, BACKGROUND};
 use crate::preview::raster::gpu::Painter;
-use crate::preview::scene::{self, Moment, Screen};
 
 /// Frames the CPU painter draws after the GPU failed, before the GPU is tried
 /// again, so that a broken one is not set up anew at every frame.
@@ -134,20 +133,15 @@ impl SkinPreview {
     fn draw_on_gpu(&mut self, window: &mut Window) {
         let started = Instant::now();
         self.catch_up();
-        let (Some(painter), Some(assets), Some(stage)) =
-            (self.gpu.drawer.painter_mut(), &self.assets, &self.stage)
-        else {
+        let Some(stage) = self.stage.clone() else {
             return;
         };
-        let moment = Moment {
-            play: &self.play,
-            trail: &self.trail,
-            background: self.loaded.background.as_ref(),
-            screen: Screen::Gameplay,
-            opacity: 1.0,
-            key_overlay: false,
+        let Some(draws) = self.draws(&stage) else {
+            return;
         };
-        let draws = scene::draw(&moment, assets, stage);
+        let Some(painter) = self.gpu.drawer.painter_mut() else {
+            return;
+        };
         let size = (stage.width, stage.height);
         if let Err(error) = painter.render(window, size, BACKGROUND, &draws) {
             self.give_up_on_gpu(&*error);
@@ -169,6 +163,7 @@ fn ask_for_frame(view: WeakEntity<SkinPreview>, on_screen: WeakEntity<()>, windo
             let working = painter.is_some_and(|p| !p.is_lost());
             if on_screen.upgrade().is_some() && window.is_window_active() && working {
                 preview.draw_on_gpu(window);
+                preview.refresh_timeline(cx);
                 ask_for_frame(cx.weak_entity(), on_screen, window);
             } else {
                 preview.gpu.next_frame_requested = false;

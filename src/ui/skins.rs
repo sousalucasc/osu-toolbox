@@ -141,10 +141,11 @@ impl SkinsView {
                 }
             }),
         ];
+        let preview = cx.new(|cx| SkinPreview::new(cx).with_store(store.clone()));
         Self {
             store,
             name,
-            preview: cx.new(SkinPreview::new),
+            preview,
             volume: 1.0,
             options: None,
             mode: Mode::NewSkin,

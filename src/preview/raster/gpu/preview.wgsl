@@ -90,13 +90,61 @@ fn shape_vertex(
     return out;
 }
 
-@group(1) @binding(0) var depths: texture_2d<u32>;
+// Depth steps of 1/255: 0 is outside.
+@group(1) @binding(0) var depths: texture_2d<f32>;
 
 @fragment
 fn shape_fragment(in: ShapeOut) -> @location(0) vec4f {
-    let depth = textureLoad(depths, vec2i(floor(in.position.xy)) - in.corner, 0).r;
-    if depth == 0u {
+    let stored = textureLoad(depths, vec2i(floor(in.position.xy)) - in.corner, 0).r;
+    let depth = i32(round(stored * 255.0));
+    if depth == 0 {
         discard;
     }
-    return textureLoad(colors, vec2i(i32(depth), in.row), 0);
+    return textureLoad(colors, vec2i(depth, in.row), 0);
+}
+
+// A segment of a slider body and its round ends, drawn into the body's own
+// texture. Where capsules overlap, the blend keeps the deepest.
+
+struct CapsuleOut {
+    @builtin(position) position: vec4f,
+    // start.xy, end.xy
+    @location(0) @interpolate(flat) ends: vec4f,
+    @location(1) @interpolate(flat) radius: f32,
+}
+
+@vertex
+fn capsule_vertex(
+    @builtin(vertex_index) vertex: u32,
+    // start.xy, end.xy, in pixels of the texture
+    @location(0) ends: vec4f,
+    // radius, texture size.xy
+    @location(1) shape: vec4f,
+) -> CapsuleOut {
+    var corners = array<vec2f, 6>(
+        vec2f(0.0, 0.0), vec2f(1.0, 0.0), vec2f(0.0, 1.0),
+        vec2f(0.0, 1.0), vec2f(1.0, 0.0), vec2f(1.0, 1.0));
+    let low = min(ends.xy, ends.zw) - shape.x - 1.0;
+    let high = max(ends.xy, ends.zw) + shape.x + 1.0;
+    let pixel = mix(low, high, corners[vertex]);
+    let p = pixel / shape.yz * 2.0 - 1.0;
+    var out: CapsuleOut;
+    out.position = vec4f(p.x, -p.y, 0.0, 1.0);
+    out.ends = ends;
+    out.radius = shape.x;
+    return out;
+}
+
+@fragment
+fn capsule_fragment(in: CapsuleOut) -> @location(0) vec4f {
+    let start = in.ends.xy;
+    let along = in.ends.zw - start;
+    let t = clamp(dot(in.position.xy - start, along) / max(dot(along, along), 1e-6), 0.0, 1.0);
+    let depth = 1.0 - distance(in.position.xy, start + t * along) / in.radius;
+    if depth <= 0.0 {
+        discard;
+    }
+    // The same steps as the CPU's `depth_step`.
+    let step = 1.0 + min(floor(depth * 254.0 + 0.001), 254.0);
+    return vec4f(step / 255.0, 0.0, 0.0, 1.0);
 }

@@ -1,14 +1,19 @@
 //! Draws images into a picture, in parallel.
 
 use std::path::Path;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use image::RgbaImage;
 use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 
+// Until the scene draws its sliders as bodies.
+#[allow(dead_code)]
+mod body;
 #[cfg(target_os = "linux")]
 pub mod gpu;
+
+pub use body::{Body, BodyCache, BodyPath};
 
 pub type Color = [f32; 3];
 
@@ -201,6 +206,9 @@ pub enum Draw {
     Sprite(Sprite),
     /// Colored by how deep each pixel is in it.
     Shape(Arc<DepthMap>, Box<DepthColors>),
+    /// A slider body, made into a shape as it is drawn.
+    #[allow(dead_code)]
+    Body(Body),
 }
 
 /// Rows drawn by one thread at a time.
@@ -215,8 +223,26 @@ static THREADS: LazyLock<Option<ThreadPool>> = LazyLock::new(|| {
         .ok()
 });
 
+/// The depth maps of the bodies drawn lately. Kept for the whole process so
+/// that [`render`] stays a plain function its callers need not change.
+static BODY_MAPS: LazyLock<Mutex<BodyCache>> = LazyLock::new(|| Mutex::new(BodyCache::new()));
+
+/// The depth map of each body among the draws, in their order.
+fn body_maps(draws: &[Draw]) -> Vec<Option<Arc<DepthMap>>> {
+    let mut cache = BODY_MAPS.lock().unwrap_or_else(PoisonError::into_inner);
+    cache.forget_unused();
+    draws
+        .iter()
+        .map(|draw| match draw {
+            Draw::Body(body) => cache.map_of(body),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Draws everything in order and returns it ready for GPUI, as BGRA.
 pub fn render(width: usize, height: usize, background: Color, draws: &[Draw]) -> RgbaImage {
+    let maps = body_maps(draws);
     let mut out = vec![0u8; width * height * 4];
     let mut paint = || {
         out.par_chunks_mut(width * 4 * BAND)
@@ -224,12 +250,16 @@ pub fn render(width: usize, height: usize, background: Color, draws: &[Draw]) ->
             .for_each(|(band, out)| {
                 let top = band * BAND;
                 let mut pixels = vec![background; out.len() / 4];
-                for draw in draws {
-                    match draw {
-                        Draw::Sprite(sprite) => draw_sprite(&mut pixels, width, top, sprite),
-                        Draw::Shape(map, colors) => {
+                for (draw, body_map) in draws.iter().zip(&maps) {
+                    match (draw, body_map) {
+                        (Draw::Sprite(sprite), _) => draw_sprite(&mut pixels, width, top, sprite),
+                        (Draw::Shape(map, colors), _) => {
                             draw_shape(&mut pixels, width, top, map, colors)
                         }
+                        (Draw::Body(body), Some(map)) => {
+                            draw_shape(&mut pixels, width, top, map, &body.colors)
+                        }
+                        (Draw::Body(_), None) => {}
                     }
                 }
                 for (out, [r, g, b]) in out.as_chunks_mut::<4>().0.iter_mut().zip(pixels) {

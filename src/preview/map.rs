@@ -144,12 +144,46 @@ impl Slider {
     /// How far along the path the ball is at `t`, 0..=1, for a slider that
     /// starts at `start`.
     pub fn progress_at(&self, start: f64, t: f64) -> f64 {
+        self.ball(start).progress_at(t)
+    }
+
+    /// Where the ball is at `t`, stacked.
+    pub fn ball_at(&self, start: f64, t: f64) -> Point {
+        self.ball(start).at(t)
+    }
+
+    /// The ball's movement, on its own: cheap to keep.
+    pub fn ball(&self, start: f64) -> Ball {
+        Ball {
+            path: Arc::clone(&self.path),
+            offset: self.stack_offset,
+            start,
+            span_duration: self.span_duration,
+            spans: self.spans,
+        }
+    }
+}
+
+/// Where a slider's ball is over time.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ball {
+    path: Arc<SliderPath>,
+    offset: Point,
+    start: f64,
+    span_duration: f64,
+    spans: u32,
+}
+
+impl Ball {
+    /// How far along the path the ball is at `t`, 0..=1.
+    pub fn progress_at(&self, t: f64) -> f64 {
         if self.span_duration <= 0.0 {
             return 0.0;
         }
-        let total = f64::from(self.spans) * self.span_duration;
-        let elapsed = (t - start).clamp(0.0, total);
-        let span = ((elapsed / self.span_duration) as u32).min(self.spans - 1);
+        let spans = self.spans.max(1);
+        let total = f64::from(spans) * self.span_duration;
+        let elapsed = (t - self.start).clamp(0.0, total);
+        let span = ((elapsed / self.span_duration) as u32).min(spans - 1);
         let within = (elapsed - f64::from(span) * self.span_duration) / self.span_duration;
         if span % 2 == 0 {
             within
@@ -159,9 +193,9 @@ impl Slider {
     }
 
     /// Where the ball is at `t`, stacked.
-    pub fn ball_at(&self, start: f64, t: f64) -> Point {
-        let (x, y) = self.path.position_at(self.progress_at(start, t));
-        (x + self.stack_offset.0, y + self.stack_offset.1)
+    pub fn at(&self, t: f64) -> Point {
+        let (x, y) = self.path.position_at(self.progress_at(t));
+        (x + self.offset.0, y + self.offset.1)
     }
 }
 
@@ -450,7 +484,9 @@ fn slider_parts(map: &Beatmap, object: &HitObject) -> Option<SliderParts> {
     } else {
         f64::INFINITY
     };
-    let events = slider_events(object.time, span_duration, spans, path.length(), ticks);
+    let mut events = slider_events(object.time, span_duration, spans, path.length(), ticks);
+    // The legacy last tick can come before the last ticks of a slide.
+    events.sort_by(|a, b| a.time.total_cmp(&b.time));
     Some(SliderParts {
         path: Arc::new(path),
         spans,
@@ -819,6 +855,13 @@ pub(crate) mod tests {
         let (x, y) = map.objects[0].pos;
         assert!((x - (100.0 + shift)).abs() < 1e-3 && (y - (100.0 + shift)).abs() < 1e-3);
         assert_eq!(map.objects[1].pos, (100.0, 100.0));
+    }
+
+    #[test]
+    fn breaks_and_timing_are_kept() {
+        let map = all_kinds();
+        assert!(map.is_break(11_000.0) && !map.is_break(9_000.0));
+        assert_eq!(map.timing.beat_length_at(5000.0), 400.0);
     }
 
     #[test]

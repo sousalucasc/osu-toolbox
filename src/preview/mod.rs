@@ -5,6 +5,7 @@
 //! those can't do: rotated, tinted and additive images, and slider bodies.
 
 pub mod assets;
+pub mod autoplay;
 pub mod game;
 pub mod map;
 mod motion;

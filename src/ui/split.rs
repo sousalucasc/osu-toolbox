@@ -194,9 +194,13 @@ pub enum Part {
 
 /// Shows `part` of a row, for when the player is done with another one. It
 /// changes nothing on screen while everything is side by side.
-pub fn show(row: impl Into<ElementId>, part: Part, cx: &mut App) {
+pub fn show(row: &RowSpec, part: Part, cx: &mut App) {
+    show_part(row.id.into(), part, cx);
+}
+
+fn show_part(row: ElementId, part: Part, cx: &mut App) {
     let shown_parts = &mut cx.default_global::<Shared>().shown_parts;
-    if shown_parts.insert(row.into(), part) != Some(part) {
+    if shown_parts.insert(row, part) != Some(part) {
         cx.refresh_windows();
     }
 }
@@ -232,20 +236,14 @@ fn row_width(window: &Window) -> f32 {
     f32::from(window.viewport_size().width) - 2.0 * SCREEN_PADDING
 }
 
-/// Whether a row of these parts shows only one of them, for text that points
-/// at another one.
-pub fn shows_one_at_a_time(
-    window: &Window,
-    main_min: f32,
-    left: SidePanel,
-    right: Option<SidePanel>,
-) -> bool {
-    let right_min = right.map(SidePanel::min_width);
+/// Whether the row shows only one of its parts, for text that points at
+/// another one.
+pub fn shows_one_part_at_a_time(window: &Window, row: &RowSpec) -> bool {
     let layout = layout_for(
         row_width(window),
-        main_min,
-        Some(left.min_width()),
-        right_min,
+        row.main.min_width,
+        row.left.map(|(panel, _)| panel.min_width()),
+        row.right.map(|(panel, _)| panel.min_width()),
     );
     layout == Layout::OneAtATime
 }
@@ -313,7 +311,7 @@ fn render_switch(
                 .children(options)
                 .on_click(move |picked: &Vec<usize>, _, cx| {
                     if let Some(&(part, _)) = picked.first().and_then(|&ix| names.get(ix)) {
-                        show(row_clicked.clone(), part, cx);
+                        show_part(row_clicked.clone(), part, cx);
                     }
                 }),
         )
@@ -324,7 +322,7 @@ fn render_switch(
                 _ => return,
             };
             focus[next_ix].focus(window, cx);
-            show(row_typed.clone(), names_typed[next_ix].0, cx);
+            show_part(row_typed.clone(), names_typed[next_ix].0, cx);
             cx.stop_propagation();
         })
 }
@@ -484,21 +482,37 @@ fn handle(row: &ElementId, resize: Resize, window: &mut Window, cx: &mut App) ->
         .on_key_down(move |event, window, cx| resize.key_down(&event.keystroke.key, window, cx))
 }
 
+/// What the parts of a screen's row are.
+pub struct RowSpec {
+    pub id: &'static str,
+    /// The panels and their names on the switch of a small window.
+    pub left: Option<(SidePanel, &'static str)>,
+    pub main: MainPart,
+    pub right: Option<(SidePanel, &'static str)>,
+}
+
+pub struct MainPart {
+    pub name: &'static str,
+    /// It never gets narrower than this for the sake of the panels.
+    pub min_width: f32,
+}
+
 /// A main part with up to one panel on each side. It fills its parent, which
 /// is as wide as the window less [`SCREEN_PADDING`] on both sides.
-///
-/// Every part has a name, for the switch of a small window.
 #[derive(IntoElement)]
 pub struct Row {
+    spec: &'static RowSpec,
     id: ElementId,
     left: Option<(SidePanel, &'static str, AnyElement)>,
     main: Option<(f32, &'static str, AnyElement)>,
     right: Option<(SidePanel, &'static str, AnyElement)>,
 }
 
-pub fn row(id: impl Into<ElementId>) -> Row {
+/// Lays out a row. Each part the spec has needs its content.
+pub fn row(spec: &'static RowSpec) -> Row {
     Row {
-        id: id.into(),
+        spec,
+        id: spec.id.into(),
         left: None,
         main: None,
         right: None,
@@ -506,24 +520,20 @@ pub fn row(id: impl Into<ElementId>) -> Row {
 }
 
 impl Row {
-    pub fn left(mut self, panel: SidePanel, name: &'static str, content: impl IntoElement) -> Self {
-        self.left = Some((panel, name, content.into_any_element()));
+    pub fn left(mut self, content: impl IntoElement) -> Self {
+        let panel = self.spec.left;
+        self.left = panel.map(|(panel, name)| (panel, name, content.into_any_element()));
         self
     }
 
-    pub fn right(
-        mut self,
-        panel: SidePanel,
-        name: &'static str,
-        content: impl IntoElement,
-    ) -> Self {
-        self.right = Some((panel, name, content.into_any_element()));
+    pub fn right(mut self, content: impl IntoElement) -> Self {
+        let panel = self.spec.right;
+        self.right = panel.map(|(panel, name)| (panel, name, content.into_any_element()));
         self
     }
 
-    /// The part between the panels, which never gets narrower than `min_width`
-    /// for their sake.
-    pub fn main(mut self, min_width: f32, name: &'static str, content: impl IntoElement) -> Self {
+    pub fn main(mut self, content: impl IntoElement) -> Self {
+        let MainPart { name, min_width } = self.spec.main;
         self.main = Some((min_width, name, content.into_any_element()));
         self
     }
@@ -681,11 +691,22 @@ mod tests {
     };
 
     use super::{
-        fit, init, layout_for, row, show, Layout, Limits, Part, SidePanel, SCREEN_PADDING,
+        fit, init, layout_for, row, show, Layout, Limits, MainPart, Part, RowSpec, SidePanel,
+        SCREEN_PADDING,
     };
     use crate::settings::Settings;
 
     const MAIN_MIN: f32 = 480.0;
+
+    const TEST_ROW: RowSpec = RowSpec {
+        id: "test",
+        left: Some((SidePanel::Collections, "Collections")),
+        main: MainPart {
+            name: "Beatmaps",
+            min_width: MAIN_MIN,
+        },
+        right: Some((SidePanel::BeatmapDetails, "Details")),
+    };
 
     fn two_panels() -> [Limits; 2] {
         [SidePanel::Collections, SidePanel::BeatmapDetails].map(|panel| panel.limits(1700.0))
@@ -723,10 +744,10 @@ mod tests {
             let content =
                 |name: &'static str| div().size_full().debug_selector(move || name.into());
             div().size_full().px(px(SCREEN_PADDING)).child(
-                row("test")
-                    .left(SidePanel::Collections, "Collections", content("in-left"))
-                    .main(MAIN_MIN, "Beatmaps", content("in-main"))
-                    .right(SidePanel::BeatmapDetails, "Details", content("in-right")),
+                row(&TEST_ROW)
+                    .left(content("in-left"))
+                    .main(content("in-main"))
+                    .right(content("in-right")),
             )
         }
     }
@@ -937,7 +958,7 @@ mod tests {
         assert_eq!(width_of("in-left", cx), full);
         click("switch-Beatmaps", cx);
         assert_eq!(painted(cx), ["in-main"]);
-        cx.update(|_, cx| show("test", Part::Right, cx));
+        cx.update(|_, cx| show(&TEST_ROW, Part::Right, cx));
         cx.run_until_parked();
         assert_eq!(painted(cx), ["in-right"]);
         // The switch is 8px above the part, at the left.

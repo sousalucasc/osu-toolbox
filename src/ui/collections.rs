@@ -37,21 +37,19 @@ enum Naming {
     New(Vec<String>),
 }
 
-/// The row that holds the screen.
-pub const ROW: &str = "collections";
 /// The narrowest the list of beatmaps gets beside the panels.
 const LIST_MIN: f32 = 480.0;
 
-/// Whether the window is too small to show the collections beside their
-/// beatmaps, for text that points from one to the other.
-pub fn shows_the_list_apart(window: &Window) -> bool {
-    split::shows_one_at_a_time(
-        window,
-        LIST_MIN,
-        SidePanel::Collections,
-        Some(SidePanel::BeatmapDetails),
-    )
-}
+/// The row that holds the screen.
+const SPLIT: split::RowSpec = split::RowSpec {
+    id: "collections",
+    left: Some((SidePanel::Collections, "Collections")),
+    main: split::MainPart {
+        name: "Beatmaps",
+        min_width: LIST_MIN,
+    },
+    right: Some((SidePanel::BeatmapDetails, "Details")),
+};
 
 pub struct CollectionsView {
     store: Entity<Store>,
@@ -75,6 +73,12 @@ pub struct CollectionsView {
 }
 
 impl CollectionsView {
+    /// Brings the list of beatmaps into view, in a window that shows one part
+    /// at a time.
+    pub fn show_list(cx: &mut App) {
+        split::show(&SPLIT, Part::Main, cx);
+    }
+
     pub fn new(
         store: Entity<Store>,
         art: Entity<Art>,
@@ -86,6 +90,7 @@ impl CollectionsView {
             cx.new(|cx| MapList::new(store.clone(), art.clone(), home.clone(), false, window, cx));
         let view = cx.entity();
         list.update(cx, |list, _| {
+            list.set_empty_collection_hint(Self::empty_collection_hint);
             list.set_menu(move |menu, window, cx| Self::map_menu(menu, &view, window, cx))
         });
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("Collection name"));
@@ -123,6 +128,15 @@ impl CollectionsView {
             list_scroll: UniformListScrollHandle::new(),
             list_focus: cx.focus_handle().tab_stop(true),
             _subscriptions: subscriptions,
+        }
+    }
+
+    /// Beatmaps can't be dragged from a part that is out of sight.
+    fn empty_collection_hint(window: &Window) -> &'static str {
+        if split::shows_one_part_at_a_time(window, &SPLIT) {
+            "Use Add to collection on a beatmap to add it here."
+        } else {
+            "Drag beatmaps onto it on the left to add them."
         }
     }
 
@@ -738,7 +752,7 @@ impl CollectionsView {
                 this.choose(target, add, cx);
                 // Ctrl+click is still choosing.
                 if !add {
-                    split::show(ROW, Part::Main, cx);
+                    split::show(&SPLIT, Part::Main, cx);
                 }
             }));
         let item = match target {
@@ -803,7 +817,7 @@ impl CollectionsView {
                         Self::collection_menu(menu, &view, targets.clone(), cx)
                     }),
             );
-        let apart = shows_the_list_apart(window);
+        let apart = split::shows_one_part_at_a_time(window, &SPLIT);
         // Beatmaps can't be dragged from a part that is out of sight.
         let hint = if apart {
             "Add beatmaps with Add to collection. Drop one collection on another to merge."
@@ -908,7 +922,7 @@ impl CollectionsView {
                         // Choosing clears the selection, and the chip goes.
                         this.home.focus(window, cx);
                         this.choose(Some(ix), false, cx);
-                        split::show(ROW, Part::Main, cx);
+                        split::show(&SPLIT, Part::Main, cx);
                     }))
             })
             .collect();
@@ -1072,10 +1086,10 @@ impl Render for CollectionsView {
         let details = self.render_details(window, cx).into_any_element();
         let naming = self.render_naming(dim, cx);
         let leaving_copy = self.render_leaving_copy(window, cx);
-        let row = split::row(ROW)
-            .left(SidePanel::Collections, "Collections", collections)
-            .main(LIST_MIN, "Beatmaps", self.list.clone())
-            .right(SidePanel::BeatmapDetails, "Details", details);
+        let row = split::row(&SPLIT)
+            .left(collections)
+            .main(self.list.clone())
+            .right(details);
         div()
             .relative()
             .size_full()

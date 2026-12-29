@@ -13,7 +13,6 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::art::{Art, Size};
-use super::collections::shows_the_list_apart;
 use super::motion::{self, Tween};
 use super::{
     clipped, count, duration, empty, focus_home_after_pointer, icon, number, panel, star_pill,
@@ -222,6 +221,9 @@ impl Render for DragLabel {
     }
 }
 
+/// What an empty list of chosen collections says to do, which depends on the
+/// room in the window.
+type EmptyHint = Box<dyn Fn(&Window) -> &'static str>;
 type MenuItems = Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
 
 pub struct MapList {
@@ -252,6 +254,7 @@ pub struct MapList {
     appear: Tween,
     scroll: UniformListScrollHandle,
     menu: Option<MenuItems>,
+    empty_collection_hint: Option<EmptyHint>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -302,8 +305,14 @@ impl MapList {
             appear: Tween::at(1.0),
             scroll: UniformListScrollHandle::new(),
             menu: None,
+            empty_collection_hint: None,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// What to say when the chosen collections have no beatmaps.
+    pub fn set_empty_collection_hint(&mut self, hint: impl Fn(&Window) -> &'static str + 'static) {
+        self.empty_collection_hint = Some(Box::new(hint));
     }
 
     /// What the right click on a selected beatmap offers.
@@ -844,12 +853,8 @@ impl MapList {
             )
         } else if self.search.read(cx).value().is_empty() {
             // Missing beatmaps show as unknown cards, so nothing is in it.
-            // Beatmaps can't be dragged from a part that is out of sight.
-            let hint = if shows_the_list_apart(window) {
-                "Use Add to collection on a beatmap to add it here."
-            } else {
-                "Drag beatmaps onto it on the left to add them."
-            };
+            let hint = self.empty_collection_hint.as_ref();
+            let hint = hint.map_or("", |hint| hint(window));
             empty("library", "This collection is empty", hint, cx)
         } else {
             empty(

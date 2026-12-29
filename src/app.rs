@@ -13,17 +13,17 @@ use crate::platform;
 use crate::settings;
 use crate::store::{Notice, NoticeAction, NoticeKind, Store, StoreEvent};
 use crate::ui::art::{Art, Size};
-use crate::ui::cleaner::{self, CleanerView};
+use crate::ui::cleaner::CleanerView;
 use crate::ui::collections::cancel_drag_on_escape;
-use crate::ui::collections::{self, CollectionsView};
+use crate::ui::collections::CollectionsView;
 use crate::ui::confirm::Confirm;
 use crate::ui::details::Cover;
 use crate::ui::downloads::DownloadsView;
 use crate::ui::map_list::MapList;
 use crate::ui::motion::{self, Tween};
 use crate::ui::skins::SkinsView;
-use crate::ui::split::{self, Part};
-use crate::ui::trainer::{self, TrainerView};
+use crate::ui::split;
+use crate::ui::trainer::TrainerView;
 use crate::ui::{self, focus_home_after_pointer, icon, slant, tab_stop, thousands};
 use crate::update::{self, SharedReleases};
 
@@ -372,9 +372,9 @@ impl Toolbox {
     /// at a time.
     fn show_map_list(&self, cx: &mut Context<Self>) {
         match self.section {
-            Section::Collections => split::show(collections::ROW, Part::Main, cx),
-            Section::Trainer => split::show(trainer::ROW, Part::Left, cx),
-            Section::Cleaner => split::show(cleaner::ROW, Part::Main, cx),
+            Section::Collections => CollectionsView::show_list(cx),
+            Section::Trainer => TrainerView::show_list(cx),
+            Section::Cleaner => CleanerView::show_list(cx),
             Section::Downloads | Section::Skins => {}
         }
     }

@@ -45,7 +45,15 @@ struct Availability {
 }
 
 /// The row that holds the screen.
-pub const ROW: &str = "downloads";
+const SPLIT: split::RowSpec = split::RowSpec {
+    id: "downloads",
+    left: Some((SidePanel::MissingBeatmaps, "Missing")),
+    main: split::MainPart {
+        name: "Queue",
+        min_width: 440.0,
+    },
+    right: None,
+};
 
 /// A collection with missing beatmaps.
 struct MissingRow {
@@ -802,7 +810,7 @@ impl DownloadsView {
 /// button may go out of sight, and the keyboard would go with it.
 fn show_queue_after(click: &ClickEvent, cx: &mut App) {
     if !click.is_keyboard() {
-        split::show(ROW, Part::Main, cx);
+        split::show(&SPLIT, Part::Main, cx);
     }
 }
 
@@ -858,9 +866,7 @@ impl Render for DownloadsView {
             .children(import)
             .child(div().flex_1().min_h_0().child(queue))
             .child(destination);
-        split::row(ROW)
-            .left(SidePanel::MissingBeatmaps, "Missing", missing_panel)
-            .main(440.0, "Queue", queue_panel)
+        split::row(&SPLIT).left(missing_panel).main(queue_panel)
     }
 }
 
@@ -1185,10 +1191,10 @@ mod tests {
         for width in [1080., 900., 760., 640.] {
             // What a window 480 tall leaves under the top bar.
             cx.simulate_resize(size(px(width), px(412.)));
-            cx.update(|_, cx| split::show(super::ROW, split::Part::Left, cx));
+            cx.update(|_, cx| split::show(&super::SPLIT, split::Part::Left, cx));
             cx.run_until_parked();
             fits("find", width, cx);
-            cx.update(|_, cx| split::show(super::ROW, split::Part::Main, cx));
+            cx.update(|_, cx| split::show(&super::SPLIT, split::Part::Main, cx));
             cx.run_until_parked();
             fits("paste", width, cx);
             fits("destination", width, cx);

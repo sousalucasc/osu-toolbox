@@ -113,7 +113,15 @@ struct Total {
 }
 
 /// The row that holds the screen.
-pub const ROW: &str = "cleaner";
+const SPLIT: split::RowSpec = split::RowSpec {
+    id: "cleaner",
+    left: Some((SidePanel::CleanerChoices, "Choices")),
+    main: split::MainPart {
+        name: "Beatmaps",
+        min_width: 480.0,
+    },
+    right: None,
+};
 
 pub struct CleanerView {
     store: Entity<Store>,
@@ -151,6 +159,12 @@ pub struct CleanerView {
 }
 
 impl CleanerView {
+    /// Brings the list of beatmaps into view, in a window that shows one part
+    /// at a time.
+    pub fn show_list(cx: &mut App) {
+        split::show(&SPLIT, split::Part::Main, cx);
+    }
+
     pub fn new(
         store: Entity<Store>,
         art: Entity<Art>,
@@ -1205,9 +1219,7 @@ impl Render for CleanerView {
             ),
         };
         let choices = panel(cx).size_full().child(tabs).child(choices);
-        split::row(ROW)
-            .left(SidePanel::CleanerChoices, "Choices", choices)
-            .main(480.0, "Beatmaps", content)
+        split::row(&SPLIT).left(choices).main(content)
     }
 }
 

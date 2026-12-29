@@ -46,7 +46,15 @@ fn slot_label(slot: Slot) -> (&'static str, &'static str) {
 }
 
 /// The row that holds the screen.
-pub const ROW: &str = "skins";
+const SPLIT: split::RowSpec = split::RowSpec {
+    id: "skins",
+    left: Some((SidePanel::SkinMix, "Mix")),
+    main: split::MainPart {
+        name: "Skins",
+        min_width: 360.0,
+    },
+    right: Some((SidePanel::SkinResult, "Result")),
+};
 
 pub struct SkinsView {
     store: Entity<Store>,
@@ -318,7 +326,7 @@ impl SkinsView {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.slot = slot;
                 this.scroll_to_choice(cx);
-                split::show(ROW, split::Part::Main, cx);
+                split::show(&SPLIT, split::Part::Main, cx);
                 cx.notify();
             }))
     }
@@ -578,10 +586,7 @@ impl Render for SkinsView {
                     .child(list)
                     .vertical_scrollbar(&self.scroll),
             );
-        split::row(ROW)
-            .left(SidePanel::SkinMix, "Mix", mix)
-            .main(360.0, "Skins", choices)
-            .right(SidePanel::SkinResult, "Result", result)
+        split::row(&SPLIT).left(mix).main(choices).right(result)
     }
 }
 
@@ -700,7 +705,7 @@ mod tests {
             cx.notify();
         });
         cx.simulate_resize(size(px(900.), px(480.)));
-        cx.update(|_, cx| split::show(super::ROW, split::Part::Right, cx));
+        cx.update(|_, cx| split::show(&super::SPLIT, split::Part::Right, cx));
         cx.run_until_parked();
         let preview = cx.debug_bounds("skin-picture").unwrap();
         // All of it in sight, in the shape of the game.
@@ -721,7 +726,7 @@ mod tests {
         for width in [1080., 900., 760., 640.] {
             // What a window 480 tall leaves under the top bar.
             cx.simulate_resize(size(px(width), px(412.)));
-            cx.update(|_, cx| split::show(super::ROW, split::Part::Right, cx));
+            cx.update(|_, cx| split::show(&super::SPLIT, split::Part::Right, cx));
             cx.run_until_parked();
             for part in ["skin-picture", "create-skin"] {
                 let bounds = cx.debug_bounds(part).unwrap();
@@ -736,7 +741,7 @@ mod tests {
         let osu = FakeOsu::new("skin-jump");
         let (_, cx) = skins(&osu, &["a"], cx);
         cx.simulate_resize(size(px(760.), px(412.)));
-        cx.update(|_, cx| split::show(super::ROW, split::Part::Right, cx));
+        cx.update(|_, cx| split::show(&super::SPLIT, split::Part::Right, cx));
         cx.run_until_parked();
         assert!(cx.debug_bounds("skin-name-0").is_none());
         let slot = cx.debug_bounds("slot-Cursor").unwrap().center();

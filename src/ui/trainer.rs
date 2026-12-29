@@ -47,8 +47,18 @@ enum Preset {
 
 /// Below this width the editor takes less room for the names of the sliders.
 const NARROW_EDITOR: f32 = 520.0;
+
 /// The row that holds the list and the editor.
-pub const ROW: &str = "trainer";
+const SPLIT: split::RowSpec = split::RowSpec {
+    id: "trainer",
+    left: Some((SidePanel::TrainerBeatmaps, "Beatmaps")),
+    main: split::MainPart {
+        name: "Editor",
+        min_width: 440.0,
+    },
+    right: None,
+};
+
 /// How often to check whether there is something to follow.
 const IDLE: Duration = Duration::from_millis(300);
 /// osu! may still be writing a new beatmap, so it is read a few times.
@@ -124,6 +134,12 @@ pub struct TrainerView {
 }
 
 impl TrainerView {
+    /// Brings the list of beatmaps into view, in a window that shows one part
+    /// at a time.
+    pub fn show_list(cx: &mut App) {
+        split::show(&SPLIT, Part::Left, cx);
+    }
+
     pub fn new(
         store: Entity<Store>,
         art: Entity<Art>,
@@ -140,14 +156,14 @@ impl TrainerView {
             cx.subscribe_in(&store, window, |this, _, event, window, cx| {
                 if let StoreEvent::Train(map) = event {
                     this.keep_chosen = true;
-                    split::show(ROW, Part::Main, cx);
+                    split::show(&SPLIT, Part::Main, cx);
                     this.choose((**map).clone(), window, cx);
                     this.list.update(cx, |list, cx| list.reveal(&map.md5, cx));
                 }
             }),
             cx.subscribe_in(&list, window, |this, list, event, window, cx| {
                 if let MapListEvent::Clicked = event {
-                    split::show(ROW, Part::Main, cx);
+                    split::show(&SPLIT, Part::Main, cx);
                 }
                 let selected = list.read(cx).selected();
                 let library = this.store.read(cx).library.clone();
@@ -367,7 +383,7 @@ impl TrainerView {
             if self.picked.as_ref() != Some(&picked) {
                 self.picked = Some(picked.clone());
                 if !keep {
-                    split::show(ROW, Part::Main, cx);
+                    split::show(&SPLIT, Part::Main, cx);
                     self.open(picked, window, cx);
                 }
             }
@@ -1309,9 +1325,7 @@ impl Render for TrainerView {
             .gap_2()
             .child(follow)
             .child(div().flex_1().min_h_0().child(editor));
-        split::row(ROW)
-            .left(SidePanel::TrainerBeatmaps, "Beatmaps", self.list.clone())
-            .main(440.0, "Editor", workspace)
+        split::row(&SPLIT).left(self.list.clone()).main(workspace)
     }
 }
 

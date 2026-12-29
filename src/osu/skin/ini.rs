@@ -1,5 +1,9 @@
 //! Reads and changes a skin.ini, keeping what it does not change as it was.
 
+/// What a skin without a skin.ini is given. osu! takes such a skin as one of
+/// the latest version.
+pub const DEFAULT: &str = "[General]\r\nVersion: latest\r\n";
+
 /// How a skin.ini is written, to write it back the same way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Encoding {

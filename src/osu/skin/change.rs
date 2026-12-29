@@ -173,12 +173,7 @@ fn plan_changes(skin: &Skin, swaps: &[(Target, &Skin)], colors: &ColorChoices) -
         .cloned()
         .collect();
 
-    let ini = if skin.by_name.contains_key("skin.ini") {
-        skin.ini.clone()
-    } else {
-        // What osu! assumes for a skin with no skin.ini.
-        "[General]\r\nVersion: latest\r\n".to_owned()
-    };
+    let ini = skin.ini_or_default();
     let new_ini = colors.apply(choices.settings(ini.clone()));
     if new_ini != ini {
         let bytes = ini::encode(&new_ini, skin.ini_encoding);

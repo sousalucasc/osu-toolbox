@@ -162,6 +162,15 @@ impl Skin {
         ini_get(&self.ini, key)
     }
 
+    /// What a skin.ini written from this skin starts as.
+    fn ini_or_default(&self) -> String {
+        if self.by_name.contains_key("skin.ini") {
+            self.ini.clone()
+        } else {
+            ini::DEFAULT.to_owned()
+        }
+    }
+
     pub fn has_ini(&self) -> bool {
         !self.ini.trim().is_empty()
     }
@@ -431,12 +440,7 @@ fn copy_parts(
         }
     }
 
-    let mut ini = if base.ini.trim().is_empty() {
-        "[General]\r\nVersion: 1.0\r\n".to_owned()
-    } else {
-        base.ini.clone()
-    };
-    ini = ini_set(&ini, "Name", Some(name));
+    let ini = ini_set(&base.ini_or_default(), "Name", Some(name));
     let ini = colors.apply(choices.settings(ini));
     std::fs::write(
         target.join("skin.ini"),
@@ -556,6 +560,19 @@ mod tests {
         let ini = std::fs::read(out.join("skin.ini")).unwrap();
         let author = b"Author: Jos\xe9\r\n";
         assert!(ini.windows(author.len()).any(|w| w == author), "{ini:?}");
+    }
+
+    #[test]
+    fn a_skin_without_an_ini_is_mixed_as_the_latest_version() {
+        let root = tempfile::tempdir().unwrap();
+        let base = make(root.path(), "base", "", &["cursor.png"]);
+        std::fs::remove_file(base.dir.join("skin.ini")).unwrap();
+        let base = Skin::load(base.dir).unwrap();
+
+        let out = mix(root.path(), "new", &base, &[], &ColorChoices::default()).unwrap();
+
+        let ini = std::fs::read_to_string(out.join("skin.ini")).unwrap();
+        assert_eq!(ini_get(&ini, "Version"), Some("latest"));
     }
 
     #[test]

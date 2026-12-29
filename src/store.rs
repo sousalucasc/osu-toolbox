@@ -312,6 +312,16 @@ pub enum NoticeAction {
     InstallUpdate,
 }
 
+/// Which folder to load the library from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LoadFrom {
+    /// The folder found on this system.
+    Found,
+    /// The one already loaded.
+    SameFolder,
+    Chosen(PathBuf),
+}
+
 pub struct Store {
     pub library: Arc<Library>,
     pub loading: bool,
@@ -323,6 +333,8 @@ pub struct Store {
     /// Earlier versions of `collection.db` from this session.
     undo: Vec<Vec<u8>>,
     restoring_skin: bool,
+    /// A load asked for while another was running.
+    load_next: Option<LoadFrom>,
     notices: usize,
     /// Where the chosen osu! folder is remembered.
     settings_file: PathBuf,
@@ -340,6 +352,7 @@ impl Store {
             in_view: None,
             undo: Vec::new(),
             restoring_skin: false,
+            load_next: None,
             notices: 0,
             settings_file: settings::settings_file(),
         };
@@ -348,19 +361,30 @@ impl Store {
     }
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
-        self.load_library(None, cx);
+        self.load_library(LoadFrom::Found, cx);
     }
 
     /// Reads the same osu! folder again, after the app changed something in it.
     pub fn reload_same_folder(&mut self, cx: &mut Context<Self>) {
-        self.load_library(self.library.osu_dir.clone(), cx);
+        self.load_library(LoadFrom::SameFolder, cx);
     }
 
-    /// Loads the library from `dir`, or from the folder found on this system.
-    fn load_library(&mut self, dir: Option<PathBuf>, cx: &mut Context<Self>) {
+    /// Loads the library. While one load is running, the next is kept for when
+    /// it ends, as the files may have changed since it started.
+    fn load_library(&mut self, from: LoadFrom, cx: &mut Context<Self>) {
         if self.loading {
+            // Reading the same folder again must not undo a choice of folder.
+            let chooses_a_folder = matches!(self.load_next, Some(LoadFrom::Chosen(_)));
+            if !(chooses_a_folder && from == LoadFrom::SameFolder) {
+                self.load_next = Some(from);
+            }
             return;
         }
+        let dir = match from {
+            LoadFrom::Found => None,
+            LoadFrom::SameFolder => self.library.osu_dir.clone(),
+            LoadFrom::Chosen(dir) => Some(dir),
+        };
         self.loading = true;
         cx.notify();
         let mut data_dir = self.library.data_dir.clone();
@@ -387,6 +411,9 @@ impl Store {
                     );
                 }
                 cx.emit(StoreEvent::Loaded);
+                if let Some(next) = this.load_next.take() {
+                    this.load_library(next, cx);
+                }
                 cx.notify();
             })
             .ok();
@@ -456,7 +483,7 @@ impl Store {
             return;
         }
         self.dismiss_notice(None, cx);
-        self.load_library(Some(dir), cx);
+        self.load_library(LoadFrom::Chosen(dir), cx);
     }
 
     /// A message that is not a problem, with a button if it has an `action`.
@@ -596,18 +623,6 @@ impl Store {
         self.allow_undo_of_notice(Undo::SkinChange(Arc::new(backup)));
     }
 
-    /// Only the last change of a skin can be undone, so another one is about
-    /// to make the offer out of date.
-    pub fn withdraw_skin_undo(&mut self, cx: &mut Context<Self>) {
-        let Some(notice) = &mut self.notice else {
-            return;
-        };
-        if matches!(notice.undo, Some(Undo::SkinChange(_))) {
-            notice.undo = None;
-            cx.notify();
-        }
-    }
-
     pub fn is_restoring_skin(&self) -> bool {
         self.restoring_skin
     }
@@ -689,14 +704,17 @@ impl Store {
 #[cfg(test)]
 pub mod tests {
     // Not `super::*`: it would replace #[test] with GPUI's own.
+    use std::cell::Cell;
     use std::collections::HashSet;
     use std::path::PathBuf;
+    use std::rc::Rc;
     use std::sync::Arc;
 
     use gpui_kit::{AppContext, TestAppContext};
 
     use super::{
-        Beatmap, Collection, Database, Library, NoticeAction, NoticeKind, Settings, Store, Undo,
+        Beatmap, Collection, Database, Library, NoticeAction, NoticeKind, Settings, Store,
+        StoreEvent, Undo,
     };
     use crate::osu::skin::change::{save_changes, Backup};
     use crate::osu::skin::element::Group;
@@ -730,6 +748,7 @@ pub mod tests {
                 in_view: None,
                 undo: Vec::new(),
                 restoring_skin: false,
+                load_next: None,
                 notices: 0,
                 settings_file: self.0.join("settings.json"),
             }
@@ -821,19 +840,6 @@ pub mod tests {
             assert!(notice.undo.is_none());
             assert!(!store.is_restoring_skin());
         });
-    }
-
-    #[gpui_kit::test]
-    fn the_next_skin_change_withdraws_the_undo(cx: &mut TestAppContext) {
-        let osu = FakeOsu::new("skin-withdraw");
-        let (cursor, backup) = change_a_cursor(&osu);
-        let store = cx.new(|_| osu.store());
-        store.update(cx, |store, cx| {
-            store.skin_changed("Saved changes to mine.", backup, cx);
-            store.withdraw_skin_undo(cx);
-            assert!(store.notice.as_ref().unwrap().undo.is_none());
-        });
-        assert_eq!(std::fs::read_to_string(cursor).unwrap(), "other");
     }
 
     #[gpui_kit::test]
@@ -945,6 +951,33 @@ pub mod tests {
             store.allow_undo_of_notice(Undo::Collections);
             assert!(store.notice.as_ref().unwrap().stays_until_read());
         });
+    }
+
+    #[gpui_kit::test]
+    fn a_reload_asked_for_while_loading_runs_afterwards(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("reload-again");
+        let store = cx.new(|_| osu.store());
+        let loads = Rc::new(Cell::new(0));
+        let counted = loads.clone();
+        cx.update(|cx| {
+            cx.subscribe(&store, move |_, event, _| {
+                if let StoreEvent::Loaded = event {
+                    counted.set(counted.get() + 1);
+                }
+            })
+            .detach();
+        });
+
+        store.update(cx, |store, cx| {
+            store.reload_same_folder(cx);
+            // Such as after saving a skin.
+            store.reload_same_folder(cx);
+            store.reload_same_folder(cx);
+        });
+        cx.run_until_parked();
+
+        assert_eq!(loads.get(), 2, "one more, however many were asked for");
+        store.read_with(cx, |store, _| assert!(!store.loading));
     }
 
     #[gpui_kit::test]

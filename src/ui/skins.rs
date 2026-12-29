@@ -127,6 +127,8 @@ pub struct SkinsView {
     /// How loud osu! plays effects.
     volume: f32,
     mode: Mode,
+    /// The skin the player uses in osu!, as of the last load.
+    in_use: Option<Arc<Skin>>,
     base: Option<Arc<Skin>>,
     swaps: Vec<Swap>,
     slot: Slot,
@@ -172,6 +174,7 @@ impl SkinsView {
             volume: 1.0,
             options: None,
             mode: Mode::NewSkin,
+            in_use: None,
             base: None,
             swaps: Vec::new(),
             slot: Slot::Base,
@@ -207,8 +210,9 @@ impl SkinsView {
             self.options = Some(Options::read(&dir));
             self.volume = effect_volume(&dir);
         }
+        self.in_use = self.read_skin_in_use(cx);
         if self.base.is_none() {
-            self.base = self.current_skin(cx);
+            self.base = self.in_use.clone();
         }
         self.scroll_to_choice(cx);
         cx.notify();
@@ -225,16 +229,16 @@ impl SkinsView {
         }
     }
 
-    /// The skin the player uses in osu!.
-    fn current_skin(&self, cx: &App) -> Option<Arc<Skin>> {
+    /// Reads the osu! settings from disk, so not to be called while drawing.
+    fn read_skin_in_use(&self, cx: &App) -> Option<Arc<Skin>> {
         let library = &self.store.read(cx).library;
         let name = install::option(library.osu_dir.as_ref()?, "Skin")?;
         library.skins.iter().find(|s| s.name == name).cloned()
     }
 
-    fn is_current(&self, cx: &App) -> bool {
-        let dir = |skin: Option<&Arc<Skin>>| skin.map(|s| s.dir.clone());
-        dir(self.base.as_ref()) == dir(self.current_skin(cx).as_ref())
+    fn is_base_in_use(&self) -> bool {
+        let dir = |skin: &Option<Arc<Skin>>| skin.as_ref().map(|s| s.dir.clone());
+        dir(&self.base) == dir(&self.in_use)
     }
 
     /// Keeps the preview playing what is chosen.
@@ -481,8 +485,6 @@ impl SkinsView {
         let colors = self.colors.clone();
         let backups = library.data_dir.join("skin-backups");
         let name = skin.name.clone();
-        self.store
-            .update(cx, |store, cx| store.withdraw_skin_undo(cx));
         self.writing = true;
         self.status = None;
         cx.notify();
@@ -1065,10 +1067,10 @@ impl Render for SkinsView {
             .disabled(
                 self.swaps.is_empty()
                     && self.colors == ColorChoices::default()
-                    && self.is_current(cx),
+                    && self.is_base_in_use(),
             )
             .on_click(cx.listener(|this, _, _, cx| {
-                this.base = this.current_skin(cx);
+                this.base = this.in_use.clone();
                 this.swaps.clear();
                 this.forget_colors();
                 this.slot = Slot::Base;
@@ -1369,6 +1371,38 @@ mod tests {
             assert!(notice.undo.is_some());
         });
         assert!(osu.0.join("data/skin-backups/a").is_dir());
+    }
+
+    #[gpui_kit::test]
+    fn a_save_that_fails_keeps_the_undo_of_the_one_before(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("skin-failed-save");
+        let (view, cx) = two_cursors(&osu, cx);
+        click("mode-change", cx);
+        take_cursor_from(&view, 1, cx);
+        click("save-changes", cx);
+        take_cursor_from(&view, 1, cx);
+        std::fs::remove_file(osu.0.join("Skins/b/cursor.png")).unwrap();
+
+        click("save-changes", cx);
+
+        view.read_with(cx, |view, cx| {
+            assert!(view.status.as_ref().is_some_and(Result::is_err));
+            assert!(view.store.read(cx).notice.as_ref().unwrap().undo.is_some());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_skin_in_use_is_read_when_the_skins_load(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("skin-in-use");
+        let (view, cx) = two_cursors(&osu, cx);
+        let user = std::env::var("USERNAME").unwrap_or_else(|_| "player".to_owned());
+        let config = osu.0.join(format!("osu!.{user}.cfg"));
+        std::fs::write(&config, "Skin = a\n").unwrap();
+        view.update(cx, |view, cx| view.keep_existing(cx));
+        std::fs::remove_file(config).unwrap();
+
+        // Drawing must not go to the disk for it.
+        view.read_with(cx, |view, _| assert!(view.is_base_in_use()));
     }
 
     #[gpui_kit::test]

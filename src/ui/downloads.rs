@@ -463,7 +463,7 @@ impl DownloadsView {
         let header = panel_header("Missing from collections", note, cx)
             .h_auto()
             .min_h(px(48.))
-            .py_1()
+            .py_2()
             .flex_wrap()
             .child(actions);
         let warning = cx.theme().warning;

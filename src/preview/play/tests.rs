@@ -264,7 +264,7 @@ fn seeking_backwards_works() {
     let plan = Arc::new(Plan::new(&map));
     let replay = Replay::record(&map, Arc::clone(&plan));
     let mut play = Play::with_plan(Arc::clone(&map), Arc::clone(&plan));
-    play.seek(6500.0, &replay);
+    play.seek(10000.0, &replay);
     play.seek(3100.0, &replay);
     assert_same_moment(&played_to(&map, &plan, 3100.0, 16.7), &play, 3100.0);
     play.seek(0.0, &replay);
@@ -278,11 +278,11 @@ fn playing_on_after_a_seek_is_the_same_as_playing_through() {
     let plan = Arc::new(Plan::new(&map));
     let replay = Replay::record(&map, Arc::clone(&plan));
     let mut play = Play::with_plan(Arc::clone(&map), Arc::clone(&plan));
-    play.seek(4500.3, &replay);
-    while play.now < 6500.0 {
-        play.advance(16.7_f64.min(6500.0 - play.now), |_| {});
+    play.seek(8000.3, &replay);
+    while play.now < 10000.0 {
+        play.advance(16.7_f64.min(10000.0 - play.now), |_| {});
     }
-    assert_same_moment(&played_to(&map, &plan, 6500.0, 16.7), &play, 6500.0);
+    assert_same_moment(&played_to(&map, &plan, 10000.0, 16.7), &play, 10000.0);
 }
 
 #[test]

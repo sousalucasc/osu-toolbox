@@ -242,7 +242,7 @@ fn a_spinner_uses_the_old_style_for_old_skins() {
     let images = [("spinner-top.png", 8), ("spinner-circle.png", 20)];
     let old = assets_of("[General]\nVersion: 1.0\n", &images);
     let new = assets_of("[General]\nVersion: 2.5\n", &images);
-    let spinning = 6000.0;
+    let spinning = 9500.0;
 
     let SpinnerStyle::Old(old_spinner) = &old.spinner.style else {
         panic!("a version 1.0 skin has the old spinner");
@@ -267,7 +267,7 @@ fn the_spinner_turns_with_the_play() {
     let ix = map.map.objects.iter().position(|o| o.is_spinner()).unwrap();
 
     let mut rotations = Vec::new();
-    for t in [6000.0, 6500.0] {
+    for t in [9500.0, 10000.0] {
         let turns = play_at(&map, t).states[ix].spin;
         let draws = draw_at(&map, &assets, t);
         let circle = sprites_of(&draws, &spinner.circle)[0];
@@ -720,7 +720,7 @@ fn draws_the_hud() {
         "spinner-old.png",
         &demo,
         &rig_old,
-        6600.0,
+        10100.0,
         Screen::Gameplay,
         false,
     );
@@ -728,7 +728,7 @@ fn draws_the_hud() {
         "spinner-old-end.png",
         &demo,
         &rig_old,
-        7150.0,
+        10650.0,
         Screen::Gameplay,
         false,
     );
@@ -736,7 +736,7 @@ fn draws_the_hud() {
         "spinner-new.png",
         &demo,
         &new,
-        6600.0,
+        10100.0,
         Screen::Gameplay,
         false,
     );
@@ -744,7 +744,7 @@ fn draws_the_hud() {
         "spinner-new-end.png",
         &demo,
         &new,
-        7150.0,
+        10650.0,
         Screen::Gameplay,
         false,
     );

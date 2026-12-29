@@ -273,6 +273,13 @@ pub struct CountdownPlan {
     pub beat: f64,
 }
 
+impl CountdownPlan {
+    /// "Ready?" shows in the beat before the count.
+    pub fn ready_at(&self) -> f64 {
+        self.first_beat - self.beat
+    }
+}
+
 /// Why a map can't be played in the preview.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotPlayable {
@@ -348,7 +355,7 @@ impl PlayMap {
         let countdown = countdown_plan(map, first);
         let mut start = (-map.general.audio_lead_in).min(first - rules.preempt);
         if let Some(countdown) = countdown {
-            start = start.min(countdown.first_beat);
+            start = start.min(countdown.ready_at());
         }
         let kiai = map
             .timing
@@ -787,8 +794,9 @@ pub(crate) mod tests {
         );
         let demo = PlayMap::demo();
         let numbers: Vec<_> = demo.objects.iter().map(|o| (o.combo, o.number)).collect();
-        assert_eq!(numbers, [(0, 1), (0, 2), (0, 3), (0, 4), (1, 1)]);
-        assert!(demo.objects[3].last_in_combo && !demo.objects[2].last_in_combo);
+        // The slider after the break starts a new combo, as it does in osu!.
+        assert_eq!(numbers, [(0, 1), (0, 2), (0, 3), (1, 1), (2, 1)]);
+        assert!(demo.objects[2].last_in_combo && !demo.objects[1].last_in_combo);
     }
 
     #[test]
@@ -847,13 +855,37 @@ pub(crate) mod tests {
         let countdown = demo.countdown.unwrap();
         assert_eq!((countdown.first_beat, countdown.beat), (1400.0, 500.0));
         assert_eq!(demo.start, 0.0_f64.min(2900.0 - 600.0).min(1400.0));
-        assert_eq!(demo.end, 7200.0);
+        assert_eq!(demo.end, 10700.0);
+        assert_eq!(demo.breaks.len(), 1);
         // 142.8 px at 210 px per 500 ms beat: 340 ms a slide.
         let ObjectKind::Slider(slider) = &demo.objects[3].kind else {
             panic!("not a slider");
         };
         assert!((slider.span_duration - 340.0).abs() < 1e-9);
-        assert_eq!(demo.objects[3].end, 4400.0 + 680.0);
+        assert_eq!(demo.objects[3].end, 7900.0 + 680.0);
+    }
+
+    #[test]
+    fn the_demo_shows_ready_the_countdown_and_a_section_pass() {
+        let demo = PlayMap::demo();
+        let countdown = demo.countdown.unwrap();
+        assert!(demo.start <= countdown.ready_at());
+        let long_break = demo.breaks.iter().any(|b| b.end - b.start >= 3000.0);
+        assert!(long_break, "{:?}", demo.breaks);
+        // In order: the 3 circles, the break, the slider, the spinner.
+        let gap = &demo.breaks[0];
+        assert!(demo.objects[2].end < gap.start && gap.end < demo.objects[3].start);
+    }
+
+    #[test]
+    fn play_starts_early_enough_for_ready() {
+        // The count fits in the lead-in, but "Ready?" comes a beat before.
+        let text = include_str!("../osu/beatmap/fixtures/all_kinds.osu");
+        let map = parse_fixture(&text.replace("Countdown: 2", "Countdown: 1"));
+        let countdown = map.countdown.unwrap();
+
+        assert_eq!(countdown.ready_at(), -1000.0);
+        assert_eq!(map.start, -1000.0);
     }
 
     #[test]
@@ -870,8 +902,8 @@ pub(crate) mod tests {
         let ObjectKind::Slider(parts) = &slider.kind else {
             panic!("not a slider");
         };
-        assert_eq!(parts.progress_at(slider.start, 4400.0 + 170.0), 0.5);
-        assert_eq!(parts.progress_at(slider.start, 4400.0 + 340.0 + 85.0), 0.75);
+        assert_eq!(parts.progress_at(slider.start, 7900.0 + 170.0), 0.5);
+        assert_eq!(parts.progress_at(slider.start, 7900.0 + 340.0 + 85.0), 0.75);
         assert_eq!(slider.target_at(slider.end), slider.pos);
         assert_eq!(slider.end_pos, slider.pos);
     }

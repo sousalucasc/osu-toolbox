@@ -401,7 +401,6 @@ impl Toolbox {
             cx.stop_propagation();
             return;
         }
-        let modifiers = key.modifiers;
         if self.section == Section::Collections && self.collections.read(cx).is_naming() {
             let used = self
                 .collections
@@ -423,6 +422,23 @@ impl Toolbox {
             return;
         }
 
+        let used = self.list_key_down(key, &list, searching, window, cx)
+            || !searching && self.type_into_search(key, &list, window, cx);
+        if used {
+            cx.stop_propagation();
+        }
+    }
+
+    /// The keys that act on the list and on what is chosen in it. Returns
+    /// whether the key was used.
+    fn list_key_down(
+        &mut self,
+        key: &Keystroke,
+        list: &Entity<MapList>,
+        searching: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let step = match key.key.as_str() {
             "up" => Some(-1),
             "down" => Some(1),
@@ -431,10 +447,11 @@ impl Toolbox {
             _ => None,
         };
         if let Some(step) = step {
-            list.update(cx, |list, cx| list.move_cursor(step, modifiers.shift, cx));
-            cx.stop_propagation();
-            return;
+            let extend = key.modifiers.shift;
+            list.update(cx, |list, cx| list.move_cursor(step, extend, cx));
+            return true;
         }
+        let search = list.read(cx).search.clone();
         if key.key == "escape" {
             if search.read(cx).value().is_empty() {
                 list.update(cx, |list, cx| list.clear_selection(cx));
@@ -443,18 +460,16 @@ impl Toolbox {
                 list.update(cx, |list, cx| list.refresh(cx));
             }
             self.home.focus(window, cx);
-            cx.stop_propagation();
-            return;
+            return true;
         }
         if searching {
-            if key.key == "enter" {
+            let leaves_the_search = key.key == "enter";
+            if leaves_the_search {
                 self.home.focus(window, cx);
-                cx.stop_propagation();
             }
-            return;
+            return leaves_the_search;
         }
-
-        let used = match self.section {
+        match self.section {
             Section::Collections => self
                 .collections
                 .update(cx, |view, cx| view.key(key, window, cx)),
@@ -462,11 +477,18 @@ impl Toolbox {
                 .cleaner
                 .update(cx, |view, cx| view.key(key, window, cx)),
             _ => false,
-        };
-        if used {
-            cx.stop_propagation();
-            return;
         }
+    }
+
+    /// Starts a search with what was typed. Returns whether it was text.
+    fn type_into_search(
+        &mut self,
+        key: &Keystroke,
+        list: &Entity<MapList>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let modifiers = key.modifiers;
         let typed = key.key_char.as_ref().filter(|text| {
             !modifiers.control
                 && !modifiers.alt
@@ -474,15 +496,17 @@ impl Toolbox {
                 && !text.trim().is_empty()
                 && !text.chars().any(char::is_control)
         });
-        if let Some(text) = typed.cloned() {
-            self.show_map_list(cx);
-            search.update(cx, |search, cx| {
-                search.focus(window, cx);
-                search.select_all(window, cx);
-                search.insert(text, window, cx);
-            });
-            cx.stop_propagation();
-        }
+        let Some(text) = typed.cloned() else {
+            return false;
+        };
+        self.show_map_list(cx);
+        let search = list.read(cx).search.clone();
+        search.update(cx, |search, cx| {
+            search.focus(window, cx);
+            search.select_all(window, cx);
+            search.insert(text, window, cx);
+        });
+        true
     }
 
     fn render_tab(

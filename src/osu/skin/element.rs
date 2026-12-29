@@ -377,7 +377,8 @@ pub fn owners(file: &str, fonts: Fonts) -> impl Iterator<Item = ElementId> {
     let lower = file.to_lowercase();
     let (stem, extension) = lower.rsplit_once('.').unwrap_or((&lower, ""));
     let stem = stem.strip_suffix("@2x").unwrap_or(stem);
-    let is_sound = matches!(extension, "wav" | "ogg" | "mp3");
+    // osu! only plays sounds at the top of the folder.
+    let is_sound = matches!(extension, "wav" | "ogg" | "mp3") && !lower.contains('/');
     let is_image = matches!(extension, "png" | "jpg" | "jpeg");
 
     let by_font = FONT_PLACES.map(|(font, id)| {
@@ -575,6 +576,11 @@ mod tests {
     fn every_element_is_listed_under_its_group_once() {
         let listed: Vec<ElementId> = Group::ALL.iter().flat_map(|g| g.elements()).collect();
         assert_eq!(listed, ElementId::all().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_sound_in_a_folder_is_not_one_osu_plays() {
+        assert_unclaimed(&["old/normal-hitnormal.wav", "extras/applause.mp3"]);
     }
 
     #[test]

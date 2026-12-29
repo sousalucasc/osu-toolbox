@@ -225,6 +225,11 @@ impl Speakers {
         })
     }
 
+    /// The effect volume of the sounds played from now on, 0 to 1.
+    pub fn set_volume(&mut self, volume: f32) {
+        self.volume = volume;
+    }
+
     pub fn play(&self, sound: &SamplesBuffer) {
         self.play_at_volume(sound, 1.0);
     }

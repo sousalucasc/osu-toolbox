@@ -203,7 +203,10 @@ impl SkinPreview {
         }
         if volume != self.volume {
             self.volume = volume;
-            self.speakers = None;
+            // Kept, not opened again: the song plays through them.
+            if let Some(speakers) = &mut self.speakers {
+                speakers.set_volume(volume);
+            }
         }
         self.sources = Some(sources.clone());
         self.options = Some(options);

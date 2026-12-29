@@ -31,7 +31,7 @@ pub const PLAYFIELD: Point = (512.0, 384.0);
 const STEP: f64 = 2.0;
 /// The longest a frame can move time: after being hidden or stuck, play
 /// goes on from where it was.
-const LONGEST_FRAME: f64 = 100.0;
+pub const LONGEST_FRAME: f64 = 100.0;
 /// A press this early already counts, as a miss.
 const TOO_EARLY: f64 = 400.0;
 /// How far the cursor can be from the ball while it follows it, in radii.

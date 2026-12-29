@@ -8,7 +8,7 @@ use crate::preview::clock::Clock;
 use crate::preview::hitsounds::{cues_of, Cue};
 use crate::preview::loaded::LoadedMap;
 use crate::preview::map::PlayMap;
-use crate::preview::play::{Play, Who};
+use crate::preview::play::{Play, Who, LONGEST_FRAME};
 use crate::preview::scene::Trail;
 use crate::preview::song::Song;
 use crate::preview::sounds::Speakers;
@@ -84,6 +84,12 @@ impl Playback {
                 trail.follow(play, assets);
             }
         });
+        // Without a song to keep up with, the game goes on from where it
+        // was after a stall, instead of hurrying to make up for it.
+        let behind = self.clock.now() - self.play.now;
+        if song_position.is_none() && behind > LONGEST_FRAME {
+            self.clock.seek(self.play.now);
+        }
         let mut cues = self.take_cues(layered);
         if self.play.now >= self.map().end + PAUSE_BEFORE_REPLAY {
             cues.extend(self.play_again_from_the_start());
@@ -278,6 +284,20 @@ pub(super) mod tests {
         playback.catch_up(None, false);
 
         assert!((playback.play.now - (start + 50.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_game_does_not_fast_forward_after_a_stall() {
+        let (mut playback, wall) = playback(ALL_KINDS);
+        // Made long before it is first shown.
+        *wall.lock().unwrap() += Duration::from_millis(5000);
+        playback.catch_up(None, false);
+        let after_stall = playback.play.now;
+
+        *wall.lock().unwrap() += Duration::from_millis(10);
+        playback.catch_up(None, false);
+
+        assert!((playback.play.now - (after_stall + 10.0)).abs() < 1e-6);
     }
 
     #[test]

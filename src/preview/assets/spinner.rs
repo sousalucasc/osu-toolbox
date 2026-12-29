@@ -2,9 +2,6 @@
 //!
 //! Sizes and places are in the wiki's Skinning/osu! page, at 1024x768.
 
-// Until the scene draws them, which it does once it shows spinners.
-#![allow(dead_code)]
-
 use super::shapes::disc;
 use super::{chosen_images, flag, to_float_color, version, Image, Sources};
 use crate::osu::skin::color::{Color as SkinColor, Colors};
@@ -48,7 +45,11 @@ pub struct Spinner {
     pub spin: Option<Image>,
     pub rpm: Option<Image>,
     /// Shown after the spinner, by version 1.0 skins only.
+    // Loaded for screens the preview does not show yet.
+    #[allow(dead_code)]
     pub osu: Option<Image>,
+    // Loaded for screens the preview does not show yet.
+    #[allow(dead_code)]
     pub warning: Option<Image>,
     /// Added to the old style's background. `SpinnerBackground` in [Colours].
     pub background_color: Color,

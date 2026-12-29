@@ -45,8 +45,7 @@ impl Score {
         }
     }
 
-    /// 0..=1, 1 before anything is judged. For the HUD, which comes next.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// 0..=1, 1 before anything is judged.
     pub fn accuracy(&self) -> f32 {
         let [great, ok, meh, miss] = self.counts.map(u64::from);
         let total = great + ok + meh + miss;

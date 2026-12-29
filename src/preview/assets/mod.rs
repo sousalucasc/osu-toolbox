@@ -163,11 +163,8 @@ pub struct Assets {
     judgements: [Vec<Image>; 7],
     pub particle_300: Option<Image>,
 
-    // The scene draws these once it shows spinners and the screens.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub spinner: Spinner,
     pub hud: Hud,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub screens: Screens,
 }
 

@@ -94,6 +94,13 @@ impl Plan {
         count > 0 && t < self.presses[count - 1].1
     }
 
+    /// The presses that started by `t`, the last one last, each from when
+    /// the button goes down to when it goes up.
+    pub fn presses_until(&self, t: f64) -> &[(f64, f64)] {
+        let count = self.presses.partition_point(|(down, _)| *down <= t);
+        &self.presses[..count]
+    }
+
     /// The first time after `t` the button goes down (`true`) or up.
     pub fn next_change_after(&self, t: f64) -> Option<(f64, bool)> {
         let count = self.presses.partition_point(|(down, _)| *down <= t);

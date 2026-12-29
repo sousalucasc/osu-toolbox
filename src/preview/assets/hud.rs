@@ -3,9 +3,6 @@
 //!
 //! Sizes and places are in the wiki's Skinning/Interface page, at 1024x768.
 
-// Until the scene draws them, which it does once it shows the HUD.
-#![allow(dead_code)]
-
 use std::sync::Arc;
 
 use rayon::prelude::*;
@@ -107,29 +104,53 @@ impl FontImages {
 
 /// Each image of the text and the x of its left edge, in pixels at 1024x768
 /// from the left of the text. Characters the font lacks are left out.
+#[cfg(test)]
+pub fn digits<'a>(font: &'a FontImages, text: &str) -> Vec<(&'a Arc<Texture>, f32)> {
+    let mut placed = Vec::with_capacity(text.len());
+    place_text(font, text, |glyph, x| placed.push((glyph, x)));
+    placed
+}
+
+/// Calls `place` with each image of the text and the x of its left edge,
+/// in pixels at 1024x768 from the left of the text, and returns the text's
+/// width. Characters the font lacks are left out.
 ///
 /// As lazer's LegacySpriteText: each character after the first moves left by
 /// the overlap, and a fixed width digit is centered in the width of the 5
 /// (osu-framework's TextBuilderGlyph). Punctuation keeps its own width.
-pub fn digits<'a>(font: &'a FontImages, text: &str) -> Vec<(&'a Arc<Texture>, f32)> {
+pub fn place_text<'a>(
+    font: &'a FontImages,
+    text: &str,
+    mut place: impl FnMut(&'a Arc<Texture>, f32),
+) -> f32 {
     let fixed = font.fixed_digit_width();
-    let mut placed = Vec::with_capacity(text.len());
     let mut x = 0.0;
+    let mut first = true;
     for character in text.chars() {
         let Some(glyph) = font.glyph(character) else {
             continue;
         };
-        if !placed.is_empty() {
+        if !first {
             x -= font.overlap;
         }
+        first = false;
         let advance = match fixed {
             Some(width) if character.is_ascii_digit() => width,
             _ => glyph.width(),
         };
-        placed.push((glyph, x + (advance - glyph.width()) / 2.0));
+        place(glyph, x + (advance - glyph.width()) / 2.0);
         x += advance;
     }
-    placed
+    x
+}
+
+/// The tallest digit, to place text by its height.
+pub fn text_height(font: &FontImages) -> f32 {
+    font.digits
+        .iter()
+        .flatten()
+        .map(|digit| digit.height())
+        .fold(0.0, f32::max)
 }
 
 #[derive(Clone)]
@@ -174,6 +195,8 @@ pub struct Hud {
     /// `ComboBurstRandom`: picked at random instead of in turn.
     pub combo_bursts_random: bool,
     /// `CustomComboBurstSounds`: the combos that play the burst's sound.
+    // For the bursts' sounds, which the preview does not play yet.
+    #[allow(dead_code)]
     pub combo_burst_sounds: Vec<u32>,
     pub key_overlay_background: Option<Image>,
     pub key_overlay_key: Image,
@@ -186,11 +209,19 @@ pub struct Hud {
     pub section_pass: Option<Image>,
     pub section_fail: Option<Image>,
     /// Frames of the skip button. Empty: none.
+    // Loaded for screens the preview does not show yet.
+    #[allow(dead_code)]
     pub skip: Vec<Image>,
     /// Blinks before a break ends.
+    // Loaded for screens the preview does not show yet.
+    #[allow(dead_code)]
     pub warning_arrow: Image,
     /// Over the dimmed playfield when paused or failed. `None`: just dimmed.
+    // Loaded for screens the preview does not show yet.
+    #[allow(dead_code)]
     pub pause_overlay: Option<Image>,
+    // Loaded for screens the preview does not show yet.
+    #[allow(dead_code)]
     pub fail_background: Option<Image>,
 }
 

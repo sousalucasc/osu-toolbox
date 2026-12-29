@@ -439,7 +439,7 @@ impl Toolbox {
         let library = &self.store.read(cx).library;
         let badge = match section {
             Section::Collections => library.collections().len(),
-            Section::Downloads => self.downloads.read(cx).badge(cx),
+            Section::Downloads => self.downloads.read(cx).badge(),
             Section::Trainer => 0,
             Section::Skins => library.skins.len(),
             Section::Cleaner => 0,

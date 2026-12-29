@@ -43,6 +43,10 @@ impl Finder {
         self.edit(|p| p.clone())
     }
 
+    pub fn is_running(&self) -> bool {
+        self.edit(|p| p.running)
+    }
+
     fn edit<R>(&self, f: impl FnOnce(&mut Progress) -> R) -> R {
         f(&mut self.progress.lock().unwrap_or_else(|e| e.into_inner()))
     }

@@ -1,7 +1,7 @@
 //! Downloads: finds what is missing from the collections and downloads it,
 //! along with any pasted links.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -15,13 +15,13 @@ use gpui_kit::*;
 use super::confirm::{self, Question, Request};
 use super::split::{self, SidePanel};
 use super::{clipped, count, empty, icon, panel, panel_header, thousands};
-use crate::download::finder::Finder;
+use crate::download::finder::{self, Finder};
 use crate::download::queue::{self, Job, Queue, State};
 use crate::download::server::Server;
 use crate::links::{self, MapLink};
 use crate::osu::collection_db::{free_name, Collection};
 use crate::platform;
-use crate::store::{Store, StoreEvent};
+use crate::store::{Library, Store, StoreEvent};
 
 /// Where the beatmaps of pasted links go besides the Songs folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,9 +44,83 @@ struct Availability {
     offline: usize,
 }
 
+/// A collection with missing beatmaps.
+struct MissingRow {
+    collection: usize,
+    missing: usize,
+    state: Availability,
+}
+
+/// What the last search says about what is missing. Worked out when the search
+/// or the collections change, not on every frame.
+#[derive(Default)]
+struct Found {
+    searching: bool,
+    searched: bool,
+    error: Option<String>,
+    /// The sets missing from the collections that can be downloaded.
+    missing_sets: HashSet<i32>,
+    /// The missing beatmaps that the search found on no server.
+    missing_on_no_server: HashSet<String>,
+    rows: Vec<MissingRow>,
+}
+
+impl Found {
+    fn new(progress: finder::Progress, library: &Library) -> Self {
+        let missing = library.all_missing();
+        let missing_sets = missing
+            .iter()
+            .filter_map(|md5| progress.sets.get(*md5).copied())
+            .filter(|set| !library.has(MapLink::Set(*set)))
+            .collect();
+        let mut missing_on_no_server = HashSet::new();
+        if progress.done && !progress.running {
+            let nowhere = missing.iter().filter(|md5| progress.absent.contains(**md5));
+            missing_on_no_server = nowhere.map(|md5| (*md5).clone()).collect();
+        }
+        Self {
+            searching: progress.running,
+            searched: progress.done,
+            missing_sets,
+            missing_on_no_server,
+            rows: missing_rows(&progress.sets, library),
+            error: progress.error,
+        }
+    }
+}
+
+/// The ones with the most to download first.
+fn missing_rows(sets: &HashMap<String, i32>, library: &Library) -> Vec<MissingRow> {
+    let collections = library.collections().iter().enumerate();
+    let mut rows: Vec<_> = collections
+        .filter(|(ix, _)| library.missing(*ix) > 0)
+        .map(|(ix, c)| {
+            let mut state = Availability::default();
+            for md5 in library.missing_md5s(c) {
+                match sets.get(md5) {
+                    None => state.offline += 1,
+                    Some(set) if library.has(MapLink::Set(*set)) => state.other_version += 1,
+                    Some(set) => {
+                        state.online += 1;
+                        state.sets.insert(*set);
+                    }
+                }
+            }
+            MissingRow {
+                collection: ix,
+                missing: library.missing(ix),
+                state,
+            }
+        })
+        .collect();
+    rows.sort_by_key(|row| std::cmp::Reverse((row.state.online, row.missing)));
+    rows
+}
+
 pub struct DownloadsView {
     store: Entity<Store>,
     finder: Finder,
+    found: Found,
     queue: Queue,
     destination: Destination,
     /// Pasted links whose beatmaps still have to go to the destination.
@@ -59,7 +133,7 @@ pub struct DownloadsView {
 
 impl DownloadsView {
     pub fn new(store: Entity<Store>, cx: &mut Context<Self>) -> Self {
-        Self {
+        let mut view = Self {
             _subscription: cx.subscribe(&store, |this: &mut Self, _, event, cx| {
                 if let StoreEvent::Loaded = event {
                     this.count_waiting(cx);
@@ -67,44 +141,32 @@ impl DownloadsView {
                         this.find(cx);
                     }
                 }
+                if let StoreEvent::Loaded | StoreEvent::CollectionsChanged = event {
+                    this.refresh_found(cx);
+                }
                 cx.notify();
             }),
             store,
             finder: Finder::new(&platform::data_dir()),
+            found: Found::default(),
             queue: Queue::default(),
             destination: Destination::None,
             to_collect: Vec::new(),
             waiting_for_import: 0,
             message: None,
             watching: None,
-        }
+        };
+        view.refresh_found(cx);
+        view
     }
 
-    /// The sets missing from the collections that can be downloaded.
-    fn missing_sets(&self, cx: &App) -> HashSet<i32> {
-        let found = self.finder.progress().sets;
+    fn refresh_found(&mut self, cx: &App) {
         let library = &self.store.read(cx).library;
-        library
-            .all_missing()
-            .into_iter()
-            .filter_map(|md5| found.get(md5).copied())
-            .filter(|set| !library.has(MapLink::Set(*set)))
-            .collect()
-    }
-
-    /// The missing beatmaps that the last search found on no server.
-    fn nobody_has(&self, cx: &App) -> HashSet<String> {
-        let progress = self.finder.progress();
-        if progress.running || !progress.done {
-            return HashSet::new();
-        }
-        let missing = self.store.read(cx).library.all_missing().into_iter();
-        let nowhere = missing.filter(|md5| progress.absent.contains(*md5));
-        nowhere.cloned().collect()
+        self.found = Found::new(self.finder.progress(), library);
     }
 
     fn ask_to_remove_nobody_has(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let doomed = self.nobody_has(cx);
+        let doomed = self.found.missing_on_no_server.clone();
         if doomed.is_empty() {
             return;
         }
@@ -146,8 +208,8 @@ impl DownloadsView {
     }
 
     /// For the sidebar.
-    pub fn badge(&self, cx: &App) -> usize {
-        self.missing_sets(cx).len()
+    pub fn badge(&self) -> usize {
+        self.found.missing_sets.len()
     }
 
     fn count_waiting(&mut self, cx: &mut Context<Self>) {
@@ -167,9 +229,10 @@ impl DownloadsView {
                 .await;
             let more = this.update(cx, |this, cx| {
                 cx.notify();
-                let running = this.queue.is_running() || this.finder.progress().running;
+                let running = this.queue.is_running() || this.finder.is_running();
                 if !running {
                     this.watching = None;
+                    this.refresh_found(cx);
                     this.count_waiting(cx);
                     this.collect(cx);
                 }
@@ -185,6 +248,7 @@ impl DownloadsView {
         let missing = self.store.read(cx).library.all_missing();
         let missing = missing.into_iter().cloned().collect();
         self.finder.start(missing);
+        self.refresh_found(cx);
         self.watch(cx);
     }
 
@@ -299,29 +363,7 @@ impl DownloadsView {
     }
 
     fn render_missing(&self, cx: &mut Context<Self>) -> AnyElement {
-        let library = self.store.read(cx).library.clone();
-        let found = self.finder.progress();
-        let mut rows: Vec<_> = library
-            .collections()
-            .iter()
-            .enumerate()
-            .filter(|(ix, _)| library.missing(*ix) > 0)
-            .map(|(ix, c)| {
-                let mut state = Availability::default();
-                for md5 in library.missing_md5s(c) {
-                    match found.sets.get(md5) {
-                        None => state.offline += 1,
-                        Some(set) if library.has(MapLink::Set(*set)) => state.other_version += 1,
-                        Some(set) => {
-                            state.online += 1;
-                            state.sets.insert(*set);
-                        }
-                    }
-                }
-                (c, library.missing(ix), state)
-            })
-            .collect();
-        if rows.is_empty() {
+        if self.found.rows.is_empty() {
             return empty(
                 "check",
                 "Nothing missing",
@@ -330,120 +372,132 @@ impl DownloadsView {
             )
             .into_any_element();
         }
-        rows.sort_by_key(|(_, missing, s)| std::cmp::Reverse((s.online, *missing)));
+        let library = self.store.read(cx).library.clone();
         let jobs = self.queue.jobs();
-        let theme = cx.theme();
+        let rows: Vec<_> = self
+            .found
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(ix, row)| {
+                let collection = library.collections().get(row.collection)?;
+                Some(self.render_missing_row(ix, row, collection, &jobs, cx))
+            })
+            .collect();
         v_flex()
             .id("missing")
             .size_full()
             .px_5()
             .pb_5()
             .gap_5()
-            .children(
-                rows.into_iter()
-                    .enumerate()
-                    .map(|(ix, (collection, missing, state))| {
-                        let total = collection.beatmap_md5s.len();
-                        let mut details = vec![format!(
-                            "{} of {} installed",
-                            thousands(total - missing),
-                            thousands(total)
-                        )];
-                        if !found.done {
-                            details.push(format!("{} missing", thousands(missing)));
-                        } else {
-                            for (n, what) in [
-                                (state.other_version, "in another version"),
-                                (state.offline, "not online"),
-                            ] {
-                                if n > 0 {
-                                    details.push(format!("{} {what}", thousands(n)));
-                                }
-                            }
-                        }
-                        let queued = state
-                            .sets
-                            .iter()
-                            .all(|id| jobs.iter().any(|j| j.link == MapLink::Set(*id)));
-                        v_flex()
-                            .gap_2()
-                            .child(
-                                h_flex()
-                                    .h(px(24.))
-                                    .gap_3()
-                                    .child(
-                                        clipped(("collection", ix), collection.name.clone())
-                                            .flex_1(),
-                                    )
-                                    .when(state.online > 0, |el| {
-                                        el.child(
-                                            Button::new(("download", ix))
-                                                .outline()
-                                                .small()
-                                                .label(if queued {
-                                                    "In queue".to_owned()
-                                                } else {
-                                                    format!("Download {}", state.online)
-                                                })
-                                                .disabled(queued)
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.download_sets(&state.sets, cx)
-                                                })),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                Progress::new(ix)
-                                    .h(px(4.))
-                                    .value((total - missing) as f32 / total as f32 * 100.0)
-                                    .accessibility_label(format!("{}: installed", collection.name)),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(details.join(" · ")),
-                            )
-                    }),
-            )
+            .children(rows)
             .overflow_y_scrollbar()
             .into_any_element()
     }
 
-    /// Checks the server for what is missing and downloads it.
-    fn render_finder(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let progress = self.finder.progress();
+    fn render_missing_row(
+        &self,
+        ix: usize,
+        row: &MissingRow,
+        collection: &Collection,
+        jobs: &[Job],
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let MissingRow { missing, state, .. } = row;
+        let total = collection.beatmap_md5s.len();
+        let mut details = vec![format!(
+            "{} of {} installed",
+            thousands(total - missing),
+            thousands(total)
+        )];
+        if !self.found.searched {
+            details.push(format!("{} missing", thousands(*missing)));
+        } else {
+            for (n, what) in [
+                (state.other_version, "in another version"),
+                (state.offline, "not online"),
+            ] {
+                if n > 0 {
+                    details.push(format!("{} {what}", thousands(n)));
+                }
+            }
+        }
+        let queued = state
+            .sets
+            .iter()
+            .all(|id| jobs.iter().any(|j| j.link == MapLink::Set(*id)));
+        let download = (state.online > 0).then(|| {
+            let sets = state.sets.clone();
+            Button::new(("download", ix))
+                .outline()
+                .small()
+                .label(if queued {
+                    "In queue".to_owned()
+                } else {
+                    format!("Download {}", state.online)
+                })
+                .disabled(queued)
+                .on_click(cx.listener(move |this, _, _, cx| this.download_sets(&sets, cx)))
+        });
+        v_flex()
+            .gap_2()
+            .child(
+                h_flex()
+                    .h(px(24.))
+                    .gap_3()
+                    .child(clipped(("collection", ix), collection.name.clone()).flex_1())
+                    .children(download),
+            )
+            .child(
+                Progress::new(ix)
+                    .h(px(4.))
+                    .value((total - missing) as f32 / total as f32 * 100.0)
+                    .accessibility_label(format!("{}: installed", collection.name)),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(details.join(" · ")),
+            )
+    }
+
+    /// Downloads what the search found, or searches.
+    fn render_finder_action(&self, cx: &mut Context<Self>) -> Button {
         let jobs = self.queue.jobs();
-        let missing = self.missing_sets(cx);
-        let mut sets = missing.clone();
+        let mut sets = self.found.missing_sets.clone();
         sets.retain(|id| !jobs.iter().any(|j| j.link == MapLink::Set(*id)));
-        let note = match (&progress, missing.len()) {
-            (p, _) if p.running => "Checking…".to_owned(),
-            (p, _) if !p.done => String::new(),
-            (_, 0) => "Everything the server has is installed".to_owned(),
-            (_, n) => format!("{} available", count(n, "set", "sets")),
-        };
-        let action = if progress.done && !sets.is_empty() {
-            Button::new("download-all")
+        if self.found.searched && !sets.is_empty() {
+            return Button::new("download-all")
                 .primary()
                 .icon(icon("download"))
                 .label("Download all")
-                .on_click(cx.listener(move |this, _, _, cx| this.download_sets(&sets, cx)))
-        } else {
-            Button::new("find")
-                .map(|b| {
-                    if progress.done {
-                        b.outline()
-                    } else {
-                        b.primary()
-                    }
-                })
-                .icon(icon("search"))
-                .label("Check collections")
-                .loading(progress.running)
-                .on_click(cx.listener(|this, _, _, cx| this.find(cx)))
+                .on_click(cx.listener(move |this, _, _, cx| this.download_sets(&sets, cx)));
+        }
+        Button::new("find")
+            .map(|b| {
+                if self.found.searched {
+                    b.outline()
+                } else {
+                    b.primary()
+                }
+            })
+            .icon(icon("search"))
+            .label("Check collections")
+            .loading(self.found.searching)
+            .on_click(cx.listener(|this, _, _, cx| this.find(cx)))
+    }
+
+    /// Checks the server for what is missing and downloads it.
+    fn render_finder(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let note = match self.found.missing_sets.len() {
+            _ if self.found.searching => "Checking…".to_owned(),
+            _ if !self.found.searched => String::new(),
+            0 => "Everything the server has is installed".to_owned(),
+            n => format!("{} available", count(n, "set", "sets")),
         };
-        let nobody_has = self.nobody_has(cx).len();
+        let action = self.render_finder_action(cx);
+        let nobody_has = self.found.missing_on_no_server.len();
         let remove = (nobody_has > 0).then(|| {
             Button::new("remove-nobody-has")
                 .debug_selector(|| "remove-nobody-has".into())
@@ -470,7 +524,7 @@ impl DownloadsView {
         v_flex()
             .flex_shrink_0()
             .child(header)
-            .children(progress.error.map(|error| {
+            .children(self.found.error.clone().map(|error| {
                 div()
                     .px_4()
                     .pb_2()
@@ -926,7 +980,8 @@ mod tests {
         while view.read_with(cx, |view, _| view.finder.progress().running) {
             std::thread::sleep(Duration::from_millis(5));
         }
-        view.update(cx, |_, cx| cx.notify());
+        // Lets the view see that the search ended.
+        cx.executor().advance_clock(Duration::from_millis(200));
         cx.run_until_parked();
         (view, store, cx)
     }
@@ -936,8 +991,11 @@ mod tests {
         let osu = FakeOsu::new("nobody-has");
         let (view, store, cx) = searched(&osu, cx);
         let before = osu.saved();
-        view.read_with(cx, |view, cx| {
-            assert_eq!(view.nobody_has(cx), ["aa".into(), "bb".into()].into());
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.found.missing_on_no_server,
+                ["aa".into(), "bb".into()].into()
+            );
         });
 
         let remove = cx.debug_bounds("remove-nobody-has").unwrap().center();
@@ -965,8 +1023,11 @@ mod tests {
             let change = |c: &mut Vec<Collection>| c[0].beatmap_md5s.push("dd".into());
             assert!(store.edit_collections("Added", change, cx));
         });
-        view.read_with(cx, |view, cx| {
-            assert_eq!(view.nobody_has(cx), ["aa".into(), "bb".into()].into());
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.found.missing_on_no_server,
+                ["aa".into(), "bb".into()].into()
+            );
         });
     }
 
@@ -993,5 +1054,68 @@ mod tests {
             assert!(button.left() >= panel.left(), "{action} {button:?}");
             assert!(button.right() <= panel.right(), "{action} {button:?}");
         }
+    }
+
+    /// Run with `--release --ignored --nocapture`.
+    #[gpui_kit::test]
+    #[ignore = "a measurement, not a check"]
+    fn time_to_draw_downloads_with_many_missing(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("downloads-timing");
+        let md5 = |n: usize| format!("{n:032x}");
+        std::fs::create_dir_all(osu.0.join("data")).unwrap();
+        let entries: Vec<_> = (0..10_000)
+            .step_by(2)
+            .map(|n| format!(r#""{}":[{},1]"#, md5(n), n + 1))
+            .collect();
+        let index = format!("{{{}}}", entries.join(","));
+        std::fs::write(osu.0.join("data/bbd-index.json"), index).unwrap();
+        cx.update(gpui_kit::init);
+        let store = cx.new(|_| osu.store());
+        store.update(cx, |store, _| {
+            let collections = (0..20).map(|c| Collection {
+                name: format!("Big {c}"),
+                beatmap_md5s: (c * 500..c * 500 + 500).map(md5).collect(),
+            });
+            let library = std::sync::Arc::make_mut(&mut store.library);
+            library.set_collections(collections.collect());
+        });
+        let mut made = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| DownloadsView::new(store, cx));
+            made = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = made.unwrap();
+        let data = osu.0.join("data");
+        view.update(cx, |view, cx| {
+            view.finder = Finder::new(&data);
+            view.find(cx);
+        });
+        while view.read_with(cx, |view, _| view.finder.progress().running) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Lets the view see that the search ended.
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+
+        let median = |mut times: Vec<Duration>| {
+            times.sort();
+            times[times.len() / 2]
+        };
+        let draws = (0..51).map(|_| {
+            let start = std::time::Instant::now();
+            view.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+            start.elapsed()
+        });
+        println!("draw Downloads: median {:?}", median(draws.collect()));
+        let badges = (0..51).map(|_| {
+            view.read_with(cx, |view, cx| {
+                let start = std::time::Instant::now();
+                assert_eq!(std::hint::black_box(view.badge()), 5_000);
+                start.elapsed()
+            })
+        });
+        println!("sidebar badge: median {:?}", median(badges.collect()));
     }
 }

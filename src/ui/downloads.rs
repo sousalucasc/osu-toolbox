@@ -515,17 +515,22 @@ impl DownloadsView {
             .gap_2()
             .children(remove)
             .child(action.debug_selector(|| "finder-action".into()).small());
-        // In a narrow panel the actions go under the title.
-        let header = panel_header("Missing from collections", note, cx)
+        // In a narrow panel the actions go under the title. The note gets its
+        // own line, so the buttons never cut it short.
+        let header = panel_header("Missing from collections", "", cx)
             .h_auto()
             .min_h(px(48.))
             .py_2()
             .flex_wrap()
             .child(actions);
-        let warning = cx.theme().warning;
+        let theme = cx.theme();
+        let (warning, muted) = (theme.warning, theme.muted_foreground);
+        let note =
+            (!note.is_empty()).then(|| div().px_4().pb_2().text_xs().text_color(muted).child(note));
         v_flex()
             .flex_shrink_0()
             .child(header)
+            .children(note)
             .children(self.found.error.clone().map(|error| {
                 div()
                     .px_4()

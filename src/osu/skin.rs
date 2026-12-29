@@ -457,21 +457,23 @@ fn ini_entry(line: &str) -> Option<(&str, &str)> {
     Some((key.trim(), value))
 }
 
-/// First match for the key outside the [Mania] sections, which repeat.
-fn ini_get<'a>(ini: &'a str, key: &str) -> Option<&'a str> {
+/// The keys with a value outside the [Mania] sections, which repeat.
+fn ini_settings(ini: &str) -> impl Iterator<Item = (&str, &str)> {
     let mut mania = false;
-    for line in ini.lines() {
+    ini.lines().filter_map(move |line| {
         if line.trim().starts_with('[') {
             mania = line.trim().eq_ignore_ascii_case("[mania]");
-        } else if !mania {
-            if let Some((k, value)) = ini_entry(line) {
-                if k.eq_ignore_ascii_case(key) && !value.is_empty() {
-                    return Some(value);
-                }
-            }
+            return None;
         }
-    }
-    None
+        let entry = ini_entry(line).filter(|(_, value)| !value.is_empty());
+        entry.filter(|_| !mania)
+    })
+}
+
+/// First match for the key outside the [Mania] sections.
+fn ini_get<'a>(ini: &'a str, key: &str) -> Option<&'a str> {
+    let mut settings = ini_settings(ini);
+    settings.find_map(|(k, value)| k.eq_ignore_ascii_case(key).then_some(value))
 }
 
 fn is_color_key(key: &str) -> bool {

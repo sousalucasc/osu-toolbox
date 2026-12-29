@@ -1,6 +1,6 @@
 //! The colors a skin.ini can set, and the ones chosen for the mix.
 
-use super::{ini_get, ini_set};
+use super::{ini_set, ini_settings};
 
 pub type Rgb = [u8; 3];
 
@@ -51,6 +51,11 @@ impl Color {
         }
     }
 
+    fn of_key(key: &str) -> Option<Color> {
+        let mut colors = Color::ALL.into_iter();
+        colors.find(|color| color.key().eq_ignore_ascii_case(key))
+    }
+
     /// What osu! uses without one. The track and the ball follow the combo.
     pub fn default_value(self) -> Option<Rgb> {
         match self {
@@ -80,6 +85,16 @@ fn combo_key(number: usize) -> String {
     format!("Combo{number}")
 }
 
+/// The place of a `ComboN` key, counted from 0.
+fn combo_place(key: &str) -> Option<usize> {
+    let (word, number) = key.split_at_checked(5)?;
+    if !word.eq_ignore_ascii_case("combo") || number.len() != 1 {
+        return None;
+    }
+    let number: usize = number.parse().ok()?;
+    (1..=MAX_COMBO).contains(&number).then(|| number - 1)
+}
+
 /// The colors a skin.ini sets.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Colors {
@@ -89,13 +104,20 @@ pub struct Colors {
 }
 
 impl Colors {
+    /// Goes through the ini once, as every skin is read when listing them.
     pub fn read(ini: &str) -> Self {
-        let read = |key: &str| ini_get(ini, key).and_then(parse);
+        let mut combo = [None; MAX_COMBO];
+        let mut singles = [None; Color::ALL.len()];
+        for (key, value) in ini_settings(ini) {
+            if let Some(place) = combo_place(key) {
+                combo[place].get_or_insert(value);
+            } else if let Some(color) = Color::of_key(key) {
+                singles[color as usize].get_or_insert(value);
+            }
+        }
         Self {
-            combo: (1..=MAX_COMBO)
-                .filter_map(|number| read(&combo_key(number)))
-                .collect(),
-            singles: Color::ALL.map(|color| read(color.key())),
+            combo: combo.into_iter().flatten().filter_map(parse).collect(),
+            singles: singles.map(|value| value.and_then(parse)),
         }
     }
 

@@ -9,6 +9,7 @@ use element::{ElementId, Font, Fonts, Group};
 
 pub mod change;
 pub mod color;
+pub mod color_space;
 pub mod element;
 mod ini;
 pub mod mix;

@@ -21,7 +21,10 @@ use super::details::Cover;
 use super::map_list::{MapList, MapListEvent};
 use super::split::{self, Part, SidePanel};
 use super::trainer_locks::{differs, Lock, Locks, Setting};
-use super::{clipped, duration, empty, icon, number, panel, star_pill, watch_width};
+use super::{
+    clipped, duration, empty, icon, is_short_window, number, panel, star_pill, watch_width,
+    SHORT_ART_HEIGHT,
+};
 use crate::osu::beatmap_file::{self, ar_at_rate, od_at_rate, Changes, Difficulty, DT};
 use crate::osu::import::{self, Created};
 use crate::osu::live::{Live, Picked, Watcher};
@@ -777,6 +780,7 @@ impl TrainerView {
     fn render_banner(&mut self, window: &Window, cx: &mut App) -> impl IntoElement {
         let art = self.art.clone();
         let cover = self.cover.render(&art, window, cx);
+        let short = is_short_window(window);
         let (title, note) = match &self.chosen {
             Some(Chosen { map, .. }) => (
                 map.title.clone(),
@@ -785,8 +789,9 @@ impl TrainerView {
             None => Default::default(),
         };
         div()
+            .debug_selector(|| "banner".into())
             .relative()
-            .h(px(160.))
+            .h(px(if short { SHORT_ART_HEIGHT } else { 160. }))
             .flex_shrink_0()
             .overflow_hidden()
             .rounded_t(px(10.))
@@ -807,13 +812,13 @@ impl TrainerView {
             .child(
                 v_flex()
                     .absolute()
-                    .bottom_4()
+                    .map(|el| if short { el.bottom_2() } else { el.bottom_4() })
                     .left_5()
                     .right_5()
                     .text_color(white())
                     .child(
                         clipped("banner-title", title)
-                            .text_2xl()
+                            .map(|el| if short { el.text_lg() } else { el.text_2xl() })
                             .font_weight(FontWeight::BOLD),
                     )
                     .child(clipped("banner-note", note)),
@@ -1042,10 +1047,23 @@ impl TrainerView {
             }))
     }
 
-    fn render_footer(&self, chosen: &Chosen, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_footer(
+        &self,
+        chosen: &Chosen,
+        short: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let creating = self.create_task.is_some();
         let ready = self.new_version(chosen).is_some() && chosen.file.is_some() && !creating;
         let theme = cx.theme();
+        // A short window keeps it to one line, with the rest on hover.
+        let text = |text: String| {
+            if short {
+                clipped("footer-message", text).flex_1().into_any_element()
+            } else {
+                div().flex_1().min_w_0().child(text).into_any_element()
+            }
+        };
         let message = match &self.status {
             Some(Status::Created(message)) => h_flex()
                 .gap_2()
@@ -1055,7 +1073,7 @@ impl TrainerView {
                         .flex_shrink_0()
                         .text_color(theme.primary),
                 )
-                .child(div().flex_1().min_w_0().child(message.clone())),
+                .child(text(message.clone())),
             Some(Status::Failed(error)) => h_flex()
                 .gap_2()
                 .child(
@@ -1064,18 +1082,19 @@ impl TrainerView {
                         .flex_shrink_0()
                         .text_color(theme.danger),
                 )
-                .child(div().flex_1().min_w_0().child(error.clone())),
-            _ if creating => h_flex()
-                .text_color(theme.muted_foreground)
-                .child("Creating the difficulty. A new song takes a few seconds…"),
+                .child(text(error.clone())),
+            _ if creating => h_flex().text_color(theme.muted_foreground).child(text(
+                "Creating the difficulty. A new song takes a few seconds…".to_owned(),
+            )),
             None => h_flex()
                 .text_color(theme.muted_foreground)
-                .child(div().flex_1().min_w_0().child(self.footer_note(chosen))),
+                .child(text(self.footer_note(chosen))),
         };
         h_flex()
+            .debug_selector(|| "footer".into())
             .flex_shrink_0()
             .px_5()
-            .py_4()
+            .map(|el| if short { el.py_2() } else { el.py_4() })
             .gap_4()
             .border_t_1()
             .border_color(theme.border)
@@ -1127,15 +1146,22 @@ impl TrainerView {
         let rows: Vec<_> = (0..4)
             .map(|ix| self.render_setting(ix, chosen, cx).into_any_element())
             .collect();
-        let footer = self.render_footer(chosen, cx).into_any_element();
+        let short = is_short_window(window);
+        let footer = self.render_footer(chosen, short, cx).into_any_element();
         card.child(banner)
             .child(
                 div().flex_1().min_h_0().child(
                     v_flex()
                         .id("editor")
                         .size_full()
-                        .p_5()
-                        .gap_5()
+                        // A short window needs the room for the sliders.
+                        .map(|el| {
+                            if short {
+                                el.p_3().gap_3()
+                            } else {
+                                el.p_5().gap_5()
+                            }
+                        })
                         .child(self.render_summary(chosen, cx))
                         .child(presets)
                         .child(v_flex().gap_1().child(self.render_rate(cx)).children(rows))
@@ -1968,6 +1994,27 @@ mod tests {
         click_a_beatmap(cx);
         assert!(cx.debug_bounds("create").is_some());
         view.update(cx, |view, _| assert!(view.chosen.is_some()));
+    }
+
+    #[gpui_kit::test]
+    fn a_short_window_still_shows_the_speed_slider(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("trainer-short");
+        // 412 is what a window 480 tall leaves under the top bar.
+        let (view, cx) = window_of(&osu, 640.0, 412.0, cx);
+        click_a_beatmap(cx);
+        // A changed speed makes the summary longer.
+        view.update_in(cx, |view, window, cx| view.set_rate(1.2, window, cx));
+        for width in [640.0, 800.0] {
+            cx.simulate_resize(size(px(width), px(412.)));
+            cx.run_until_parked();
+            let speed = cx.debug_bounds("name-Speed").unwrap();
+            let footer = cx.debug_bounds("footer").unwrap();
+            assert!(speed.bottom() <= footer.top(), "{speed:?} {footer:?}");
+            assert_eq!(cx.debug_bounds("banner").unwrap().size.height, px(72.));
+        }
+        cx.simulate_resize(size(px(1280.), px(700.)));
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("banner").unwrap().size.height, px(160.));
     }
 
     fn leftover(name: &str, bytes: u64) -> Leftover {

@@ -1202,6 +1202,28 @@ pub(super) mod tests {
     }
 
     #[gpui_kit::test]
+    fn a_short_window_makes_room_for_what_is_known(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("collections-short-header");
+        let (_, cx) = window_of(&osu, 640.0, 412.0, cx);
+        click("collection-0", cx);
+        click("map-row-0", cx);
+        click("switch-Details", cx);
+        let picture = cx.debug_bounds("details-picture").unwrap();
+        assert_eq!(picture.size.height, px(72.));
+        let last_stat = cx.debug_bounds("stat-HP drain").unwrap();
+        let actions = cx.debug_bounds("train").unwrap();
+        assert!(
+            last_stat.bottom() <= actions.top(),
+            "{last_stat:?} {actions:?}"
+        );
+
+        cx.simulate_resize(size(px(1280.), px(700.)));
+        cx.run_until_parked();
+        let picture = cx.debug_bounds("details-picture").unwrap();
+        assert_eq!(picture.size.height, px(168.));
+    }
+
+    #[gpui_kit::test]
     fn arrows_move_through_the_focused_collections(cx: &mut TestAppContext) {
         let osu = FakeOsu::new("collection-arrows");
         cx.update(gpui_kit::init);

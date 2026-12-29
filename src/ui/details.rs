@@ -9,8 +9,9 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use super::art::{Art, Size};
+use super::clipped::Clipped;
 use super::motion::{self, Tween};
-use super::{clipped, count, duration, icon, number, star_pill};
+use super::{clipped, count, duration, icon, is_short_window, number, star_pill, SHORT_ART_HEIGHT};
 use crate::osu::osu_db::Beatmap;
 
 const STATS: [&str; 4] = ["Circle size", "Approach rate", "Accuracy", "HP drain"];
@@ -175,9 +176,24 @@ impl Details {
                 },
             )
         };
+        let short = is_short_window(window);
+        let dimmed = |line: Clipped| line.text_xs().text_color(white().opacity(0.75));
+        // A short header only has room for one line under the title.
+        let lines = if short {
+            vec![dimmed(clipped(
+                "details-note",
+                format!("{subtitle} · {note}"),
+            ))]
+        } else {
+            vec![
+                clipped("details-subtitle", subtitle),
+                dimmed(clipped("details-note", note)),
+            ]
+        };
         div()
+            .debug_selector(|| "details-picture".into())
             .relative()
-            .h(px(168.))
+            .h(px(if short { SHORT_ART_HEIGHT } else { 168. }))
             .flex_shrink_0()
             .overflow_hidden()
             .rounded_t(px(10.))
@@ -199,19 +215,14 @@ impl Details {
                     .absolute()
                     .left_4()
                     .right_4()
-                    .bottom_3()
+                    .map(|el| if short { el.bottom_2() } else { el.bottom_3() })
                     .text_color(white())
                     .child(
                         clipped("details-title", title)
                             .text_lg()
                             .font_weight(FontWeight::BOLD),
                     )
-                    .child(clipped("details-subtitle", subtitle))
-                    .child(
-                        clipped("details-note", note)
-                            .text_xs()
-                            .text_color(white().opacity(0.75)),
-                    ),
+                    .children(lines),
             )
     }
 
@@ -249,6 +260,7 @@ impl Details {
                 .children(STATS.iter().zip(self.stats).map(|(label, stat)| {
                     let value = stat.animate(window);
                     h_flex()
+                        .debug_selector(move || format!("stat-{label}"))
                         .gap_3()
                         .child(
                             div()

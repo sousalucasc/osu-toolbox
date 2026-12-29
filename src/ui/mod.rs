@@ -85,6 +85,15 @@ pub fn panel(cx: &App) -> Div {
         .bg(theme.sidebar)
 }
 
+/// Shorter windows than this make the art headers small.
+const SHORT_WINDOW: f32 = 620.0;
+/// How tall an art header is in a short window.
+pub const SHORT_ART_HEIGHT: f32 = 72.0;
+
+pub fn is_short_window(window: &Window) -> bool {
+    f32::from(window.viewport_size().height) < SHORT_WINDOW
+}
+
 /// Covers its parent to learn how wide `view` is painted there.
 pub fn watch_width<V: 'static>(
     view: Entity<V>,

@@ -104,14 +104,31 @@ pub fn watch_width<V: 'static>(
     known: impl Fn(&V) -> f32 + 'static,
     learn: impl Fn(&mut V, f32, &mut Context<V>) + 'static,
 ) -> impl IntoElement {
+    watch_size(view, known, |seen| seen.width, learn)
+}
+
+/// Covers its parent to learn something of the size `view` is painted at
+/// there: what `from_size` takes from it. `learn` runs only when that differs
+/// from what `known` says.
+pub fn watch_size<V: 'static, T: PartialEq + Copy + 'static>(
+    view: Entity<V>,
+    known: impl Fn(&V) -> T + 'static,
+    from_size: impl Fn(Size<f32>) -> T + 'static,
+    learn: impl Fn(&mut V, T, &mut Context<V>) + 'static,
+) -> impl IntoElement {
+    let learn = std::rc::Rc::new(learn);
     let measure = move |bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App| {
-        let width = f32::from(bounds.size.width);
-        if known(view.read(cx)) == width {
+        let seen = from_size(size(
+            f32::from(bounds.size.width),
+            f32::from(bounds.size.height),
+        ));
+        if known(view.read(cx)) == seen {
             return;
         }
+        let (view, learn) = (view.clone(), learn.clone());
         // A redraw can't be asked for while drawing.
         window.defer(cx, move |_, cx| {
-            view.update(cx, |view, cx| learn(view, width, cx));
+            view.update(cx, |view, cx| learn(view, seen, cx));
         });
     };
     canvas(measure, |_, _, _, _| {})

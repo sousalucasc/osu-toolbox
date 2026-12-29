@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="branding/logo/osu-toolbox-animated.svg" alt="" width="128" height="128">
+
 # osu-toolbox
 
 **Collections, downloads, map training, skins and cleaning for osu! stable, in a single app.**

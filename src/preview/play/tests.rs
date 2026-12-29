@@ -330,3 +330,64 @@ fn the_bot_breaks_its_combo_only_on_misses_and_dropped_ticks() {
         "{breaks} {misses} {let_go}"
     );
 }
+
+#[test]
+#[ignore = "a measurement: GAMEPLAY_MAP=<a dense .osu> cargo test --release \
+            load_seek_and_frame_speed -- --ignored --nocapture"]
+fn load_seek_and_frame_speed() {
+    use std::time::Instant;
+
+    let Ok(path) = std::env::var("GAMEPLAY_MAP") else {
+        println!("set GAMEPLAY_MAP to a .osu file");
+        return;
+    };
+    let text = std::fs::read_to_string(&path).unwrap();
+    let started = Instant::now();
+    let beatmap = crate::osu::beatmap::parse(&text).unwrap();
+    let parsed = started.elapsed();
+    let map = Arc::new(PlayMap::from_beatmap(&beatmap, std::path::Path::new("")).unwrap());
+    let mapped = started.elapsed();
+    let plan = Arc::new(Plan::new(&map));
+    let planned = started.elapsed();
+    let replay = Replay::record(&map, Arc::clone(&plan));
+    let recorded = started.elapsed();
+    println!(
+        "{} objects, {} events: parse {parsed:?}, PlayMap {:?}, Plan {:?}, Replay {:?}, total {recorded:?}",
+        map.objects.len(),
+        replay.events().len(),
+        mapped - parsed,
+        planned - mapped,
+        recorded - planned,
+    );
+
+    let mut play = Play::with_plan(Arc::clone(&map), Arc::clone(&plan));
+    play.seek(map.end + 100.0, &replay);
+    let unplanned = (0..map.objects.len())
+        .filter(|ix| {
+            play.states[*ix].outcome.map(|o| counted(o.judgement)) != Some(plan.expected[*ix])
+        })
+        .count();
+    println!(
+        "counts {:?}, accuracy {:.4}, max combo {}, hp {:.3}, {unplanned} not as planned",
+        play.score.counts,
+        play.score.accuracy(),
+        play.score.max_combo,
+        play.score.hp
+    );
+
+    let middle = (map.start + map.end) / 2.0;
+    let runs = 50;
+    let started = Instant::now();
+    for run in 0..runs {
+        play.seek(middle + f64::from(run), &replay);
+    }
+    println!("seek to the middle: {:?}", started.elapsed() / runs);
+
+    let frames = 2000;
+    let started = Instant::now();
+    for _ in 0..frames {
+        play.advance(16.0, |_| {});
+        play.take_events();
+    }
+    println!("advance 16 ms: {:?}", started.elapsed() / frames);
+}

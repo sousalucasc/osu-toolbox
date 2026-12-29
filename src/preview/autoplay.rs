@@ -28,8 +28,7 @@ const HUNDRED_CHANCE: f64 = 0.077;
 const NOTES_BETWEEN_MISSES: usize = 20;
 /// …and this many ms apart.
 const TIME_BETWEEN_MISSES: f64 = 5000.0;
-/// A mistake needs this much room around it, past the 50 window, so a late
-/// or missing press never locks the next note (notelock).
+/// A mistake keeps this far from the presses around it.
 const ROOM_FOR_MISTAKES: f64 = 10.0;
 /// Presses off by this much less than a window's edge, to stay inside it.
 const WINDOW_MARGIN: f64 = 4.0;
@@ -177,15 +176,15 @@ fn choose_intents(map: &PlayMap) -> Vec<Intent> {
         }
         note += 1;
         let drawn = draw(&mut random);
-        let roomy = has_room_for_mistakes(map, ix);
+        let room = Room::around(map, ix);
         let miss_is_far = last_miss.as_ref().is_none_or(|m| {
             note - m.note >= NOTES_BETWEEN_MISSES && object.start - m.time >= TIME_BETWEEN_MISSES
         });
+        let can_miss = miss_is_far && room.after > map.rules.window_50 + ROOM_FOR_MISTAKES;
         let intent = match drawn {
-            _ if !roomy || !last_was_great => Intent::Perfect,
-            Draw::Miss if miss_is_far => Intent::Miss,
-            Draw::Hundred => mistake(object, &map.rules, Draw::Hundred, &mut random),
-            Draw::Fifty => mistake(object, &map.rules, Draw::Fifty, &mut random),
+            _ if !last_was_great => Intent::Perfect,
+            Draw::Miss if can_miss => Intent::Miss,
+            Draw::Hundred | Draw::Fifty => mistake(object, &map.rules, drawn, room, &mut random),
             _ => Intent::Perfect,
         };
         if intent == Intent::Miss {
@@ -200,9 +199,33 @@ fn choose_intents(map: &PlayMap) -> Vec<Intent> {
     intents
 }
 
+/// Time around a note before the bot's press for the note before is over,
+/// and after it before the press for the next one. A mistake has to fit in
+/// it, or it would lock the next note (notelock) or cut the last one short.
+#[derive(Debug, Clone, Copy)]
+struct Room {
+    before: f64,
+    after: f64,
+}
+
+impl Room {
+    fn around(map: &PlayMap, ix: usize) -> Self {
+        let object = &map.objects[ix];
+        let before = match ix.checked_sub(1) {
+            Some(previous) => object.start - (map.objects[previous].end + HOLD_PAST_SLIDER),
+            None => f64::INFINITY,
+        };
+        let after = map
+            .objects
+            .get(ix + 1)
+            .map_or(f64::INFINITY, |next| next.start - object.start);
+        Self { before, after }
+    }
+}
+
 /// A 100 or a 50: a press that far off on a circle, letting go early on a
 /// slider.
-fn mistake(object: &Object, rules: &Rules, drawn: Draw, random: &mut Random) -> Intent {
+fn mistake(object: &Object, rules: &Rules, drawn: Draw, room: Room, random: &mut Random) -> Intent {
     match &object.kind {
         ObjectKind::Slider(slider) => {
             let parts = &slider.events;
@@ -222,22 +245,18 @@ fn mistake(object: &Object, rules: &Rules, drawn: Draw, random: &mut Random) -> 
             } else {
                 rules.window_100 + WINDOW_MARGIN..=rules.window_50 - WINDOW_MARGIN
             };
-            Intent::Off(random.sign() * random.within(window))
+            let off = random.within(window);
+            let can_be_late = off + ROOM_FOR_MISTAKES < room.after;
+            let can_be_early = off + ROOM_FOR_MISTAKES < room.before;
+            let sign = random.sign();
+            match (can_be_early, can_be_late) {
+                (true, true) => Intent::Off(sign * off),
+                (false, true) => Intent::Off(off),
+                (true, false) => Intent::Off(-off),
+                (false, false) => Intent::Perfect,
+            }
         }
     }
-}
-
-/// Whether the notes around are far enough that a late press or none at
-/// all can't lock the next one.
-fn has_room_for_mistakes(map: &PlayMap, ix: usize) -> bool {
-    let room = map.rules.window_50 + ROOM_FOR_MISTAKES;
-    let object = &map.objects[ix];
-    let before_is_far = ix == 0 || object.start - map.objects[ix - 1].end > room;
-    let after_is_far = map
-        .objects
-        .get(ix + 1)
-        .is_none_or(|next| next.start - object.end > room && next.start - object.start > room);
-    before_is_far && after_is_far
 }
 
 /// What the rules give an object played this way: the stable slider rule
@@ -492,18 +511,25 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn many_circles_have_no_mistakes_where_they_are_dense() {
-        // 300 ms apart leaves room; 100 ms apart doesn't.
-        let mut text = many_circles(50);
-        text = text.replace("0,300,4,2,0,70,1,0", "0,100,4,2,0,70,1,0");
-        let mut map = parse_fixture(&text);
+    fn mistakes_fit_between_dense_notes() {
+        // 100 ms apart: no room for a miss, and every press off by less than
+        // the gap.
+        let mut map = parse_fixture(&many_circles(400));
         for (n, object) in map.objects.iter_mut().enumerate() {
             object.start = 1000.0 + n as f64 * 100.0;
             object.end = object.start;
         }
-        assert!(Plan::new(&map)
+        let plan = Plan::new(&map);
+        assert!(!plan.intents.contains(&Intent::Miss));
+        let offs: Vec<f64> = plan
             .intents
             .iter()
-            .all(|i| *i == Intent::Perfect));
+            .filter_map(|i| match i {
+                Intent::Off(off) => Some(*off),
+                _ => None,
+            })
+            .collect();
+        assert!(!offs.is_empty());
+        assert!(offs.iter().all(|off| off.abs() < 90.0), "{offs:?}");
     }
 }

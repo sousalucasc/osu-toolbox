@@ -102,6 +102,10 @@ pub fn in_srgb(color: Oklch) -> bool {
 
 /// The most chroma sRGB can show at this lightness and hue.
 pub fn max_chroma(l: f32, h: f32) -> f32 {
+    // Black and white have none, which the rounding tolerance would hide.
+    if l <= 0.0 || l >= 1.0 {
+        return 0.0;
+    }
     let (mut inside, mut outside) = (0.0, MORE_CHROMA_THAN_ANY);
     for _ in 0..24 {
         let c = (inside + outside) / 2.0;
@@ -122,6 +126,12 @@ pub fn gamut_map(color: Oklch) -> Floats {
     if color.l <= 0.0 {
         return [0.0; 3];
     }
+    // Far past any color the channels stop being numbers and the search
+    // would never end.
+    let color = Oklch {
+        c: color.c.min(MORE_CHROMA_THAN_ANY),
+        ..color
+    };
     if in_srgb(color) {
         return oklch_to_linear(color).map(encode_gamma);
     }
@@ -179,7 +189,11 @@ pub fn parse_oklch(text: &str) -> Option<Oklch> {
     let c = parse_number(parts.next()?)?;
     let hue = parts.next()?;
     let h = parse_number(hue.strip_suffix("deg").unwrap_or(hue))?;
-    parts.next().is_none().then_some(Oklch { l, c, h })
+    parts.next().is_none().then_some(Oklch {
+        l: l.clamp(0.0, 1.0),
+        c: c.clamp(0.0, FIELD_MAX_CHROMA),
+        h: h.rem_euclid(360.0),
+    })
 }
 
 pub fn format_oklch(color: Oklch) -> String {
@@ -187,6 +201,8 @@ pub fn format_oklch(color: Oklch) -> String {
     format!("oklch({:.0}% {c:.3} {h:.0})", l * 100.0)
 }
 
+/// The most chroma a field takes, well past sRGB.
+pub const FIELD_MAX_CHROMA: f32 = 0.4;
 /// Past the widest color of sRGB, which is under 0.33.
 const MORE_CHROMA_THAN_ANY: f32 = 0.5;
 /// The figures of CSS Color 4's gamut mapping.
@@ -439,6 +455,41 @@ mod tests {
             "oklch(a b c)",
         ] {
             assert_eq!(parse_oklch(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_huge_chroma_is_mapped_without_hanging() {
+        let (done, mapped) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let huge = Oklch {
+                l: 0.5,
+                c: 1e15,
+                h: 30.0,
+            };
+            done.send(gamut_map(huge)).ok();
+        });
+        let mapped = mapped.recv_timeout(std::time::Duration::from_secs(2));
+        assert!(mapped.is_ok(), "gamut_map did not end");
+    }
+
+    #[test]
+    fn oklch_text_out_of_range_is_brought_into_range() {
+        let read = |text| parse_oklch(text).unwrap();
+        assert_eq!(read("oklch(62% 0.1 -30)").h, 330.0);
+        assert_eq!(read("oklch(62% 0.1 725)").h, 5.0);
+        assert_eq!(read("oklch(200% -1 25)").l, 1.0);
+        assert_eq!(read("oklch(200% -1 25)").c, 0.0);
+        assert_eq!(read("oklch(-5% 1000000000000000 30)").l, 0.0);
+        assert_eq!(read("oklch(50% 1000000000000000 30)").c, 0.4);
+    }
+
+    #[test]
+    fn black_and_white_have_no_chroma() {
+        for h in (0..360).step_by(5) {
+            for l in [-0.1, 0.0, 1.0, 1.1] {
+                assert_eq!(max_chroma(l, h as f32), 0.0, "{l} {h}");
+            }
         }
     }
 }

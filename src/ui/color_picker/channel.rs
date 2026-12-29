@@ -2,12 +2,10 @@
 
 use super::value::PickerColor;
 use crate::osu::skin::color::Rgb;
-use crate::osu::skin::color_space::{Hsl, Oklch};
+use crate::osu::skin::color_space::{Hsl, Oklch, FIELD_MAX_CHROMA};
 
 /// How many colors a bar's track is drawn from.
 pub(super) const STOPS: usize = 32;
-/// The most chroma the bar and the field take, well past sRGB.
-const MOST_CHROMA: f32 = 0.4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Channel {
@@ -70,7 +68,7 @@ impl Channel {
             Channel::Hue | Channel::OkHue => 360.0,
             Channel::Saturation | Channel::Lightness | Channel::OkLightness => 100.0,
             Channel::Red | Channel::Green | Channel::Blue => 255.0,
-            Channel::OkChroma => MOST_CHROMA,
+            Channel::OkChroma => FIELD_MAX_CHROMA,
         }
     }
 

@@ -42,8 +42,9 @@ enum Content {
     Text(String),
 }
 
-/// Writes the swapped groups and elements, and the chosen colors, into `skin`. The files it replaces or removes are
-/// copied to `backups_dir` first, and put back if anything fails.
+/// Writes the swapped groups and elements, and the chosen colors, into `skin`.
+/// The files it replaces or removes are copied to `backups_dir` first, and put
+/// back if anything fails.
 pub fn save_changes(
     skin: &Skin,
     swaps: &[(Target, &Skin)],
@@ -52,18 +53,24 @@ pub fn save_changes(
 ) -> io::Result<Backup> {
     // Read again: the files may have changed since the list was loaded.
     let current = Skin::load(skin.dir.clone())?;
-    let plan = plan(&current, swaps, colors);
-    let backup = back_up(&current, &plan, &backups_dir.join(&current.name))?;
+    let plan = plan_changes(&current, swaps, colors);
+    let skin_backups = backups_dir.join(&current.name);
 
     let staging = current
         .dir
         .with_file_name(format!("{STAGING_PREFIX}{}", current.name));
-    let written = stage(&plan, &staging).and_then(|()| {
-        apply(&plan, &staging, &current.dir).map_err(|error| restore_after(error, &backup))
+    let result = stage(&plan, &staging).and_then(|()| {
+        let backup = back_up(&current, &plan, &skin_backups)?;
+        if let Err(error) = apply(&plan, &staging, &current.dir) {
+            return Err(restore_after_failure(error, &backup));
+        }
+        // Only now, or failed saves would push the real backups out.
+        remove_old_backups(&skin_backups, &backup.folder);
+        Ok(backup)
     });
     // Only ever holds copies, so one that stays behind does no harm.
     let _ = std::fs::remove_dir_all(&staging);
-    written.map(|()| backup)
+    result
 }
 
 /// Puts the skin back as it was before the change.
@@ -74,13 +81,20 @@ pub fn restore(backup: &Backup) -> io::Result<()> {
             "the skin's folder is gone",
         ));
     }
+    // Nothing is touched unless everything needed to put it back is there.
+    for file in &backup.saved {
+        if !backup.folder.join(file).is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("the backup of {file} is gone"),
+            ));
+        }
+    }
     for file in &backup.added {
         remove_file_if_there(&backup.skin_dir.join(file))?;
     }
     for file in &backup.saved {
-        let to = backup.skin_dir.join(file);
-        remove_file_if_there(&to)?;
-        copy_into_place(&backup.folder.join(file), &to)?;
+        put_back(&backup.folder.join(file), &backup.skin_dir.join(file))?;
     }
     for folder in backup.added_folders.iter().rev() {
         // Stays if something else was put in it since.
@@ -89,9 +103,47 @@ pub fn restore(backup: &Backup) -> io::Result<()> {
     Ok(())
 }
 
-fn restore_after(error: io::Error, backup: &Backup) -> io::Error {
+/// Copies beside `to` and renames over it, so that a copy that fails leaves
+/// what is there.
+fn put_back(from: &Path, to: &Path) -> io::Result<()> {
+    let Some(name) = to.file_name() else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    let name = name.to_string_lossy();
+    // Not an extension of a skin file, so one left behind is never listed.
+    let temporary = to.with_file_name(format!("{STAGING_PREFIX}{name}.tmp"));
+    create_parent(to)?;
+    let result = std::fs::copy(from, &temporary).and_then(|_| {
+        // Where case doesn't count, a rename would keep the other spelling.
+        if is_spelled_differently(to) {
+            std::fs::remove_file(to)?;
+        }
+        std::fs::rename(&temporary, to)
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
+}
+
+/// Whether `path` finds a file whose name is written in another case.
+fn is_spelled_differently(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let Some(Ok(mut entries)) = path.parent().map(std::fs::read_dir) else {
+        return false;
+    };
+    !entries.any(|entry| entry.is_ok_and(|e| Some(e.file_name().as_os_str()) == path.file_name()))
+}
+
+fn restore_after_failure(error: io::Error, backup: &Backup) -> io::Error {
     match restore(backup) {
-        Ok(()) => error,
+        Ok(()) => {
+            // The skin is as it was, so the copies are of no use.
+            let _ = std::fs::remove_dir_all(&backup.folder);
+            error
+        }
         Err(restore_error) => io::Error::new(
             error.kind(),
             format!(
@@ -102,7 +154,7 @@ fn restore_after(error: io::Error, backup: &Backup) -> io::Error {
     }
 }
 
-fn plan(skin: &Skin, swaps: &[(Target, &Skin)], colors: &ColorChoices) -> Plan {
+fn plan_changes(skin: &Skin, swaps: &[(Target, &Skin)], colors: &ColorChoices) -> Plan {
     let choices = Choices::new(skin, swaps);
     let mut taken = HashSet::new();
     let mut writes = Vec::new();
@@ -142,9 +194,6 @@ fn ini_name(skin: &Skin) -> String {
 
 fn back_up(skin: &Skin, plan: &Plan, skin_backups: &Path) -> io::Result<Backup> {
     let mut saved = plan.removals.clone();
-    if skin.by_name.contains_key("skin.ini") {
-        saved.push(ini_name(skin));
-    }
     let mut saved_names: HashSet<String> = saved.iter().map(|f| f.to_lowercase()).collect();
     let mut added = Vec::new();
     let mut added_folders = Vec::new();
@@ -175,7 +224,6 @@ fn back_up(skin: &Skin, plan: &Plan, skin_backups: &Path) -> io::Result<Backup> 
             return Err(e);
         }
     }
-    remove_old_backups(skin_backups, &folder);
     Ok(Backup {
         folder,
         skin_dir: skin.dir.clone(),
@@ -663,7 +711,7 @@ mod tests {
         }
         let skins = super::super::list(root.path()).unwrap();
         let swaps = [(Target::Group(Group::Sounds), &skins[1])];
-        let plan = plan(&skins[0], &swaps, &ColorChoices::default());
+        let plan = plan_changes(&skins[0], &swaps, &ColorChoices::default());
 
         let started = std::time::Instant::now();
         back_up(&skins[0], &plan, &root.path().join("backups")).unwrap();
@@ -701,5 +749,88 @@ mod tests {
         }
         let kept: Vec<bool> = made.iter().map(|folder| folder.is_dir()).collect();
         assert_eq!(kept, [false, false, true, true, true, true, true]);
+    }
+
+    #[test]
+    fn failed_saves_do_not_push_real_backups_out() {
+        let root = tempfile::tempdir().unwrap();
+        let (mine, other) = two_skins(root.path());
+        let real: Vec<PathBuf> = (0..BACKUPS_KEPT)
+            .map(|_| change_cursor_and_circles(root.path(), &mine, &other).folder)
+            .collect();
+        std::fs::remove_file(other.dir.join("cursortrail.png")).unwrap();
+
+        for _ in 0..3 {
+            let swaps = [(cursors(), &other)];
+            let colors = ColorChoices::default();
+            save_changes(&mine, &swaps, &colors, &root.path().join("backups")).unwrap_err();
+        }
+
+        assert!(real.iter().all(|folder| folder.is_dir()));
+        let kept = backup_folders(&root.path().join("backups/mine"));
+        assert_eq!(kept, real, "a failed save leaves no backup of its own");
+    }
+
+    #[test]
+    fn a_save_that_fails_while_writing_leaves_no_backup() {
+        let root = tempfile::tempdir().unwrap();
+        let (mine, other) = two_skins(root.path());
+        write(&mine.dir.join("zz-last.wav/keep.txt"), "in the way");
+        write(&other.dir.join("zz-last.wav"), "a sound");
+        let other = Skin::load(other.dir).unwrap();
+
+        let swaps = [(Target::Group(Group::Sounds), &other)];
+        let colors = ColorChoices::default();
+        save_changes(&mine, &swaps, &colors, &root.path().join("backups")).unwrap_err();
+
+        assert!(backup_folders(&root.path().join("backups/mine")).is_empty());
+    }
+
+    #[test]
+    fn a_missing_backup_file_stops_the_restore_before_the_skin_is_touched() {
+        let root = tempfile::tempdir().unwrap();
+        let (mine, other) = two_skins(root.path());
+        let backup = change_cursor_and_circles(root.path(), &mine, &other);
+        let changed = snapshot(&mine.dir);
+        std::fs::remove_file(backup.folder.join("hitcircle.png")).unwrap();
+
+        restore(&backup).unwrap_err();
+
+        assert_eq!(snapshot(&mine.dir), changed);
+    }
+
+    #[test]
+    fn an_ini_the_change_left_alone_is_not_put_back() {
+        let root = tempfile::tempdir().unwrap();
+        let (mine, other) = two_skins(root.path());
+        write(&other.dir.join("menu-back.png"), "other menu-back.png");
+        let other = Skin::load(other.dir).unwrap();
+        let swaps = [(Target::Group(Group::Menus), &other)];
+        let colors = ColorChoices::default();
+        let backup = save_changes(&mine, &swaps, &colors, &root.path().join("backups")).unwrap();
+        write(&mine.dir.join("skin.ini"), "edited since");
+
+        restore(&backup).unwrap();
+
+        assert_eq!(snapshot(&mine.dir)["skin.ini"], "edited since");
+        assert_eq!(snapshot(&mine.dir)["menu-back.png"], "mine menu-back.png");
+    }
+
+    #[test]
+    fn restoring_leaves_no_temporary_files() {
+        let root = tempfile::tempdir().unwrap();
+        let (mine, other) = two_skins(root.path());
+        let backup = change_cursor_and_circles(root.path(), &mine, &other);
+        // A folder where a file has to go back.
+        std::fs::remove_file(mine.dir.join("hitcircle.png")).unwrap();
+        write(&mine.dir.join("hitcircle.png/keep.txt"), "in the way");
+
+        restore(&backup).unwrap_err();
+
+        let names: Vec<String> = snapshot(&mine.dir).into_keys().collect();
+        assert!(
+            !names.iter().any(|n| n.contains(STAGING_PREFIX)),
+            "{names:?}"
+        );
     }
 }

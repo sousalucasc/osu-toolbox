@@ -20,11 +20,17 @@
 mod curve;
 mod parse;
 mod path;
+mod slider_events;
+mod stacking;
 mod timing;
 
 pub use curve::CurveKind;
 pub use parse::{parse, ParseError};
 pub use path::SliderPath;
+pub use slider_events::{
+    slider_events, span_duration, tick_distance, SliderEvent, SliderEventKind,
+};
+pub use stacking::{stack, Stackable};
 pub use timing::{Timing, TimingPoint};
 
 /// A place on the playfield, in osu! pixels.
@@ -159,4 +165,143 @@ pub struct HitSample {
     pub index: u32,
     /// 0..=100.
     pub volume: u8,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt::Write;
+    use std::time::Instant;
+
+    use super::*;
+
+    /// A slider's path and events, from its parsed fields.
+    fn slider_parts(map: &Beatmap, object: &HitObject) -> (SliderPath, Vec<SliderEvent>) {
+        let Kind::Slider {
+            curve,
+            points,
+            repeats,
+            length,
+            ..
+        } = &object.kind
+        else {
+            panic!("not a slider");
+        };
+        let path = SliderPath::new(*curve, points, *length);
+        let difficulty = &map.difficulty;
+        let velocity = map.timing.velocity_at(object.time);
+        let span = span_duration(
+            path.length(),
+            difficulty.slider_multiplier,
+            velocity,
+            map.timing.beat_length_at(object.time),
+        );
+        let ticks = tick_distance(
+            difficulty.slider_multiplier,
+            velocity,
+            difficulty.slider_tick_rate,
+            map.version,
+        );
+        let events = slider_events(object.time, span, *repeats, path.length(), ticks);
+        (path, events)
+    }
+
+    #[test]
+    fn a_parsed_slider_gets_its_path_and_events() {
+        let map = parse(include_str!("fixtures/all_kinds.osu")).unwrap();
+        let (path, events) = slider_parts(&map, &map.objects[1]);
+        // The curve is about 114.8 px, so it is extended to 140. At 1.8 *
+        // 100 px per 500 ms beat, a slide takes 140 / 180 * 500 ms.
+        assert_eq!(path.length(), 140.0);
+        let span = 140.0 / 180.0 * 500.0;
+        let tick_out = 1500.0 + 90.0 / 140.0 * span;
+        let tick_back = 1500.0 + span + (1.0 - 90.0 / 140.0) * span;
+        let expected = [
+            (SliderEventKind::Head, 1500.0),
+            (SliderEventKind::Tick, tick_out),
+            (SliderEventKind::Repeat, 1500.0 + span),
+            (SliderEventKind::Tick, tick_back),
+            (SliderEventKind::LegacyLastTick, 1500.0 + 2.0 * span - 36.0),
+            (SliderEventKind::Tail, 1500.0 + 2.0 * span),
+        ];
+        assert_eq!(events.len(), expected.len());
+        for (event, (kind, time)) in events.iter().zip(expected) {
+            assert_eq!(event.kind, kind);
+            assert!((event.time - time).abs() < 1e-6, "{event:?} vs {time}");
+        }
+    }
+
+    /// A dense map: 2000 objects, half of them sliders of every kind, some
+    /// long and repeating.
+    fn huge_map() -> String {
+        let mut text = String::from(
+            "osu file format v14\n\n[General]\nAudioFilename: a.mp3\n\n[Difficulty]\n\
+             SliderMultiplier:1.8\nSliderTickRate:2\n\n[TimingPoints]\n0,300,4,2,0,70,1,0\n",
+        );
+        for n in 1..200 {
+            let speed = -50 - (n % 7) * 25;
+            writeln!(text, "{},{speed},4,2,0,70,0,{}", n * 1500, n % 2).unwrap();
+        }
+        text.push_str("\n[HitObjects]\n");
+        for n in 0..2000 {
+            let time = n * 150;
+            let x = 40 + (n * 37) % 430;
+            let y = 40 + (n * 53) % 300;
+            let line = match n % 8 {
+                0 | 2 | 4 | 6 => format!("{x},{y},{time},1,0,0:0:0:0:"),
+                1 => format!(
+                    "{x},{y},{time},2,0,B|{}:{}|{}:{}|{}:{}|{}:{},3,300",
+                    x + 60,
+                    y - 40,
+                    x + 120,
+                    y + 30,
+                    x + 120,
+                    y + 30,
+                    x + 200,
+                    y - 20
+                ),
+                3 => format!(
+                    "{x},{y},{time},2,0,P|{}:{}|{}:{},1,180",
+                    x + 50,
+                    y + 60,
+                    x + 120,
+                    y
+                ),
+                5 => format!("{x},{y},{time},2,0,L|{}:{},5,90", x + 90, y),
+                _ => format!(
+                    "{x},{y},{time},2,0,C|{}:{}|{}:{}|{}:{},2,400",
+                    x + 40,
+                    y + 80,
+                    x + 100,
+                    y - 20,
+                    x + 160,
+                    y + 60
+                ),
+            };
+            text.push_str(&line);
+            text.push('\n');
+        }
+        text
+    }
+
+    #[test]
+    #[ignore = "a measurement: run with --release -- --ignored --nocapture"]
+    fn parse_speed() {
+        let text = huge_map();
+        let runs = 20;
+        let started = Instant::now();
+        let mut slider_count = 0;
+        for _ in 0..runs {
+            let map = parse(&text).unwrap();
+            slider_count = 0;
+            for object in &map.objects {
+                if matches!(object.kind, Kind::Slider { .. }) {
+                    let (path, events) = slider_parts(&map, object);
+                    assert!(path.length() > 0.0 && !events.is_empty());
+                    slider_count += 1;
+                }
+            }
+        }
+        let each = started.elapsed() / runs;
+        println!("parse + {slider_count} slider paths and events of 2000 objects: {each:?}");
+    }
 }

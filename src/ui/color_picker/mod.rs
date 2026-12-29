@@ -30,6 +30,8 @@ use crate::osu::skin::color::Rgb;
 
 /// The width of everything inside the popover.
 const WIDTH: f32 = 248.0;
+/// The taller tab's, so that the popover doesn't move between them.
+const TAB_BODY_HEIGHT: f32 = 346.0;
 /// What a picker shows for a swatch that has no color of its own.
 const NO_COLOR: Rgb = [255, 255, 255];
 
@@ -258,7 +260,7 @@ impl Render for ColorPicker {
             .gap_2()
             .child(self.render_header(cx))
             .child(self.render_tabs(cx))
-            .child(body)
+            .child(div().h(px(TAB_BODY_HEIGHT)).child(body))
             .child(self.render_skin_colors(cx))
     }
 }

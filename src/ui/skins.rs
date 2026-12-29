@@ -1768,6 +1768,20 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn switching_tabs_moves_nothing(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("skin-picker-still");
+        let (_, cx) = two_colored(&osu, cx);
+        click("swatch-SliderBorder", cx);
+        cx.simulate_resize(size(px(1080.), px(620.)));
+        cx.run_until_parked();
+        let hsl = cx.debug_bounds("color-picker").unwrap();
+
+        click("tab-oklch", cx);
+
+        assert_eq!(cx.debug_bounds("color-picker").unwrap(), hsl);
+    }
+
+    #[gpui_kit::test]
     fn delete_removes_the_focused_combo_color(cx: &mut TestAppContext) {
         let osu = FakeOsu::new("skin-combo-key");
         let (view, cx) = two_colored(&osu, cx);

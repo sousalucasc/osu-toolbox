@@ -248,7 +248,7 @@ impl Play {
     pub fn new(map: Arc<PlayMap>, who: Who) -> Self {
         match who {
             Who::Bot => {
-                let plan = Arc::new(Plan::new(&map));
+                let plan = Arc::new(Plan::new(&map, &Default::default()));
                 Self::with_plan(map, plan)
             }
             Who::Person => Self::blank(map, Who::Person, None),
@@ -418,19 +418,16 @@ impl Play {
     /// then the step's end.
     fn step_to(&mut self, grid: f64) {
         if let Some(plan) = self.bot.clone() {
-            let mut from = self.checked;
-            while let Some((time, down)) = plan.next_change_after(from) {
-                if time > grid {
-                    break;
-                }
+            for change in plan.changes_between(self.checked, grid) {
+                let time = change.time;
                 self.now = time;
                 self.look_at(time);
-                if down {
+                if change.down {
                     self.press_at(time);
-                } else {
+                } else if !plan.is_pressed(time) {
+                    // Only once both keys are up.
                     self.release_at(time);
                 }
-                from = time;
             }
         }
         self.now = grid;
@@ -489,7 +486,10 @@ impl Play {
             self.break_combo(deadline);
         }
         self.check_slider_parts(ix, slider, t);
-        if t < end {
+        // A slider shorter than its hit window stays open until its head
+        // is hit or missed.
+        let head_open = self.states[ix].head.is_none();
+        if t < end || head_open {
             self.update_follow(ix, slider, t);
             return;
         }
@@ -570,23 +570,39 @@ impl Play {
     }
 
     fn check_spinner(&mut self, ix: usize, spinner: &Spinner, t: f64) {
-        let end = self.map.objects[ix].end;
-        let until = t.min(end);
+        let until = t.min(self.map.objects[ix].end);
         let angle = angle_round_spinner(self.cursor);
         let last = self.last_spin.filter(|last| last.object == ix);
-        if let (true, Some(last)) = (self.holding, last) {
-            let turned = angle_between(last.angle, angle).abs();
-            let most = (FASTEST_SPIN * (until - last.time).max(0.0)) as f32;
-            let turned = turned.min(most);
-            if turned > 0.0 {
-                self.add_turn(ix, spinner, turned / TAU, until);
+        // A mouse reports less often than the grid steps, so while the
+        // button is held the turn allowed grows from when the cursor last
+        // moved round, not from the last step.
+        let moved_round = last.is_none_or(|last| last.angle != angle);
+        if moved_round || !self.holding {
+            if let Some(last) = last.filter(|_| self.holding) {
+                self.turn_spinner(ix, spinner, last, angle, until);
             }
+            self.last_spin = Some(LastSpin {
+                object: ix,
+                time: until,
+                angle,
+            });
         }
-        self.last_spin = Some(LastSpin {
-            object: ix,
-            time: until,
-            angle,
-        });
+        self.judge_spinner_if_over(ix, spinner, t);
+    }
+
+    /// Turns the spinner as far as the cursor went round since `last`, at
+    /// most as fast as stable counts.
+    fn turn_spinner(&mut self, ix: usize, spinner: &Spinner, last: LastSpin, angle: f32, t: f64) {
+        let turned = angle_between(last.angle, angle).abs();
+        let most = (FASTEST_SPIN * (t - last.time).max(0.0)) as f32;
+        let turned = turned.min(most);
+        if turned > 0.0 {
+            self.add_turn(ix, spinner, turned / TAU, t);
+        }
+    }
+
+    fn judge_spinner_if_over(&mut self, ix: usize, spinner: &Spinner, t: f64) {
+        let end = self.map.objects[ix].end;
         if t >= end {
             let judgement = spinner_judgement(self.states[ix].spin, spinner);
             self.judge(ix, judgement, end);

@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use crate::osu::beatmap::{self, ParseError};
 
-use super::autoplay::Plan;
+use super::autoplay::{AutoplaySettings, Plan};
 use super::map::{NotPlayable, PlayMap};
 use super::play::Replay;
 use super::raster::Texture;
@@ -57,7 +57,7 @@ impl LoadedMap {
 
     pub fn from_map(map: PlayMap) -> Self {
         let map = Arc::new(map);
-        let plan = Arc::new(Plan::new(&map));
+        let plan = Arc::new(Plan::new(&map, &AutoplaySettings::default()));
         let replay = Arc::new(Replay::record(&map, Arc::clone(&plan)));
         // A missing or broken image just leaves the background dark.
         let background = map

@@ -509,7 +509,7 @@ mod tests {
     #[test]
     fn a_slider_tail_comes_right_before_its_judgement() {
         let map = Arc::new(map());
-        let replay = Replay::record(&map, Arc::new(Plan::new(&map)));
+        let replay = Replay::record(&map, Arc::new(Plan::new(&map, &Default::default())));
         let events = replay.events();
         let tails: Vec<_> = events
             .iter()

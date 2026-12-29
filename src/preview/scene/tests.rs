@@ -130,7 +130,8 @@ fn draws_only_visible_objects() {
 
     let (fewest, most) = (counts.iter().min(), counts.iter().max());
     assert!(most.unwrap() - fewest.unwrap() <= 4, "{counts:?}");
-    assert!(*most.unwrap() < 40, "{counts:?}");
+    // A perfect play's combo of four digits included.
+    assert!(*most.unwrap() < 45, "{counts:?}");
 }
 
 #[test]
@@ -433,7 +434,10 @@ fn draws_the_real_skins() {
     let stage = Stage::new(640, 480);
     let map = parse_fixture(include_str!("../../osu/beatmap/fixtures/all_kinds.osu"));
     let map = Arc::new(map);
-    let plan = Arc::new(crate::preview::autoplay::Plan::new(&map));
+    let plan = Arc::new(crate::preview::autoplay::Plan::new(
+        &map,
+        &Default::default(),
+    ));
     for (ix, skin) in skin::list(&dir).unwrap().into_iter().enumerate() {
         let mix = Mix::new(Some(Arc::new(skin)));
         let sources = Sources::of(&mix).expect("the mix has a base");

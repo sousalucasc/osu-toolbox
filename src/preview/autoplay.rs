@@ -1,9 +1,10 @@
-//! The bot: a whole play of a map planned ahead, with a few human mistakes.
+//! The bot: a whole play of a map planned ahead.
 //!
-//! It mostly hits 300s, with about 7% 100s, 2% 50s and 1% misses, spread out
-//! and the same on every run, since they come from the map's seed. The
-//! cursor moves like a hand (see `mover`), and where it is and whether its
-//! button is down are pure functions of time, so seeking costs nothing.
+//! It hits every note on time, unless [`AutoplaySettings`] ask for mistakes:
+//! then they are spread out and the same on every run, since they come from
+//! a seed. The cursor moves like a hand (see `mover`), and where it is and
+//! whether its keys are down are pure functions of time, so seeking costs
+//! nothing.
 
 mod mover;
 
@@ -15,11 +16,6 @@ use super::assets::Judgement;
 use super::map::{Object, ObjectKind, PlayMap, Rules};
 use mover::{CursorPath, Waypoint, WaypointKind};
 
-/// Chances of each mistake on a note where one is allowed. A little above
-/// the mix wanted, since the spacing rules turn some of them down.
-const MISS_CHANCE: f64 = 0.0125;
-const FIFTY_CHANCE: f64 = 0.022;
-const HUNDRED_CHANCE: f64 = 0.077;
 /// Misses are at least this many notes…
 const NOTES_BETWEEN_MISSES: usize = 20;
 /// …and this many ms apart.
@@ -34,6 +30,20 @@ const TAP: f64 = 70.0;
 const HOLD_PAST_SLIDER: f64 = 20.0;
 /// A missed note: the cursor stops this many radii short of it.
 const STOP_SHORT: f32 = 1.6;
+/// Notes at the same time are hit one after the other, this share of the
+/// 300 window apart, as the cursor can't be on both at once.
+const SIMULTANEOUS_SPREAD: f64 = 1.0 / 3.0;
+
+/// The mistakes the bot makes, as chances per note. The default makes
+/// none.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct AutoplaySettings {
+    pub hundreds: f32,
+    pub fifties: f32,
+    pub misses: f32,
+    /// Where the mistakes fall; `None` takes the map's own seed.
+    pub seed: Option<u64>,
+}
 
 /// What the bot means to do on one object.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -57,14 +67,17 @@ pub struct Plan {
     /// What each object should be judged, as the rules judge those intents
     /// (no geki or katu).
     pub expected: Vec<Judgement>,
-    /// When the button goes down and up, in order, never overlapping.
+    /// When a key goes down and up, in order. The keys take turns: K1 for
+    /// the even ones, K2 for the odd ones, so two presses can overlap.
     presses: Vec<(f64, f64)>,
+    /// Every key going down or up, in order.
+    changes: Vec<ButtonChange>,
     cursor: CursorPath,
 }
 
 impl Plan {
-    pub fn new(map: &PlayMap) -> Self {
-        let intents = choose_intents(map);
+    pub fn new(map: &PlayMap, settings: &AutoplaySettings) -> Self {
+        let intents = choose_intents(map, settings);
         let expected = map
             .objects
             .iter()
@@ -72,12 +85,14 @@ impl Plan {
             .map(|(object, intent)| expected_judgement(object, *intent, &map.rules))
             .collect();
         let presses = presses_for(map, &intents);
+        let changes = changes_of(&presses);
         let waypoints = waypoints_for(map, &intents);
         let cursor = CursorPath::new(&waypoints, map.rules.preempt);
         Self {
             intents,
             expected,
             presses,
+            changes,
             cursor,
         }
     }
@@ -87,11 +102,13 @@ impl Plan {
         self.cursor.at(t)
     }
 
-    /// Whether the button is down at `t`: from a press's start, up to but
-    /// not at its end.
+    /// Whether a key is down at `t`: from a press's start, up to but not at
+    /// its end.
     pub fn is_pressed(&self, t: f64) -> bool {
-        let count = self.presses.partition_point(|(down, _)| *down <= t);
-        count > 0 && t < self.presses[count - 1].1
+        // A key's press ends before its next one starts, and the keys take
+        // turns, so only the last press of each key can still be down.
+        let started = self.presses_until(t);
+        started.iter().rev().take(2).any(|(_, up)| t < *up)
     }
 
     /// The presses that started by `t`, the last one last, each from when
@@ -101,14 +118,41 @@ impl Plan {
         &self.presses[..count]
     }
 
-    /// The first time after `t` the button goes down (`true`) or up.
-    pub fn next_change_after(&self, t: f64) -> Option<(f64, bool)> {
-        let count = self.presses.partition_point(|(down, _)| *down <= t);
-        if count > 0 && self.presses[count - 1].1 > t {
-            return Some((self.presses[count - 1].1, false));
-        }
-        self.presses.get(count).map(|(down, _)| (*down, true))
+    /// The keys going down or up after `after`, up to `until`, in order.
+    pub fn changes_between(&self, after: f64, until: f64) -> &[ButtonChange] {
+        let first = self.changes.partition_point(|c| c.time <= after);
+        let end = self.changes.partition_point(|c| c.time <= until);
+        &self.changes[first..end.max(first)]
     }
+}
+
+/// A key going down or up.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ButtonChange {
+    pub time: f64,
+    pub down: bool,
+}
+
+/// The presses as keys going down and up, in order; at the same time a key
+/// goes up before the other goes down.
+fn changes_of(presses: &[(f64, f64)]) -> Vec<ButtonChange> {
+    let mut changes: Vec<ButtonChange> = presses
+        .iter()
+        .flat_map(|(down, up)| {
+            [
+                ButtonChange {
+                    time: *down,
+                    down: true,
+                },
+                ButtonChange {
+                    time: *up,
+                    down: false,
+                },
+            ]
+        })
+        .collect();
+    changes.sort_by(|a, b| a.time.total_cmp(&b.time).then(a.down.cmp(&b.down)));
+    changes
 }
 
 /// splitmix64: small, fast and the same everywhere.
@@ -150,13 +194,16 @@ enum Draw {
     Miss,
 }
 
-fn draw(random: &mut Random) -> Draw {
+fn draw(random: &mut Random, settings: &AutoplaySettings) -> Draw {
     let roll = random.unit();
-    if roll < MISS_CHANCE {
+    let misses = f64::from(settings.misses);
+    let fifties = misses + f64::from(settings.fifties);
+    let hundreds = fifties + f64::from(settings.hundreds);
+    if roll < misses {
         Draw::Miss
-    } else if roll < MISS_CHANCE + FIFTY_CHANCE {
+    } else if roll < fifties {
         Draw::Fifty
-    } else if roll < MISS_CHANCE + FIFTY_CHANCE + HUNDRED_CHANCE {
+    } else if roll < hundreds {
         Draw::Hundred
     } else {
         Draw::Great
@@ -169,8 +216,8 @@ struct LastMiss {
     time: f64,
 }
 
-fn choose_intents(map: &PlayMap) -> Vec<Intent> {
-    let mut random = Random(map.seed);
+fn choose_intents(map: &PlayMap, settings: &AutoplaySettings) -> Vec<Intent> {
+    let mut random = Random(settings.seed.unwrap_or(map.seed));
     let mut intents = vec![Intent::Perfect; map.objects.len()];
     let mut last_miss: Option<LastMiss> = None;
     let mut last_was_great = true;
@@ -180,13 +227,20 @@ fn choose_intents(map: &PlayMap) -> Vec<Intent> {
             continue;
         }
         note += 1;
-        let drawn = draw(&mut random);
+        let drawn = draw(&mut random, settings);
         let room = Room::around(map, ix);
         let miss_is_far = last_miss.as_ref().is_none_or(|m| {
             note - m.note >= NOTES_BETWEEN_MISSES && object.start - m.time >= TIME_BETWEEN_MISSES
         });
         let can_miss = miss_is_far && room.after > map.rules.window_50 + ROOM_FOR_MISTAKES;
+        let notes_at_once = simultaneous_before(map, ix);
         let intent = match drawn {
+            // The first of notes at once is hit on time, so as not to lock
+            // the others; each next one a little later.
+            _ if notes_at_once > 0 => {
+                Intent::Off(notes_at_once as f64 * map.rules.window_300 * SIMULTANEOUS_SPREAD)
+            }
+            _ if has_simultaneous_after(map, ix) => Intent::Perfect,
             _ if !last_was_great => Intent::Perfect,
             Draw::Miss if can_miss => Intent::Miss,
             Draw::Hundred | Draw::Fifty => mistake(object, &map.rules, drawn, room, &mut random),
@@ -198,10 +252,27 @@ fn choose_intents(map: &PlayMap) -> Vec<Intent> {
                 time: object.start,
             });
         }
-        last_was_great = intent == Intent::Perfect;
+        last_was_great = intent == Intent::Perfect || notes_at_once > 0;
         intents[ix] = intent;
     }
     intents
+}
+
+/// How many notes right before `ix` start at the same time as it.
+fn simultaneous_before(map: &PlayMap, ix: usize) -> usize {
+    let start = map.objects[ix].start;
+    map.objects[..ix]
+        .iter()
+        .rev()
+        .take_while(|o| !o.is_spinner() && o.start == start)
+        .count()
+}
+
+fn has_simultaneous_after(map: &PlayMap, ix: usize) -> bool {
+    let start = map.objects[ix].start;
+    map.objects
+        .get(ix + 1)
+        .is_some_and(|next| !next.is_spinner() && next.start == start)
 }
 
 /// Time around a note before the bot's press for the note before is over,
@@ -335,12 +406,10 @@ fn presses_for(map: &PlayMap, intents: &[Intent]) -> Vec<(f64, f64)> {
         presses.push((down, up));
     }
     presses.sort_by(|a, b| a.0.total_cmp(&b.0));
-    // One button: let go before the next press, and drop presses on the
-    // same instant (two notes at once).
-    presses.dedup_by(|later, earlier| later.0 <= earlier.0);
-    for ix in 1..presses.len() {
+    // Two keys in turn: each lets go before its own next press.
+    for ix in 2..presses.len() {
         let next_down = presses[ix].0;
-        let previous = &mut presses[ix - 1];
+        let previous = &mut presses[ix - 2];
         if previous.1 >= next_down {
             previous.1 = (previous.0 + next_down) / 2.0;
         }
@@ -423,18 +492,54 @@ pub(crate) mod tests {
         parse_fixture(&text)
     }
 
+    /// The mix of mistakes a person might make: about 7% 100s, 2% 50s and
+    /// 1% misses (a little more is asked, as the spacing rules turn some
+    /// down).
+    pub const HUMAN: AutoplaySettings = AutoplaySettings {
+        hundreds: 0.077,
+        fifties: 0.022,
+        misses: 0.0125,
+        seed: None,
+    };
+
+    #[test]
+    fn the_bot_plays_perfectly_by_default() {
+        let map = long_map();
+        let plan = Plan::new(&map, &AutoplaySettings::default());
+        assert!(plan.intents.iter().all(|i| *i == Intent::Perfect));
+        assert!(plan.expected.iter().all(|j| *j == Judgement::Hit300));
+    }
+
+    #[test]
+    fn a_seed_of_its_own_changes_the_mistakes() {
+        let map = long_map();
+        let seeded = |seed| AutoplaySettings {
+            seed: Some(seed),
+            ..HUMAN
+        };
+        let from_map = Plan::new(&map, &HUMAN).intents;
+        assert_eq!(Plan::new(&map, &seeded(map.seed)).intents, from_map);
+        assert_ne!(Plan::new(&map, &seeded(map.seed ^ 1)).intents, from_map);
+    }
+
     #[test]
     fn mistakes_are_the_same_every_run() {
         let map = long_map();
-        assert_eq!(Plan::new(&map).intents, Plan::new(&map).intents);
+        assert_eq!(
+            Plan::new(&map, &HUMAN).intents,
+            Plan::new(&map, &HUMAN).intents
+        );
         let mut other = long_map();
         other.seed ^= 1;
-        assert_ne!(Plan::new(&map).intents, Plan::new(&other).intents);
+        assert_ne!(
+            Plan::new(&map, &HUMAN).intents,
+            Plan::new(&other, &HUMAN).intents
+        );
     }
 
     #[test]
     fn the_mix_is_about_90_7_2_1() {
-        let plan = Plan::new(&long_map());
+        let plan = Plan::new(&long_map(), &HUMAN);
         let share = |judgement: Judgement| {
             let count = plan.expected.iter().filter(|j| **j == judgement).count();
             count as f64 / plan.expected.len() as f64
@@ -455,7 +560,7 @@ pub(crate) mod tests {
     #[test]
     fn misses_are_never_close() {
         let map = long_map();
-        let plan = Plan::new(&map);
+        let plan = Plan::new(&map, &HUMAN);
         let misses: Vec<usize> = (0..map.objects.len())
             .filter(|ix| plan.intents[*ix] == Intent::Miss)
             .collect();
@@ -474,7 +579,7 @@ pub(crate) mod tests {
     #[test]
     fn the_cursor_never_jumps() {
         for map in [all_kinds(), PlayMap::demo(), long_map()] {
-            let plan = Plan::new(&map);
+            let plan = Plan::new(&map, &HUMAN);
             let mut last = plan.cursor_at(map.start);
             let mut t = map.start;
             while t < map.end + 1000.0 {
@@ -490,7 +595,7 @@ pub(crate) mod tests {
     #[test]
     fn the_cursor_is_on_each_object_at_its_time() {
         for map in [all_kinds(), PlayMap::demo(), long_map()] {
-            let plan = Plan::new(&map);
+            let plan = Plan::new(&map, &HUMAN);
             for (object, intent) in map.objects.iter().zip(&plan.intents) {
                 if *intent != Intent::Perfect || object.is_spinner() {
                     continue;
@@ -505,11 +610,12 @@ pub(crate) mod tests {
     #[test]
     fn the_button_goes_down_and_up() {
         let map = PlayMap::demo();
-        let plan = Plan::new(&map);
+        let plan = Plan::new(&map, &HUMAN);
         let first = map.objects[0].start;
         assert!(!plan.is_pressed(first - 1.0));
         assert!(plan.is_pressed(first) == (plan.intents[0] != Intent::Miss));
-        assert_eq!(plan.next_change_after(first - 1.0).map(|c| c.1), Some(true));
+        let first_change = plan.changes_between(first - 1.0, first + 1.0).first();
+        assert_eq!(first_change.map(|c| c.down), Some(true));
         // Held through the spinner.
         let spinner = &map.objects[4];
         assert!(plan.is_pressed((spinner.start + spinner.end) / 2.0));
@@ -524,7 +630,7 @@ pub(crate) mod tests {
             object.start = 1000.0 + n as f64 * 100.0;
             object.end = object.start;
         }
-        let plan = Plan::new(&map);
+        let plan = Plan::new(&map, &HUMAN);
         assert!(!plan.intents.contains(&Intent::Miss));
         let offs: Vec<f64> = plan
             .intents

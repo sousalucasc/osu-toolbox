@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use super::*;
-use crate::preview::autoplay::tests::long_map;
+use crate::preview::autoplay::tests::{long_map, HUMAN};
 use crate::preview::map::tests::parse_fixture;
 
 const CIRCLES: [(Point, f64); 3] = [
@@ -236,7 +236,7 @@ fn seeking_equals_playing() {
         ))),
     ];
     for map in maps {
-        let plan = Arc::new(Plan::new(&map));
+        let plan = Arc::new(Plan::new(&map, &HUMAN));
         let replay = Replay::record(&map, Arc::clone(&plan));
         let mut sought = Play::with_plan(Arc::clone(&map), Arc::clone(&plan));
         let slider = map
@@ -261,7 +261,7 @@ fn seeking_equals_playing() {
 #[test]
 fn seeking_backwards_works() {
     let map = demo();
-    let plan = Arc::new(Plan::new(&map));
+    let plan = Arc::new(Plan::new(&map, &HUMAN));
     let replay = Replay::record(&map, Arc::clone(&plan));
     let mut play = Play::with_plan(Arc::clone(&map), Arc::clone(&plan));
     play.seek(10000.0, &replay);
@@ -275,7 +275,7 @@ fn seeking_backwards_works() {
 #[test]
 fn playing_on_after_a_seek_is_the_same_as_playing_through() {
     let map = demo();
-    let plan = Arc::new(Plan::new(&map));
+    let plan = Arc::new(Plan::new(&map, &HUMAN));
     let replay = Replay::record(&map, Arc::clone(&plan));
     let mut play = Play::with_plan(Arc::clone(&map), Arc::clone(&plan));
     play.seek(8000.3, &replay);
@@ -289,7 +289,7 @@ fn playing_on_after_a_seek_is_the_same_as_playing_through() {
 fn a_recorded_bot_play_gets_the_planned_judgements() {
     for map in [long_map(), PlayMap::demo()] {
         let map = Arc::new(map);
-        let plan = Arc::new(Plan::new(&map));
+        let plan = Arc::new(Plan::new(&map, &HUMAN));
         let replay = Replay::record(&map, Arc::clone(&plan));
         let mut play = Play::with_plan(Arc::clone(&map), Arc::clone(&plan));
         play.seek(map.end + 100.0, &replay);
@@ -308,7 +308,7 @@ fn a_recorded_bot_play_gets_the_planned_judgements() {
 #[test]
 fn the_bot_breaks_its_combo_only_on_misses_and_dropped_ticks() {
     let map = Arc::new(long_map());
-    let plan = Arc::new(Plan::new(&map));
+    let plan = Arc::new(Plan::new(&map, &HUMAN));
     let replay = Replay::record(&map, Arc::clone(&plan));
     let breaks = replay
         .events()
@@ -347,7 +347,7 @@ fn load_seek_and_frame_speed() {
     let parsed = started.elapsed();
     let map = Arc::new(PlayMap::from_beatmap(&beatmap, std::path::Path::new("")).unwrap());
     let mapped = started.elapsed();
-    let plan = Arc::new(Plan::new(&map));
+    let plan = Arc::new(Plan::new(&map, &HUMAN));
     let planned = started.elapsed();
     let replay = Replay::record(&map, Arc::clone(&plan));
     let recorded = started.elapsed();
@@ -408,4 +408,61 @@ fn a_person_takes_over_where_the_bot_is() {
     assert!(bots_first.is_some(), "the bot's hit stays");
     assert_eq!(judgement(&play, 1), Some(Judgement::Miss), "nobody hit it");
     assert_eq!(judgement(&play, 2), Some(Judgement::Hit300));
+}
+
+#[test]
+fn a_person_can_spin_with_a_125hz_mouse() {
+    let mut play = Play::new(demo(), Who::Person);
+    let spinner = &play.map.objects[SPINNER];
+    let (start, end) = (spinner.start, spinner.end);
+    go(&mut play, start);
+    play.press();
+    // Four turns a second, the mouse reporting every 8 ms.
+    let mut t = start;
+    while t < end + 10.0 {
+        let angle = ((t - start) / 1000.0 * 4.0 * std::f64::consts::TAU) as f32;
+        play.aim((256.0 + 60.0 * angle.cos(), 192.0 + 60.0 * angle.sin()));
+        t += 8.0;
+        go(&mut play, t);
+    }
+    let turns = play.states[SPINNER].spin;
+    assert!((turns - 6.0).abs() < 0.1, "{turns}");
+}
+
+#[test]
+fn a_zero_length_slider_can_be_hit() {
+    let map = Arc::new(parse_fixture(
+        "osu file format v14\n\n[General]\nAudioFilename: a.mp3\n\n[Difficulty]\n\
+         HPDrainRate:5\nCircleSize:4\nOverallDifficulty:8\nApproachRate:9\n\
+         SliderMultiplier:1.8\nSliderTickRate:2\n\n[TimingPoints]\n0,400,4,2,0,70,1,0\n\n\
+         [HitObjects]\n100,100,1000,1,0,0:0:0:0:\n200,200,2000,2,0,L|200:200,1,0\n",
+    ));
+    assert_eq!(map.objects[1].start, map.objects[1].end, "no length");
+    let mut play = Play::new(Arc::clone(&map), Who::Person);
+    go(&mut play, 2000.0);
+    play.aim(map.objects[1].pos);
+    play.press();
+    go(&mut play, 2100.0);
+    assert!(play.states[1].head.is_some_and(Outcome::is_hit));
+    assert_ne!(judgement(&play, 1), Some(Judgement::Miss));
+}
+
+#[test]
+fn simultaneous_notes_are_both_hit() {
+    let map = Arc::new(parse_fixture(
+        "osu file format v14\n\n[General]\nAudioFilename: a.mp3\n\n[Difficulty]\n\
+         HPDrainRate:5\nCircleSize:4\nOverallDifficulty:8\nApproachRate:9\n\
+         SliderMultiplier:1.8\nSliderTickRate:2\n\n[TimingPoints]\n0,400,4,2,0,70,1,0\n\n\
+         [HitObjects]\n100,100,1000,1,0,0:0:0:0:\n150,300,2000,1,0,0:0:0:0:\n\
+         350,300,2000,1,0,0:0:0:0:\n200,200,3000,1,0,0:0:0:0:\n",
+    ));
+    let mut play = Play::new(Arc::clone(&map), Who::Bot);
+    go(&mut play, 3500.0);
+    for ix in 1..=2 {
+        assert_eq!(
+            judgement(&play, ix).map(counted),
+            Some(Judgement::Hit300),
+            "note {ix}"
+        );
+    }
 }

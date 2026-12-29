@@ -20,7 +20,7 @@ use super::motion::{self, Tween};
 use super::split::{self, SidePanel};
 use super::{clipped, count, empty, icon, panel, panel_header, tab_stop, thousands, RING_WIDTH};
 use crate::links::MapLink;
-use crate::osu::collection_db::{combine, free_name, Collection, Combine};
+use crate::osu::collection_db::{combine, free_name, remove_beatmaps, Collection, Combine};
 use crate::store::{Library, Store, StoreEvent};
 
 type MenuAction = Box<dyn Fn(&mut CollectionsView, &mut Window, &mut Context<CollectionsView>)>;
@@ -431,10 +431,10 @@ impl CollectionsView {
         self.store.update(cx, |store, cx| {
             store.edit_collections(
                 format!("Removed {}", count(md5s.len(), "beatmap", "beatmaps")),
-                |c| {
-                    for ix in chosen {
-                        c[ix].beatmap_md5s.retain(|md5| !md5s.contains(md5));
-                    }
+                |collections| {
+                    let collections = collections.iter_mut().enumerate();
+                    let chosen = collections.filter(|(ix, _)| chosen.contains(ix));
+                    remove_beatmaps(chosen.map(|(_, c)| c), &md5s)
                 },
                 cx,
             );

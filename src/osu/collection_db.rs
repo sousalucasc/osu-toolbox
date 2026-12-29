@@ -182,6 +182,16 @@ pub fn combine(how: Combine, sources: &[&Collection]) -> Vec<String> {
         .collect()
 }
 
+/// Takes these beatmaps out of each of the collections.
+pub fn remove_beatmaps<'a>(
+    collections: impl IntoIterator<Item = &'a mut Collection>,
+    md5s: &HashSet<String>,
+) {
+    for collection in collections {
+        collection.beatmap_md5s.retain(|md5| !md5s.contains(md5));
+    }
+}
+
 /// `name`, or `name (2)` and so on if it is taken.
 pub fn free_name(name: &str, collections: &[Collection]) -> String {
     let taken = |name: &str| collections.iter().any(|c| c.name == name);

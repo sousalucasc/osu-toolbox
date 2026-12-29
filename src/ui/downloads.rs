@@ -19,7 +19,7 @@ use crate::download::finder::{self, Finder};
 use crate::download::queue::{self, Job, Queue, State};
 use crate::download::server::Server;
 use crate::links::{self, MapLink};
-use crate::osu::collection_db::{free_name, Collection};
+use crate::osu::collection_db::{free_name, remove_beatmaps, Collection};
 use crate::platform;
 use crate::store::{Library, Store, StoreEvent};
 
@@ -198,11 +198,7 @@ impl DownloadsView {
                 "Removed {} from every collection",
                 count(md5s.len(), "missing beatmap", "missing beatmaps")
             );
-            let change = |collections: &mut Vec<Collection>| {
-                for c in collections {
-                    c.beatmap_md5s.retain(|md5| !md5s.contains(md5));
-                }
-            };
+            let change = |collections: &mut Vec<Collection>| remove_beatmaps(collections, md5s);
             store.edit_collections(done, change, cx);
         });
     }

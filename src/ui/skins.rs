@@ -349,9 +349,13 @@ impl SkinsView {
         self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
     }
 
+    /// A skin is being created, saved or put back.
+    fn is_busy(&self, cx: &App) -> bool {
+        self.creating || self.store.read(cx).is_writing_skin()
+    }
+
     fn can_save(&self, cx: &App) -> bool {
-        let is_busy = self.creating || self.store.read(cx).is_writing_skin();
-        !is_busy && self.mix.changed_parts() > 0
+        !self.is_busy(cx) && self.mix.changed_parts() > 0
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
@@ -381,7 +385,7 @@ impl SkinsView {
         let Some(dir) = library.osu_dir.clone() else {
             return;
         };
-        if self.mix.base().is_none() {
+        if self.mix.base().is_none() || self.is_busy(cx) {
             return;
         }
         let name = self.name.read(cx).value().trim().to_owned();
@@ -740,7 +744,7 @@ impl SkinsView {
                     .primary()
                     .label("Create skin")
                     .loading(self.creating)
-                    .disabled(self.creating || self.mix.base().is_none() || !has_name)
+                    .disabled(self.is_busy(cx) || self.mix.base().is_none() || !has_name)
                     .on_click(cx.listener(|this, _, _, cx| this.create(cx))),
             )
     }

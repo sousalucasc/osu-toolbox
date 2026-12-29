@@ -25,7 +25,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use image::Frame;
 
-use super::{clipped, icon};
+use super::icon;
 use crate::osu::live;
 use crate::osu::skin::color::Colors;
 use crate::osu::skin::element::Group;
@@ -521,7 +521,9 @@ impl SkinPreview {
         }
     }
 
-    /// The player takes over the map where the bot is.
+    /// The player takes over the map where the bot is. Nothing calls it while
+    /// "Play it yourself" is hidden; it comes back later.
+    #[allow(dead_code)]
     fn start_playing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.playback.set_paused(false);
         self.catch_up();
@@ -841,12 +843,12 @@ impl SkinPreview {
             })
             .on_mouse_down(
                 MouseButton::Left,
+                // A click no longer starts "Play it yourself": it's hidden
+                // until it's less buggy.
                 cx.listener(|this, _, window, cx| {
                     if this.is_playing() {
                         this.game_focus.focus(window, cx);
                         this.press("left button".into());
-                    } else {
-                        this.start_playing(window, cx);
                     }
                 }),
             )
@@ -909,57 +911,29 @@ impl SkinPreview {
     }
 
     fn render_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let playing = self.is_playing();
         let sound_on = self.is_sound_on();
-        // The map's name is on the stage already.
-        let hint = if playing {
-            "Hit with any letter or a click. Esc stops."
-        } else {
-            "Or click the picture."
-        };
-        h_flex()
-            .gap_2()
-            .child(
-                Button::new("take-over")
-                    .small()
-                    .map(|b| if playing { b.outline() } else { b.primary() })
-                    .icon(icon(if playing { "square" } else { "play" }))
-                    .label(if playing { "Stop" } else { "Play it yourself" })
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if this.is_playing() {
-                            this.stop_playing(cx);
-                        } else {
-                            this.start_playing(window, cx);
-                        }
-                    })),
-            )
-            .child(
-                Button::new("sound")
-                    .small()
-                    .ghost()
-                    .icon(icon(if sound_on { "volume-2" } else { "volume-x" }))
-                    .accessibility_label("Sound")
-                    .tooltip(if sound_on {
-                        "Turn the sound off"
-                    } else {
-                        "Turn the sound on"
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.sound = Some(!this.is_sound_on());
-                        if this.sound == Some(false) {
-                            this.stop_loops();
-                        }
-                        this.sync_song();
-                        this.keep_keyboard(window, cx);
-                        cx.notify();
-                    })),
-            )
-            .child(
-                clipped("preview-hint", hint)
-                    .flex_1()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground),
-            )
+        // "Play it yourself" is hidden until it's less buggy.
+        h_flex().gap_2().child(
+            Button::new("sound")
+                .small()
+                .ghost()
+                .icon(icon(if sound_on { "volume-2" } else { "volume-x" }))
+                .accessibility_label("Sound")
+                .tooltip(if sound_on {
+                    "Turn the sound off"
+                } else {
+                    "Turn the sound on"
+                })
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.sound = Some(!this.is_sound_on());
+                    if this.sound == Some(false) {
+                        this.stop_loops();
+                    }
+                    this.sync_song();
+                    this.keep_keyboard(window, cx);
+                    cx.notify();
+                })),
+        )
     }
 
     /// The buttons take the keyboard when clicked; the game needs it back.

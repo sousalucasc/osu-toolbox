@@ -106,11 +106,14 @@ impl SkinsView {
 
     fn render_hints(&self, has_name: bool, short: bool, cx: &App) -> Div {
         let theme = cx.theme();
+        // Beside the buttons while they leave it 240, else on a line of its
+        // own; always on its own line in a short window.
+        let basis = if short { relative(1.) } else { px(240.).into() };
         let hints = v_flex()
-            .flex_1()
+            .flex_grow(1.)
+            .flex_shrink(1.)
+            .flex_basis(basis)
             .min_w_0()
-            .when(short, |el| el.w_full())
-            .when(!short, |el| el.min_w(px(240.)))
             .text_xs()
             .text_color(theme.muted_foreground);
         if let Some(status) = &self.status {

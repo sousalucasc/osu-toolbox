@@ -177,7 +177,12 @@ impl SkinsView {
             |this: &Self| this.strip.row_width,
             |seen| seen.width,
             |this, width, cx| {
+                let first_time = this.strip.row_width == 0.0;
                 this.strip.row_width = width;
+                // Until now there was no knowing where the chosen tile is.
+                if first_time {
+                    this.scroll_to_choice(cx);
+                }
                 cx.notify();
             },
         );

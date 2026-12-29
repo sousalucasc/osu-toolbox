@@ -181,6 +181,9 @@ fn fit(wanted: &[f32], limits: &[Limits], main_min: f32, available: f32) -> Vec<
     widths
 }
 
+/// How many parts a row can have.
+const PART_COUNT: usize = 3;
+
 /// One of the parts of a row, in the order they are shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Part {
@@ -251,7 +254,12 @@ pub fn shows_one_at_a_time(
 type NamedPart = (Part, &'static str, AnyElement);
 
 /// One of `parts`, under a switch that chooses which.
-fn switched(row: &ElementId, parts: Vec<NamedPart>, window: &mut Window, cx: &mut App) -> Div {
+fn render_switched_parts(
+    row: &ElementId,
+    parts: Vec<NamedPart>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Div {
     let chosen = cx.default_global::<Shared>().shown_parts.get(row).copied();
     let shown_ix = parts
         .iter()
@@ -266,13 +274,13 @@ fn switched(row: &ElementId, parts: Vec<NamedPart>, window: &mut Window, cx: &mu
     v_flex()
         .size_full()
         .gap_2()
-        .child(switch(row, names, shown_ix, window, cx))
+        .child(render_switch(row, names, shown_ix, window, cx))
         .child(div().flex_1().min_h_0().children(content))
 }
 
 /// The switch over a part. Tab reaches the chosen option, and Left and Right
 /// move from there.
-fn switch(
+fn render_switch(
     row: &ElementId,
     names: Vec<(Part, &'static str)>,
     shown_ix: usize,
@@ -280,7 +288,9 @@ fn switch(
     cx: &mut App,
 ) -> impl IntoElement {
     let key = SharedString::from(format!("{row}-switch"));
-    let focus = window.use_keyed_state(key.clone(), cx, |_, cx| [(); 3].map(|_| cx.focus_handle()));
+    let focus = window.use_keyed_state(key.clone(), cx, |_, cx| {
+        [(); PART_COUNT].map(|_| cx.focus_handle())
+    });
     let focus = focus.read(cx).clone();
     let options = names.iter().enumerate().map(|(ix, &(_, name))| {
         Button::new(name)
@@ -545,7 +555,8 @@ impl Row {
         if let Some((_, name, content)) = self.right.take() {
             parts.push((Part::Right, name, content));
         }
-        let content = switched(&self.id, parts, window, cx).into_any_element();
+        // The switched parts take the main column.
+        let content = render_switched_parts(&self.id, parts, window, cx).into_any_element();
         self.main = Some((main_min, "", content));
     }
 

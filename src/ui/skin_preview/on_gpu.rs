@@ -2,9 +2,11 @@
 //! without redrawing the rest of the window.
 
 use std::error::Error;
+use std::time::Instant;
 
 use gpui_kit::{Bounds, Context, Pixels, WeakEntity, Window};
 
+use super::frame_stats::FrameStats;
 use super::{SkinPreview, BACKGROUND};
 use crate::preview::raster::gpu::Painter;
 use crate::preview::scene;
@@ -78,6 +80,7 @@ pub struct Gpu {
     drawer: Drawer<Painter>,
     /// A next frame is already asked for.
     next_frame_requested: bool,
+    stats: FrameStats,
 }
 
 impl SkinPreview {
@@ -129,6 +132,7 @@ impl SkinPreview {
     }
 
     fn draw_on_gpu(&mut self, window: &mut Window) {
+        let started = Instant::now();
         self.catch_up();
         let (Some(painter), Some(assets), Some(stage)) =
             (self.gpu.drawer.painter_mut(), &self.assets, &self.stage)
@@ -140,6 +144,7 @@ impl SkinPreview {
         if let Err(error) = painter.render(window, size, BACKGROUND, &draws) {
             self.give_up_on_gpu(&*error);
         }
+        self.gpu.stats.count(started.elapsed());
     }
 
     /// The CPU painter takes over, from the next time the preview is rendered.

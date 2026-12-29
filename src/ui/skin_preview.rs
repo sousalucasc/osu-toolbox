@@ -1,6 +1,8 @@
 //! Shows the skin being mixed in action. A bot plays, until the player takes
 //! over with the mouse and the keyboard.
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod frame_stats;
 #[cfg_attr(target_os = "linux", path = "skin_preview/on_gpu.rs")]
 #[cfg_attr(not(target_os = "linux"), path = "skin_preview/no_gpu.rs")]
 mod gpu;

@@ -4,9 +4,6 @@
 //! Most of these are words or the osu! logo, which no plain shape stands in
 //! for: `None` leaves them out.
 
-// Until the scene draws them, which it does once it shows the screens.
-#![allow(dead_code)]
-
 use super::shapes::{disc, rounded};
 use super::{chosen_images, frames, image, to_float_color, Image, Sources};
 use crate::osu::skin::color::{Color as SkinColor, Colors};
@@ -17,6 +14,8 @@ use crate::preview::raster::Color;
 pub struct Button {
     pub normal: Option<Image>,
     /// Under the mouse.
+    // Loaded for screens the preview does not show yet.
+    #[allow(dead_code)]
     pub hovered: Option<Image>,
 }
 
@@ -73,6 +72,8 @@ pub struct SongSelect {
     /// The difficulty stars.
     pub star: Image,
     /// The small stars that fly by, also in breaks and kiai.
+    // Loaded for screens the preview does not show yet.
+    #[allow(dead_code)]
     pub star2: Option<Image>,
     /// `SongSelectActiveText` and `SongSelectInactiveText`.
     pub active_text: Color,
@@ -92,6 +93,8 @@ pub struct Ranking {
     /// In the order of [`Grade::ALL`].
     grades: [Option<Image>; 8],
     /// The small ones, shown in play and in song select.
+    // Loaded for screens the preview does not show yet.
+    #[allow(dead_code)]
     small_grades: [Option<Image>; 8],
 }
 
@@ -100,6 +103,8 @@ impl Ranking {
         self.grades[grade as usize].as_ref()
     }
 
+    // Loaded for screens the preview does not show yet.
+    #[allow(dead_code)]
     pub fn small_grade(&self, grade: Grade) -> Option<&Image> {
         self.small_grades[grade as usize].as_ref()
     }

@@ -112,6 +112,23 @@ pub struct Sprite {
     pub tint: Color,
     pub additive: bool,
     pub top_left: bool,
+    pub crop: Crop,
+}
+
+/// The part of a sprite's image that shows, as shares of its size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Crop {
+    /// How much of the width shows, from the left.
+    pub keep_width: f32,
+    /// How much of the height is cut off at the top.
+    pub cut_top: f32,
+}
+
+impl Crop {
+    pub const NONE: Self = Self {
+        keep_width: 1.0,
+        cut_top: 0.0,
+    };
 }
 
 impl Sprite {
@@ -126,6 +143,7 @@ impl Sprite {
             tint: WHITE,
             additive: false,
             top_left: false,
+            crop: Crop::NONE,
         }
     }
 
@@ -157,6 +175,19 @@ impl Sprite {
         } else {
             (image.width as f32 / 2.0, image.height as f32 / 2.0)
         };
+        let (width, height) = (image.width as f32, image.height as f32);
+        // Half a texel around the image, where it fades to nothing, except
+        // where it is cut.
+        let right_edge = if self.crop.keep_width < 1.0 {
+            self.crop.keep_width.max(0.0) * width
+        } else {
+            width + 0.5
+        };
+        let top_edge = if self.crop.cut_top > 0.0 {
+            self.crop.cut_top.min(1.0) * height
+        } else {
+            -0.5
+        };
         Some(Placement {
             level,
             image,
@@ -164,6 +195,8 @@ impl Sprite {
             origin,
             flip: if self.flip { -1.0 } else { 1.0 },
             alpha,
+            right_edge,
+            top_edge,
         })
     }
 }
@@ -181,6 +214,10 @@ struct Placement<'a> {
     /// -1 mirrors the image.
     flip: f32,
     alpha: f32,
+    /// Where the shown part of the image ends on the right and starts at
+    /// the top, in its texels.
+    right_edge: f32,
+    top_edge: f32,
 }
 
 /// The depths a [`DepthMap`] tells apart, one color for each.
@@ -271,6 +308,8 @@ fn draw_sprite(pixels: &mut [Color], width: usize, top: usize, sprite: &Sprite) 
         origin,
         flip,
         alpha,
+        right_edge,
+        top_edge,
         ..
     }) = sprite.placement()
     else {
@@ -305,7 +344,7 @@ fn draw_sprite(pixels: &mut [Color], width: usize, top: usize, sprite: &Sprite) 
         let mut v = (dy * cos - dx * sin) / step + origin.1 - 0.5;
         let row = (y - top) * width;
         for pixel in &mut pixels[(row + x0).min(row + x1)..row + x1] {
-            if u > -1.0 && v > -1.0 && u < w && v < h {
+            if u > -1.0 && v > top_edge - 0.5 && u < right_edge - 0.5 && v < h {
                 let [r, g, b, a] = sample(level, u, v);
                 if a > 0.0 || r + g + b > 0.0 {
                     let keep = 1.0 - a * cover;
@@ -397,6 +436,21 @@ mod tests {
         assert_eq!(at(&image, 41, 59), [255, 0, 0]);
         assert_eq!(at(&image, 38, 50), [0, 0, 0]);
         assert_eq!(at(&image, 50, 62), [0, 0, 0]);
+    }
+
+    #[test]
+    fn a_cropped_sprite_shows_only_its_part() {
+        let sprite = Sprite {
+            crop: Crop {
+                keep_width: 0.5,
+                cut_top: 0.25,
+            },
+            ..Sprite::new(&square([255, 0, 0, 255], 40, 1.0), (20.0, 20.0), 1.0, 1.0)
+        };
+        let image = render(40, 40, [0.0; 3], &[Draw::Sprite(sprite)]);
+        assert_eq!(at(&image, 5, 30), [255, 0, 0]);
+        assert_eq!(at(&image, 25, 30), [0, 0, 0], "right half cut");
+        assert_eq!(at(&image, 5, 5), [0, 0, 0], "top quarter cut");
     }
 
     #[test]

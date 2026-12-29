@@ -56,8 +56,7 @@ impl Scene<'_> {
             match &object.kind {
                 ObjectKind::Circle => self.hit_circle(ix, object, draws),
                 ObjectKind::Slider(slider) => self.slider(ix, object, slider, draws),
-                // Spinners are drawn here, in their place among the objects.
-                ObjectKind::Spinner(_) => {}
+                ObjectKind::Spinner(spinner) => self.spinner(ix, object, spinner, draws),
             }
         }
     }

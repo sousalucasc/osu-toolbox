@@ -302,7 +302,6 @@ impl Play {
     }
 
     /// The bot's plan, if the bot plays.
-    #[cfg(test)]
     pub fn plan(&self) -> Option<&Arc<Plan>> {
         self.bot.as_ref()
     }

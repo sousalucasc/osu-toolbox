@@ -59,6 +59,9 @@ fn draw_at(loaded: &LoadedMap, assets: &Assets, t: f64) -> Vec<Draw> {
         play: &play,
         trail: &trail,
         background: None,
+        screen: Screen::Gameplay,
+        opacity: 1.0,
+        key_overlay: false,
     };
     draw(&moment, assets, &Stage::new(640, 480))
 }
@@ -239,6 +242,9 @@ fn draws_the_real_skins() {
                 play: &play,
                 trail: &trail,
                 background: None,
+                screen: Screen::Gameplay,
+                opacity: 1.0,
+                key_overlay: false,
             };
             let draws = draw(&moment, &assets, &stage);
             let image =
@@ -289,6 +295,9 @@ fn times_a_busy_picture() {
         play: &play,
         trail: &trail,
         background: loaded.background.as_ref(),
+        screen: Screen::Gameplay,
+        opacity: 1.0,
+        key_overlay: false,
     };
     let rounds = 2000;
     let started = std::time::Instant::now();

@@ -29,7 +29,7 @@ use crate::preview::loaded::LoadedMap;
 use crate::preview::map::ObjectKind;
 use crate::preview::play::{Event, Play, Who};
 use crate::preview::raster;
-use crate::preview::scene::{self, Moment, Stage, Trail};
+use crate::preview::scene::{self, Moment, Screen, Stage, Trail};
 use crate::preview::sounds::{Clip, Sample, SoundBank, Speakers, KINDS, SETS};
 
 const BACKGROUND: raster::Color = [0.05, 0.05, 0.06];
@@ -473,6 +473,9 @@ impl SkinPreview {
             play: &self.play,
             trail: &self.trail,
             background: self.loaded.background.as_ref(),
+            screen: Screen::Gameplay,
+            opacity: 1.0,
+            key_overlay: false,
         }
     }
 

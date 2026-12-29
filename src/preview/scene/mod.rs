@@ -65,12 +65,29 @@ impl Stage {
     }
 }
 
+/// Which screen of osu! the picture shows.
+// The stage controls and the other screens come next.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Screen {
+    #[default]
+    Gameplay,
+    SongSelect,
+    Results,
+}
+
 /// Everything a picture shows.
+#[allow(dead_code)]
 pub struct Moment<'a> {
     pub play: &'a Play,
     pub trail: &'a Trail,
     /// The map's background image, if it has one.
     pub background: Option<&'a Arc<Texture>>,
+    pub screen: Screen,
+    /// Below 1 while the screen fades in over another one.
+    pub opacity: f32,
+    /// The keys in the corner, shown only while their part is picked.
+    pub key_overlay: bool,
 }
 
 /// Everything on screen at this moment, from back to front.
@@ -88,7 +105,25 @@ pub fn draw(moment: &Moment, assets: &Assets, stage: &Stage) -> Vec<Draw> {
         .trail
         .draw(assets, stage, moment.play.now, &mut draws);
     scene.cursor(&mut draws);
+    fade(&mut draws, moment.opacity);
     draws
+}
+
+/// Makes everything as see-through as `opacity`, to fade a screen in.
+fn fade(draws: &mut [Draw], opacity: f32) {
+    if opacity >= 1.0 {
+        return;
+    }
+    for draw in draws {
+        match draw {
+            Draw::Sprite(sprite) => sprite.alpha *= opacity,
+            Draw::Body(body) => {
+                for color in body.colors.iter_mut() {
+                    *color = color.map(|c| c * opacity);
+                }
+            }
+        }
+    }
 }
 
 /// A moment of play as the layers see it.

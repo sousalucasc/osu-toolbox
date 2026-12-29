@@ -9,7 +9,7 @@ use gpui_kit::{Bounds, Context, Pixels, WeakEntity, Window};
 use super::frame_stats::FrameStats;
 use super::{SkinPreview, BACKGROUND};
 use crate::preview::raster::gpu::Painter;
-use crate::preview::scene::{self, Moment};
+use crate::preview::scene::{self, Moment, Screen};
 
 /// Frames the CPU painter draws after the GPU failed, before the GPU is tried
 /// again, so that a broken one is not set up anew at every frame.
@@ -143,6 +143,9 @@ impl SkinPreview {
             play: &self.play,
             trail: &self.trail,
             background: self.loaded.background.as_ref(),
+            screen: Screen::Gameplay,
+            opacity: 1.0,
+            key_overlay: false,
         };
         let draws = scene::draw(&moment, assets, stage);
         let size = (stage.width, stage.height);

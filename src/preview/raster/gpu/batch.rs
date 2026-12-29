@@ -133,6 +133,8 @@ fn sprite_instance(sprite: &Sprite, placement: &Placement) -> [f32; INSTANCE_FLO
         origin,
         flip,
         alpha,
+        right_edge,
+        top_edge,
     } = placement;
     let (sin, cos) = sprite.rotation.sin_cos();
     // No alpha in what is below is what makes a sprite additive.
@@ -147,14 +149,14 @@ fn sprite_instance(sprite: &Sprite, placement: &Placement) -> [f32; INSTANCE_FLO
         sin,
         origin.0,
         origin.1,
-        image.width as f32,
+        right_edge,
         image.height as f32,
         level as f32,
         cover,
         r,
         g,
         b,
-        0.0,
+        top_edge,
     ]
 }
 

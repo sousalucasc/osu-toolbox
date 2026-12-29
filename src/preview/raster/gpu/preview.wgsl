@@ -24,15 +24,17 @@ fn sprite_vertex(
     @location(0) place: vec4f,
     // cos, sin, origin.xy
     @location(1) turn: vec4f,
-    // size.xy, level, cover
+    // right edge, height, level, cover
     @location(2) shape: vec4f,
+    // tint.rgb, top edge
     @location(3) tint: vec4f,
 ) -> SpriteOut {
     var corners = array<vec2f, 6>(
         vec2f(0.0, 0.0), vec2f(1.0, 0.0), vec2f(0.0, 1.0),
         vec2f(0.0, 1.0), vec2f(1.0, 0.0), vec2f(1.0, 1.0));
-    // Half a texel around the image, where it fades to nothing.
-    let texel = corners[vertex] * (shape.xy + 1.0) - 0.5;
+    // Half a texel around the image, where it fades to nothing, unless the
+    // image is cut there.
+    let texel = mix(vec2f(-0.5, tint.w), vec2f(shape.x, shape.y + 0.5), corners[vertex]);
     let local = (texel - turn.zw) * vec2f(place.w, 1.0) * place.z;
     let pixel = place.xy + vec2f(
         local.x * turn.x - local.y * turn.y,

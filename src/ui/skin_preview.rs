@@ -605,7 +605,7 @@ impl Render for SkinPreview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.fit_stage(cx);
         if window.is_window_active() {
-            if !self.show_on_gpu(window, cx) {
+            if !self.keep_drawing_on_gpu(window, cx) {
                 self.draw(cx);
                 if self.assets.is_some() {
                     // Only happens while this is on screen.

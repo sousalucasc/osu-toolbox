@@ -20,7 +20,7 @@ impl<T> Uploads<T> {
         }
     }
 
-    pub fn add(&mut self, source: &Arc<T>, upload: impl FnOnce(&T) -> wgpu::BindGroup) {
+    pub fn add_if_new(&mut self, source: &Arc<T>, upload: impl FnOnce(&T) -> wgpu::BindGroup) {
         self.entries
             .entry(Arc::as_ptr(source))
             .or_insert_with(|| (source.clone(), upload(source)));

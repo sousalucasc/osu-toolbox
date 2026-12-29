@@ -4,14 +4,12 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use super::super::{DepthMap, Draw, Placement, Sprite, Texture};
+use super::super::{DepthColors, DepthMap, Draw, Placement, Sprite, Texture};
 
 /// Every instance takes as much room as a sprite's, to share one buffer.
 pub const INSTANCE_FLOATS: usize = 16;
 /// Slider bodies on screen at once, one a round.
 pub const MAX_SHAPES: u32 = 8;
-
-pub type Colors = [[f32; 4]; 256];
 
 pub enum Call<'a> {
     /// Sprites of one image, drawn together.
@@ -21,7 +19,7 @@ pub enum Call<'a> {
     },
     Shape {
         map: &'a Arc<DepthMap>,
-        colors: &'a Colors,
+        colors: &'a DepthColors,
         /// Which row of the color table is this shape's.
         row: u32,
         instance: u32,
@@ -71,7 +69,7 @@ impl<'a> Batch<'a> {
         }
     }
 
-    fn add_shape(&mut self, map: &'a Arc<DepthMap>, colors: &'a Colors) {
+    fn add_shape(&mut self, map: &'a Arc<DepthMap>, colors: &'a DepthColors) {
         if self.shapes == MAX_SHAPES {
             return;
         }

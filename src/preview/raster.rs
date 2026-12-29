@@ -176,6 +176,12 @@ struct Placement<'a> {
     alpha: f32,
 }
 
+/// The depths a [`DepthMap`] tells apart, one color for each.
+pub const DEPTH_STEPS: usize = 256;
+
+/// The color of each depth, already multiplied by its alpha.
+pub type DepthColors = [[f32; 4]; DEPTH_STEPS];
+
 /// A shape given by how deep each pixel is in it, from 0 (outside) to 255.
 pub struct DepthMap {
     pub left: i32,
@@ -193,8 +199,8 @@ impl DepthMap {
 
 pub enum Draw {
     Sprite(Sprite),
-    /// The colors, already multiplied by their alpha, are given by depth.
-    Shape(Arc<DepthMap>, Box<[[f32; 4]; 256]>),
+    /// Colored by how deep each pixel is in it.
+    Shape(Arc<DepthMap>, Box<DepthColors>),
 }
 
 /// Rows drawn by one thread at a time.
@@ -324,7 +330,7 @@ fn draw_shape(
     width: usize,
     top: usize,
     map: &DepthMap,
-    colors: &[[f32; 4]; 256],
+    colors: &DepthColors,
 ) {
     let rows = pixels.len() / width;
     for (y, line) in map.depth.chunks_exact(map.width).enumerate() {

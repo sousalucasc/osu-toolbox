@@ -8,7 +8,7 @@ use super::SkinPreview;
 pub struct Gpu;
 
 impl SkinPreview {
-    pub(super) fn show_on_gpu(&mut self, _: &mut Window, _: &mut Context<Self>) -> bool {
+    pub(super) fn keep_drawing_on_gpu(&mut self, _: &mut Window, _: &mut Context<Self>) -> bool {
         false
     }
 

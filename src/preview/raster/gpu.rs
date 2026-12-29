@@ -12,21 +12,24 @@ use std::error::Error;
 use gpui_kit::{size, Bounds, DevicePixels, Pixels, Window};
 use gpui_renderer_wgpu::{wgpu, wgpu_context, WgpuContext, WgpuDynamicTexture};
 
-use self::batch::{Batch, Call, Colors, MAX_SHAPES};
+use self::batch::{Batch, Call, MAX_SHAPES};
 use self::pipelines::Pipelines;
 use self::textures::Uploads;
-use super::{Color, DepthMap, Draw, Texture};
+use super::{Color, DepthColors, DepthMap, Draw, Texture, DEPTH_STEPS};
+
+/// Room for the sprites of a usual picture; a fuller one gets a larger buffer.
+const FIRST_INSTANCE_BYTES: u64 = 1 << 14;
 
 pub struct Painter {
     context: WgpuContext,
     pipelines: Pipelines,
     target_size: wgpu::Buffer,
     target_bind: wgpu::BindGroup,
-    /// A row of 256 colors for each slider body on screen.
+    /// A row of [`DEPTH_STEPS`] colors for each slider body on screen.
     colors: wgpu::Texture,
     colors_bind: wgpu::BindGroup,
     /// What each row of `colors` holds, to write only the ones that change.
-    color_rows: Vec<Option<Colors>>,
+    color_rows: Vec<Option<DepthColors>>,
     instances: wgpu::Buffer,
     /// Reused at every picture to hand the GPU numbers as bytes.
     scratch: Vec<u8>,
@@ -50,12 +53,12 @@ impl Painter {
         );
         let colors = textures::new_texture(
             device,
-            (256, MAX_SHAPES),
+            (DEPTH_STEPS as u32, MAX_SHAPES),
             1,
             wgpu::TextureFormat::Rgba32Float,
         );
         let colors_bind = textures::bind_texture(device, &pipelines.colors_layout, &colors);
-        let instances = new_buffer(device, 1 << 14, wgpu::BufferUsages::VERTEX);
+        let instances = new_buffer(device, FIRST_INSTANCE_BYTES, wgpu::BufferUsages::VERTEX);
         Some(Self {
             pipelines,
             target_size,
@@ -132,21 +135,27 @@ impl Painter {
 
         for call in &batch.calls {
             match call {
-                Call::Sprites { image, .. } => self.images.add(image, |image| {
+                Call::Sprites { image, .. } => self.images.add_if_new(image, |image| {
                     let texture = textures::upload_image(device, queue, image);
                     textures::bind_texture(device, &self.pipelines.image_layout, &texture)
                 }),
                 Call::Shape {
                     map, colors, row, ..
                 } => {
-                    self.maps.add(map, |map| {
+                    self.maps.add_if_new(map, |map| {
                         let texture = textures::upload_map(device, queue, map);
                         textures::bind_texture(device, &self.pipelines.depth_layout, &texture)
                     });
                     let written = &mut self.color_rows[*row as usize];
                     if written.as_ref() != Some(*colors) {
                         let data = bytes(&mut self.scratch, colors.as_flattened());
-                        textures::write(queue, &self.colors, (0, *row), (256, 1), data);
+                        textures::write(
+                            queue,
+                            &self.colors,
+                            (0, *row),
+                            (DEPTH_STEPS as u32, 1),
+                            data,
+                        );
                         *written = Some(**colors);
                     }
                 }

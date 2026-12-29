@@ -77,12 +77,16 @@ impl<P> Drawer<P> {
 pub struct Gpu {
     drawer: Drawer<Painter>,
     /// A next frame is already asked for.
-    looping: bool,
+    next_frame_requested: bool,
 }
 
 impl SkinPreview {
     /// Keeps the GPU drawing while this is on screen. `false` if it can't.
-    pub(super) fn show_on_gpu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(super) fn keep_drawing_on_gpu(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let drawer = &mut self.gpu.drawer;
         if drawer.next_frame(Painter::is_lost, Painter::new).is_none() {
             return false;
@@ -94,8 +98,8 @@ impl SkinPreview {
         }
         // GPUI drops this once a frame goes by without the preview in it.
         let on_screen = window.use_keyed_state("skin-preview-on-screen", cx, |_, _| ());
-        if self.assets.is_some() && !self.gpu.looping {
-            self.gpu.looping = true;
+        if self.assets.is_some() && !self.gpu.next_frame_requested {
+            self.gpu.next_frame_requested = true;
             ask_for_frame(cx.weak_entity(), on_screen.downgrade(), window);
         }
         true
@@ -154,7 +158,7 @@ fn ask_for_frame(view: WeakEntity<SkinPreview>, on_screen: WeakEntity<()>, windo
                 preview.draw_on_gpu(window);
                 ask_for_frame(cx.weak_entity(), on_screen, window);
             } else {
-                preview.gpu.looping = false;
+                preview.gpu.next_frame_requested = false;
                 preview.hold_still();
                 // Starts again if the preview is still, or again, on screen.
                 cx.notify();

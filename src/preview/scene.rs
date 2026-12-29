@@ -13,7 +13,7 @@ use super::game::{
     SLIDER, SLIDER_END, SPAN,
 };
 use super::motion::{between, ease_in, ease_out, elastic_out_half, mix, progress, Point};
-use super::raster::{Color, DepthMap, Draw, Sprite, Texture};
+use super::raster::{Color, DepthColors, DepthMap, Draw, Sprite, Texture, DEPTH_STEPS};
 
 const FADE_IN: f32 = 400.0;
 /// Images of circles are made for a radius of 64.
@@ -128,7 +128,7 @@ fn distance_to(p: Point, a: Point, b: Point) -> f32 {
 }
 
 /// The colors across a slider, from its edge to its middle.
-fn slider_colors(border: Color, track: Color, alpha: f32, radius: f32) -> Box<[[f32; 4]; 256]> {
+fn slider_colors(border: Color, track: Color, alpha: f32, radius: f32) -> Box<DepthColors> {
     const SHADOW: f32 = 1.0 - 59.0 / 64.0;
     const BORDER: f32 = 0.1875;
     let color_at = |depth: f32| -> [f32; 4] {
@@ -144,7 +144,7 @@ fn slider_colors(border: Color, track: Color, alpha: f32, radius: f32) -> Box<[[
     };
     // Smooth over the width of a pixel, so the border is not jagged.
     let pixel = 1.0 / radius;
-    let mut colors = Box::new([[0.0; 4]; 256]);
+    let mut colors = Box::new([[0.0; 4]; DEPTH_STEPS]);
     for (ix, out) in colors.iter_mut().enumerate().skip(1) {
         let depth = (ix as f32 - 0.5) / 254.0;
         for n in 0..8 {

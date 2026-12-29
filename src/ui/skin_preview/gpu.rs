@@ -4,11 +4,12 @@
 use std::error::Error;
 use std::time::Instant;
 
-use gpui_kit::{Bounds, Context, Pixels, WeakEntity, Window};
+use gpui_kit::component::ActiveTheme;
+use gpui_kit::{Bounds, CompositionSurfaceId, Context, Pixels, WeakEntity, Window};
 
 use super::frame_stats::FrameStats;
-use super::{SkinPreview, BACKGROUND};
-use crate::preview::raster::gpu::Painter;
+use super::{SkinPreview, BACKGROUND, PICTURE_BORDER};
+use crate::preview::raster::gpu::{Painter, SetUp};
 
 /// Frames the CPU painter draws after the GPU failed, before the GPU is tried
 /// again, so that a broken one is not set up anew at every frame.
@@ -32,7 +33,7 @@ impl<P> Drawer<P> {
     fn next_frame(
         &mut self,
         is_lost: impl FnOnce(&P) -> bool,
-        set_up: impl FnOnce() -> Option<P>,
+        set_up: impl FnOnce() -> SetUp<P>,
     ) -> Option<&mut P> {
         if self.painter().is_some_and(is_lost) {
             self.fail();
@@ -45,8 +46,10 @@ impl<P> Drawer<P> {
         }
         if self.painter().is_none() {
             match set_up() {
-                Some(painter) => *self = Self::Gpu(painter),
-                None => self.fail(),
+                SetUp::Done(painter) => *self = Self::Gpu(painter),
+                // The CPU draws this one, and the GPU is asked again.
+                SetUp::NotYet => *self = Self::Untried,
+                SetUp::Failed => self.fail(),
             }
         }
         self.painter_mut()
@@ -79,7 +82,23 @@ pub struct Gpu {
     drawer: Drawer<Painter>,
     /// A next frame is already asked for.
     next_frame_requested: bool,
+    /// The radius of the picture's corners, in pixels.
+    corner: f32,
     stats: FrameStats,
+}
+
+impl Gpu {
+    /// The layer of the window over the picture, if it has one of its own.
+    pub(super) fn above(&self) -> Option<CompositionSurfaceId> {
+        self.drawer.painter().and_then(Painter::above)
+    }
+
+    /// Takes the picture off the window at once.
+    pub(super) fn hide(&self) {
+        if let Some(painter) = self.drawer.painter() {
+            painter.hide();
+        }
+    }
 }
 
 impl SkinPreview {
@@ -90,9 +109,12 @@ impl SkinPreview {
         cx: &mut Context<Self>,
     ) -> bool {
         let drawer = &mut self.gpu.drawer;
-        if drawer.next_frame(Painter::is_lost, Painter::new).is_none() {
+        let set_up = || Painter::new(window);
+        if drawer.next_frame(Painter::is_lost, set_up).is_none() {
             return false;
         }
+        let corner = f32::from(cx.theme().radius) - PICTURE_BORDER;
+        self.gpu.corner = corner.max(0.0) * window.scale_factor();
         // The CPU painter's last pictures, if the GPU failed for a while.
         let pictures = [self.shown.take(), self.previous.take()];
         for picture in pictures.into_iter().flatten() {
@@ -124,7 +146,8 @@ impl SkinPreview {
         if stage_size != painter_size && window.is_window_active() {
             self.draw_on_gpu(window);
         }
-        let shown = self.gpu.drawer.painter().map(|p| p.paint(window, bounds));
+        let painter = self.gpu.drawer.painter_mut();
+        let shown = painter.map(|p| p.paint(window, bounds));
         if let Some(Err(error)) = shown {
             self.give_up_on_gpu(&*error);
         }
@@ -143,7 +166,7 @@ impl SkinPreview {
             return;
         };
         let size = (stage.width, stage.height);
-        if let Err(error) = painter.render(window, size, BACKGROUND, &draws) {
+        if let Err(error) = painter.render(window, size, self.gpu.corner, BACKGROUND, &draws) {
             self.give_up_on_gpu(&*error);
         }
         self.gpu.stats.count(started.elapsed());
@@ -161,13 +184,19 @@ fn ask_for_frame(view: WeakEntity<SkinPreview>, on_screen: WeakEntity<()>, windo
         view.update(cx, |preview, cx| {
             let painter = preview.gpu.drawer.painter();
             let working = painter.is_some_and(|p| !p.is_lost());
-            if on_screen.upgrade().is_some() && window.is_window_active() && working {
+            let on_screen_now = on_screen.upgrade().is_some();
+            if on_screen_now && window.is_window_active() && working {
                 preview.draw_on_gpu(window);
                 preview.refresh_timeline(window, cx);
                 ask_for_frame(cx.weak_entity(), on_screen, window);
             } else {
                 preview.gpu.next_frame_requested = false;
                 preview.hold_still();
+                if !on_screen_now {
+                    if let Some(painter) = preview.gpu.drawer.painter_mut() {
+                        painter.leave(window);
+                    }
+                }
                 // Starts again if the preview is still, or again, on screen.
                 cx.notify();
             }
@@ -183,27 +212,40 @@ mod tests {
     #[test]
     fn a_failure_leaves_the_cpu_to_draw_and_the_gpu_is_tried_again() {
         let mut drawer = Drawer::default();
-        assert!(drawer.next_frame(|_| false, || Some(1)).is_some());
+        assert!(drawer.next_frame(|_| false, || SetUp::Done(1)).is_some());
         drawer.fail();
         for _ in 0..FRAMES_BEFORE_RETRY {
             let set_up = || panic!("set up again too soon");
             assert!(drawer.next_frame(|_| false, set_up).is_none());
         }
-        assert_eq!(drawer.next_frame(|_| false, || Some(2)), Some(&mut 2));
+        assert_eq!(
+            drawer.next_frame(|_| false, || SetUp::Done(2)),
+            Some(&mut 2)
+        );
     }
 
     #[test]
     fn a_lost_painter_is_dropped() {
         let mut drawer = Drawer::Gpu(1);
-        assert!(drawer.next_frame(|_| true, || Some(2)).is_none());
+        assert!(drawer.next_frame(|_| true, || SetUp::Done(2)).is_none());
         assert!(drawer.painter().is_none());
     }
 
     #[test]
     fn no_gpu_is_not_asked_for_at_every_frame() {
         let mut drawer = Drawer::<u8>::default();
-        assert!(drawer.next_frame(|_| false, || None).is_none());
+        assert!(drawer.next_frame(|_| false, || SetUp::Failed).is_none());
         let set_up = || panic!("set up again too soon");
         assert!(drawer.next_frame(|_| false, set_up).is_none());
+    }
+
+    #[test]
+    fn a_gpu_being_opened_is_asked_for_at_every_frame() {
+        let mut drawer = Drawer::default();
+        assert!(drawer.next_frame(|_| false, || SetUp::NotYet).is_none());
+        assert_eq!(
+            drawer.next_frame(|_| false, || SetUp::Done(1)),
+            Some(&mut 1)
+        );
     }
 }

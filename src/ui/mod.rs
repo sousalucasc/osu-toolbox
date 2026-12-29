@@ -11,6 +11,7 @@ pub mod downloads;
 mod hold_sound;
 pub mod map_list;
 pub mod motion;
+mod on_layer;
 mod skin_preview;
 pub mod skins;
 pub mod split;

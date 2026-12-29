@@ -1,14 +1,16 @@
 //! The ways the GPU draws: a sprite, a shape colored by its depths, and the
 //! capsules a slider body's depths are made of.
 
-use gpui_renderer_wgpu::wgpu;
-
 use super::batch::INSTANCE_FLOATS;
+use super::wgpu;
 
+#[derive(Clone)]
 pub struct Pipelines {
     pub sprites: wgpu::RenderPipeline,
     pub shapes: wgpu::RenderPipeline,
     pub capsules: wgpu::RenderPipeline,
+    /// Cuts the corners off a finished picture.
+    pub corners: wgpu::RenderPipeline,
     /// The size of the picture.
     pub target_layout: wgpu::BindGroupLayout,
     pub image_layout: wgpu::BindGroupLayout,
@@ -57,10 +59,17 @@ impl Pipelines {
             blended(format),
         );
         let capsules = builder.pipeline(("capsule_vertex", "capsule_fragment"), 2, &[], deepest());
+        let corners = builder.pipeline(
+            ("corner_vertex", "corner_fragment"),
+            0,
+            &[Some(&target_layout)],
+            kept(format),
+        );
         Self {
             sprites,
             shapes,
             capsules,
+            corners,
             target_layout,
             image_layout,
             depth_layout,
@@ -80,6 +89,23 @@ fn blended(format: wgpu::TextureFormat) -> wgpu::ColorTargetState {
     wgpu::ColorTargetState {
         format,
         blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+        write_mask: wgpu::ColorWrites::ALL,
+    }
+}
+
+/// Keeps what is there as far as the alpha drawn over it says.
+fn kept(format: wgpu::TextureFormat) -> wgpu::ColorTargetState {
+    let by_alpha = wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::Zero,
+        dst_factor: wgpu::BlendFactor::SrcAlpha,
+        operation: wgpu::BlendOperation::Add,
+    };
+    wgpu::ColorTargetState {
+        format,
+        blend: Some(wgpu::BlendState {
+            color: by_alpha,
+            alpha: by_alpha,
+        }),
         write_mask: wgpu::ColorWrites::ALL,
     }
 }

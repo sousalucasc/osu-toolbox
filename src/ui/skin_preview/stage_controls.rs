@@ -54,7 +54,29 @@ impl SkinPreview {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         v_flex()
+            .id("stage-overlay")
             .debug_selector(|| "stage-overlay".into())
+            // Here and not on the picture, which can be on a layer that takes
+            // the mouse from what is under it.
+            .on_mouse_down(
+                MouseButton::Left,
+                // A click no longer starts "Play it yourself": it's hidden
+                // until it's less buggy.
+                cx.listener(|this, _, window, cx| {
+                    if this.is_playing() {
+                        this.game_focus.focus(window, cx);
+                        this.press("left button".into());
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, _| this.press("right button".into())),
+            )
+            .on_hover(cx.listener(|this, hovering: &bool, _, cx| {
+                this.hovering_stage = *hovering;
+                cx.notify();
+            }))
             .absolute()
             .inset_0()
             .p_2()

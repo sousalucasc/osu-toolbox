@@ -8,7 +8,6 @@ use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 
 mod body;
-#[cfg(target_os = "linux")]
 pub mod gpu;
 
 pub use body::{Body, BodyCache, BodyPath};
@@ -204,7 +203,6 @@ impl Sprite {
 /// How a sprite lands on the picture, the same for both painters.
 struct Placement<'a> {
     /// Which of the texture's copies `image` is.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     level: usize,
     image: &'a Level,
     /// Pixels of the picture per pixel of the image.

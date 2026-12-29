@@ -3065,7 +3065,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "55fdd445b22974572102383c9d6ece249fb9344f78f90094412903b1aa06f984"
 dependencies = [
  "anyhow",
- "gpui",
  "gpui-fast",
  "log",
  "reqwest",
@@ -5573,6 +5572,8 @@ dependencies = [
  "trash",
  "ureq",
  "vorbis_rs",
+ "wgpu",
+ "windows 0.62.2",
  "winreg",
  "winresource",
  "zip",

@@ -1,31 +1,47 @@
 //! The same picture as [`super::render`], drawn on the GPU into a texture
-//! that GPUI puts on screen. Linux only: there GPUI draws with wgpu.
+//! that [`screen`] shows in the window, in the way of each system.
 //!
 //! Colors are blended as stored (not in linear light), like the CPU painter.
 
 mod batch;
 mod bodies;
 mod pipelines;
+#[cfg_attr(target_os = "linux", path = "gpu/screen/linux.rs")]
+#[cfg_attr(windows, path = "gpu/screen/windows.rs")]
+mod screen;
 mod textures;
 
 use std::error::Error;
 use std::ops::Range;
 use std::sync::Arc;
 
-use gpui_kit::{size, Bounds, DevicePixels, Pixels, Window};
-use gpui_renderer_wgpu::{wgpu, wgpu_context, WgpuContext, WgpuDynamicTexture};
+#[cfg(windows)]
+use ::wgpu;
+use gpui_kit::{Bounds, CompositionSurfaceId, Pixels, Window};
+// The one GPUI draws with, as its device has to be shared.
+#[cfg(target_os = "linux")]
+use gpui_renderer_wgpu::wgpu;
 
 use self::batch::{Batch, Call, MAX_SHAPES};
 use self::bodies::BodyTextures;
 use self::pipelines::Pipelines;
+use self::screen::Screen;
 use self::textures::Uploads;
 use super::{BodyPath, Color, DepthColors, Draw, Texture, DEPTH_STEPS};
 
 /// Room for the sprites of a usual picture; a fuller one gets a larger buffer.
 const FIRST_INSTANCE_BYTES: u64 = 1 << 14;
 
+/// What came of setting up the GPU.
+pub enum SetUp<T> {
+    Done(T),
+    /// It is being opened. To be asked again at the next picture.
+    NotYet,
+    Failed,
+}
+
 pub struct Painter {
-    context: WgpuContext,
+    screen: Screen,
     pipelines: Pipelines,
     target_size: wgpu::Buffer,
     target_bind: wgpu::BindGroup,
@@ -39,16 +55,18 @@ pub struct Painter {
     scratch: Vec<u8>,
     images: Uploads<Texture>,
     bodies: BodyTextures,
-    target: Option<((usize, usize), WgpuDynamicTexture)>,
 }
 
 impl Painter {
-    /// `None` where GPUI does not draw with wgpu, such as in tests, and while
-    /// its GPU is gone.
-    pub fn new() -> Option<Self> {
-        let context = wgpu_context().filter(|context| !context.device_lost())?;
-        let device = &context.device;
-        let pipelines = Pipelines::new(device, context.color_texture_format());
+    /// Fails where the picture can't be shown in the window, such as in tests,
+    /// and while the GPU is gone.
+    pub fn new(window: &Window) -> SetUp<Self> {
+        let (screen, pipelines) = match Screen::open(window) {
+            SetUp::Done(opened) => opened,
+            SetUp::NotYet => return SetUp::NotYet,
+            SetUp::Failed => return SetUp::Failed,
+        };
+        let device = screen.device();
         let target_size = new_buffer(device, 16, wgpu::BufferUsages::UNIFORM);
         let target_bind = textures::bind(
             device,
@@ -63,7 +81,7 @@ impl Painter {
         );
         let colors_bind = textures::bind_texture(device, &pipelines.colors_layout, &colors);
         let instances = new_buffer(device, FIRST_INSTANCE_BYTES, wgpu::BufferUsages::VERTEX);
-        Some(Self {
+        SetUp::Done(Self {
             pipelines,
             target_size,
             target_bind,
@@ -74,58 +92,72 @@ impl Painter {
             scratch: Vec::new(),
             images: Uploads::new(),
             bodies: BodyTextures::new(),
-            target: None,
-            context,
+            screen,
         })
     }
 
     /// Whether the GPU went away, and with it everything here.
     pub fn is_lost(&self) -> bool {
-        self.context.device_lost()
+        self.screen.is_lost()
     }
 
     /// The size of the picture drawn last.
     pub fn size(&self) -> Option<(usize, usize)> {
-        self.target.as_ref().map(|(size, _)| *size)
+        self.screen.size()
     }
 
-    /// Draws into the texture that [`Self::paint`] shows. Outside of GPUI's
-    /// own drawing, this presents the new picture without redrawing the window.
+    /// The layer of the window that is over the picture. `None` where the
+    /// picture is painted like anything else.
+    pub fn above(&self) -> Option<CompositionSurfaceId> {
+        self.screen.above()
+    }
+
+    /// Takes the picture off the window at once, until the next one.
+    pub fn hide(&self) {
+        self.screen.hide();
+    }
+
+    /// Lets go of what the window keeps for the picture, until the next one.
+    pub fn leave(&mut self, window: &Window) {
+        self.screen.close(window);
+    }
+
+    /// Draws the picture that [`Self::paint`] puts in its place. Outside of
+    /// GPUI's own drawing, this shows it without redrawing the window.
+    /// `corner` is the radius of its corners, where GPUI can't round them.
     pub fn render(
         &mut self,
         window: &mut Window,
         size: (usize, usize),
+        corner: f32,
         background: Color,
         draws: &[Draw],
     ) -> Result<(), Box<dyn Error>> {
-        self.fit_target(size)?;
         let batch = Batch::new(draws);
-        let redraws = self.upload(size, &batch);
-        let Some((_, target)) = &self.target else {
-            return Ok(());
+        let redraws = self.upload(size, corner, &batch);
+        let (device, queue) = (self.screen.device().clone(), self.screen.queue().clone());
+        let picture = Picture {
+            pipelines: &self.pipelines,
+            target_bind: &self.target_bind,
+            colors_bind: &self.colors_bind,
+            instances: &self.instances,
+            images: &self.images,
+            bodies: &self.bodies,
         };
-        target.render(window, |view| {
-            self.submit(view, background, &batch.calls, &redraws);
-            Ok(())
-        })?;
-        Ok(())
+        self.screen.show(window, size, |view| {
+            let mut encoder = device.create_command_encoder(&Default::default());
+            picture.encode(&mut encoder, view, background, &batch.calls, &redraws);
+            queue.submit([encoder.finish()]);
+        })
     }
 
     /// Puts the picture on screen. To be called while GPUI paints.
-    pub fn paint(&self, window: &mut Window, bounds: Bounds<Pixels>) -> Result<(), Box<dyn Error>> {
-        if let Some((_, target)) = &self.target {
-            target.paint(window, bounds)?;
-        }
-        Ok(())
-    }
-
-    fn fit_target(&mut self, wanted: (usize, usize)) -> Result<(), Box<dyn Error>> {
-        if self.size() != Some(wanted) {
-            let (width, height) = (DevicePixels(wanted.0 as i32), DevicePixels(wanted.1 as i32));
-            let texture = self.context.create_dynamic_texture(size(width, height))?;
-            self.target = Some((wanted, texture));
-        }
-        Ok(())
+    pub fn paint(
+        &mut self,
+        window: &mut Window,
+        bounds: Bounds<Pixels>,
+    ) -> Result<(), Box<dyn Error>> {
+        self.screen.place(window, bounds)
     }
 
     /// Sends the GPU what the calls of this picture read. Returns the bodies
@@ -133,12 +165,13 @@ impl Painter {
     fn upload<'a>(
         &mut self,
         (width, height): (usize, usize),
+        corner: f32,
         batch: &Batch<'a>,
     ) -> Vec<(&'a Arc<BodyPath>, Range<u32>)> {
         // Handles, so that the painter's own methods can be called below.
-        let (device, queue) = (self.context.device.clone(), self.context.queue.clone());
+        let (device, queue) = (self.screen.device().clone(), self.screen.queue().clone());
         let (device, queue) = (&device, &queue);
-        let target_size = [width as f32, height as f32, 0.0, 0.0];
+        let target_size = [width as f32, height as f32, corner, 0.0];
         let target_size = bytes(&mut self.scratch, &target_size);
         queue.write_buffer(&self.target_size, 0, target_size);
         self.images.forget_unused();
@@ -186,26 +219,35 @@ impl Painter {
         }
         let data = bytes(&mut self.scratch, colors.as_flattened());
         let size = (DEPTH_STEPS as u32, 1);
-        textures::write(&self.context.queue, &self.colors, (0, row), size, data);
+        textures::write(self.screen.queue(), &self.colors, (0, row), size, data);
         *written = Some(*colors);
     }
+}
 
-    fn submit(
+/// What the calls of a picture draw with.
+struct Picture<'a> {
+    pipelines: &'a Pipelines,
+    target_bind: &'a wgpu::BindGroup,
+    colors_bind: &'a wgpu::BindGroup,
+    instances: &'a wgpu::Buffer,
+    images: &'a Uploads<Texture>,
+    bodies: &'a BodyTextures,
+}
+
+impl Picture<'_> {
+    fn encode(
         &self,
+        encoder: &mut wgpu::CommandEncoder,
         view: &wgpu::TextureView,
         background: Color,
         calls: &[Call],
         redraws: &[(&Arc<BodyPath>, Range<u32>)],
     ) {
-        let mut encoder = self
-            .context
-            .device
-            .create_command_encoder(&Default::default());
         for (path, capsules) in redraws {
             if let Some(body) = self.bodies.view(path) {
                 let pipeline = &self.pipelines.capsules;
                 let capsules = capsules.clone();
-                bodies::draw_capsules(&mut encoder, pipeline, &self.instances, body, capsules);
+                bodies::draw_capsules(encoder, pipeline, self.instances, body, capsules);
             }
         }
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -217,8 +259,11 @@ impl Painter {
         for call in calls {
             self.draw_call(&mut pass, call);
         }
-        drop(pass);
-        self.context.queue.submit([encoder.finish()]);
+        if screen::CUTS_CORNERS {
+            pass.set_pipeline(&self.pipelines.corners);
+            pass.set_bind_group(0, self.target_bind, &[]);
+            pass.draw(0..6, 0..1);
+        }
     }
 
     fn draw_call(&self, pass: &mut wgpu::RenderPass, call: &Call) {
@@ -228,7 +273,7 @@ impl Painter {
                     return;
                 };
                 pass.set_pipeline(&self.pipelines.sprites);
-                pass.set_bind_group(0, &self.target_bind, &[]);
+                pass.set_bind_group(0, self.target_bind, &[]);
                 pass.set_bind_group(1, image, &[]);
                 pass.draw(0..6, instances.clone());
             }
@@ -237,9 +282,9 @@ impl Painter {
                     return;
                 };
                 pass.set_pipeline(&self.pipelines.shapes);
-                pass.set_bind_group(0, &self.target_bind, &[]);
+                pass.set_bind_group(0, self.target_bind, &[]);
                 pass.set_bind_group(1, depths, &[]);
-                pass.set_bind_group(2, &self.colors_bind, &[]);
+                pass.set_bind_group(2, self.colors_bind, &[]);
                 pass.draw(0..6, *instance..*instance + 1);
             }
         }

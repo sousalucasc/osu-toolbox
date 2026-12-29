@@ -6,11 +6,9 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use gpui_renderer_wgpu::wgpu;
-
 use super::super::body::Area;
 use super::super::{Body, BodyPath};
-use super::textures;
+use super::{textures, wgpu};
 
 pub struct BodyTextures {
     entries: HashMap<*const BodyPath, Entry>,

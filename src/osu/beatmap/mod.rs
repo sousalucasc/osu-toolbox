@@ -19,10 +19,12 @@
 
 mod curve;
 mod parse;
+mod path;
 mod timing;
 
 pub use curve::CurveKind;
 pub use parse::{parse, ParseError};
+pub use path::SliderPath;
 pub use timing::{Timing, TimingPoint};
 
 /// A place on the playfield, in osu! pixels.

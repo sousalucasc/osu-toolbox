@@ -35,7 +35,7 @@ fn assets_of(ini: &str, images: &[(&str, u32)]) -> Assets {
     Assets::load(&Sources::of(&mix).unwrap(), mix.colors(), OPTIONS)
 }
 
-fn blank_assets() -> Assets {
+pub(crate) fn blank_assets() -> Assets {
     assets_of("", &[])
 }
 

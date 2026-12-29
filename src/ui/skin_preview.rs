@@ -75,6 +75,9 @@ pub struct SkinPreview {
     /// The base skin alone, for "Before". Loaded the first time it is asked
     /// for.
     before_assets: Option<Arc<Assets>>,
+    /// Nothing is mixed in, so "Before" shows the mix's images, whichever
+    /// are loaded.
+    before_is_after: bool,
     loading_before: Option<Task<()>>,
     showing_before: bool,
 
@@ -146,6 +149,7 @@ impl SkinPreview {
             try_sound: false,
             options: None,
             before_assets: None,
+            before_is_after: false,
             loading_before: None,
             showing_before: false,
             stage: None,
@@ -211,6 +215,7 @@ impl SkinPreview {
         self.sources = Some(sources.clone());
         self.options = Some(options);
         self.before_assets = None;
+        self.before_is_after = false;
         if self.showing_before {
             self.load_before_assets(cx);
         }
@@ -340,8 +345,8 @@ impl SkinPreview {
         };
         let base_only = sources.base_only();
         // Nothing mixed in: before is the same as after.
-        if base_only == sources && self.assets.is_some() {
-            self.before_assets = self.assets.clone();
+        if base_only == sources {
+            self.before_is_after = true;
             return;
         }
         let colors = sources.base.colors.clone();
@@ -360,7 +365,8 @@ impl SkinPreview {
 
     fn show_before(&mut self, before: bool, cx: &mut Context<Self>) {
         self.showing_before = before;
-        if before && self.before_assets.is_none() && self.loading_before.is_none() {
+        let has_before = self.before_assets.is_some() || self.before_is_after;
+        if before && !has_before && self.loading_before.is_none() {
             self.load_before_assets(cx);
         }
         cx.notify();
@@ -369,8 +375,11 @@ impl SkinPreview {
     /// The images the picture is drawn with: the base skin's for "Before"
     /// once they are loaded, else the mix's.
     fn assets_shown(&self) -> Option<&Arc<Assets>> {
-        let before = self.before_assets.as_ref().filter(|_| self.showing_before);
-        before.or(self.assets.as_ref())
+        let before = self.before_assets.as_ref();
+        if self.showing_before && !self.before_is_after {
+            return before.or(self.assets.as_ref());
+        }
+        self.assets.as_ref()
     }
 
     /// Shows where `part` of the skin can be seen: its scene, or the moment
@@ -1284,6 +1293,25 @@ mod tests {
             // Another part brings the map back, where it was.
             preview.focus(Some(Group::Score), cx);
             assert_eq!(preview.playback.map().label, label);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn before_follows_a_new_skin(cx: &mut TestAppContext) {
+        use crate::preview::scene::tests::blank_assets;
+        use std::sync::Arc;
+
+        let preview = cx.new(SkinPreview::new);
+        preview.update(cx, |preview, _| {
+            // A skin with nothing mixed in: before is the same as after.
+            preview.assets = Some(Arc::new(blank_assets()));
+            preview.before_is_after = true;
+            preview.showing_before = true;
+
+            let next = Arc::new(blank_assets());
+            preview.assets = Some(Arc::clone(&next));
+
+            assert!(Arc::ptr_eq(preview.assets_shown().unwrap(), &next));
         });
     }
 

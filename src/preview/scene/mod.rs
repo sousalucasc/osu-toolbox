@@ -13,7 +13,7 @@ mod slider;
 mod spinner;
 mod stage;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use stage::Stage;
 

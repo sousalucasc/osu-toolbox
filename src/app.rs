@@ -186,6 +186,7 @@ impl Toolbox {
                 .new(|cx| CleanerView::new(store.clone(), art.clone(), home.clone(), window, cx)),
             confirm: Confirm::shared(store.clone(), window, cx),
             _subscriptions: vec![
+                focus_home_when_lost(&home, window, cx),
                 cx.observe(&store, |this, _, cx| this.store_changed(cx)),
                 cx.observe(&art, |_, _, cx| cx.notify()),
                 cx.subscribe(&store, |this, _, event, cx| {
@@ -684,6 +685,17 @@ impl Toolbox {
     }
 }
 
+/// Gives the keyboard back to the screen when what had it goes out of sight,
+/// such as a list on a tab that was left. Otherwise no shortcut would work.
+fn focus_home_when_lost<V: 'static>(
+    home: &FocusHandle,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) -> Subscription {
+    let home = home.clone();
+    cx.on_focus_lost(window, move |_, window, cx| home.focus(window, cx))
+}
+
 /// What screen readers are told about a notice: what to say at once, for
 /// errors, and what can wait its turn. One of the two is empty.
 fn announcements(notice: Option<&Notice>) -> (SharedString, SharedString) {
@@ -790,10 +802,10 @@ mod tests {
     use gpui_kit::{
         div, AppContext, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
         KeyUpEvent, Keystroke, ParentElement, Render, StatefulInteractiveElement, Styled,
-        TestAppContext, VisualTestContext, Window,
+        Subscription, TestAppContext, VisualTestContext, Window,
     };
 
-    use super::{announcements, BarFit, ICON_TAB_WIDTH, TAB_WIDTH};
+    use super::{announcements, focus_home_when_lost, BarFit, ICON_TAB_WIDTH, TAB_WIDTH};
     use crate::store::{Notice, NoticeKind};
     use crate::ui::{focus_home_after_pointer, tab_stop};
 
@@ -868,6 +880,53 @@ mod tests {
         cx.simulate_click(tab, Default::default());
         assert_eq!(bar.read_with(cx, |bar, _| bar.opened), 1);
         assert!(at_home(&bar, cx));
+    }
+
+    /// A screen with a list that goes away, as when another tab is opened.
+    struct Screens {
+        home: FocusHandle,
+        list: FocusHandle,
+        list_shown: bool,
+        _focus_lost: Subscription,
+    }
+
+    impl Render for Screens {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let list = self
+                .list_shown
+                .then(|| div().track_focus(&self.list).size_10());
+            div().track_focus(&self.home).size_full().children(list)
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_keyboard_comes_home_when_its_element_goes_away(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let mut shown = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| {
+                let home = cx.focus_handle();
+                Screens {
+                    _focus_lost: focus_home_when_lost(&home, window, cx),
+                    home,
+                    list: cx.focus_handle(),
+                    list_shown: true,
+                }
+            });
+            shown = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let screens = shown.unwrap();
+        cx.update(|window, _| window.activate_window());
+        cx.update(|window, cx| screens.read(cx).list.clone().focus(window, cx));
+        cx.run_until_parked();
+
+        screens.update(cx, |screens, cx| {
+            screens.list_shown = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.update(|window, cx| screens.read(cx).home.is_focused(window)));
     }
 
     #[test]

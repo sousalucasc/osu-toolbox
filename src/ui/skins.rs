@@ -749,10 +749,12 @@ impl SkinsView {
             .child(
                 clipped(("element-label", id.index()), label)
                     .flex_1()
-                    .min_w_0(),
+                    // The name of a skin gives way before that of the element.
+                    .min_w(px(88.)),
             )
             .child(
                 clipped(("element-value", id.index()), value)
+                    .min_w_0()
                     .max_w(relative(0.45))
                     .text_xs()
                     .text_color(value_color),

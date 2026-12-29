@@ -124,6 +124,16 @@ impl Swatches {
     }
 }
 
+/// The colors at the top of the palette: those of osu!, white and black.
+fn featured_colors() -> Vec<Hsla> {
+    let plain = [[255, 255, 255], [0, 0, 0]];
+    DEFAULT_COMBO
+        .into_iter()
+        .chain(plain)
+        .map(hsla_of)
+        .collect()
+}
+
 /// The picker only shows its hex field once it has a color to show, which the
 /// ones left to the combo color don't.
 fn keep_hex_field(
@@ -365,7 +375,7 @@ impl SkinsView {
     ) -> Stateful<Div> {
         let swatch = Swatch::Combo(place);
         let state = self.swatches.state(swatch).clone();
-        self.render_swatch(swatch, is_default)
+        self.render_swatch(swatch, is_default, cx)
             .id(("combo", place))
             // Right-click, or Delete on the focused swatch.
             .on_mouse_down(
@@ -382,13 +392,19 @@ impl SkinsView {
             }))
     }
 
-    fn render_swatch(&self, swatch: Swatch, is_default: bool) -> Div {
+    fn render_swatch(&self, swatch: Swatch, is_default: bool, cx: &App) -> Div {
         let picker = ColorPicker::new(self.swatches.state(swatch))
             .small()
+            // The library's own are one too many for their row.
+            .featured_colors(featured_colors())
             .accessibility_label(swatch.label());
         div()
             .debug_selector(move || swatch.selector())
             .flex_shrink_0()
+            // Or a black one would not be seen.
+            .border_1()
+            .border_color(cx.theme().border)
+            .rounded(cx.theme().radius)
             .when(is_default, |el| el.opacity(0.5))
             .child(picker)
     }
@@ -414,31 +430,28 @@ impl SkinsView {
             .flex_shrink_0()
             .pl(px(40.))
             .pr_3()
-            .child(self.render_swatch(Swatch::Single(color), is_default))
+            // Before the swatch, so the swatches stay in one column.
             .children(back)
+            .child(self.render_swatch(Swatch::Single(color), is_default, cx))
             .into_any_element()
     }
 }
 
-/// The name of a color, saying when it is left to osu!.
+/// The name of a color, saying under it when it is left to osu!.
 fn row_header(label: &'static str, changed: bool, is_default: bool, cx: &App) -> Div {
     let theme = cx.theme();
-    h_flex()
-        .h(px(36.))
-        .gap_2()
-        .child(
-            clipped(label, label)
-                .flex_1()
-                .min_w_0()
-                .when(changed, |el| el.text_color(theme.primary)),
-        )
+    let name = v_flex()
+        .flex_1()
+        .min_w_0()
+        .child(clipped(label, label).when(changed, |el| el.text_color(theme.primary)))
         .when(is_default, |el| {
             el.child(
                 div()
-                    .flex_shrink_0()
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .child("osu! default"),
             )
-        })
+        });
+    let height = if is_default { px(42.) } else { px(36.) };
+    h_flex().h(height).gap_2().child(name)
 }

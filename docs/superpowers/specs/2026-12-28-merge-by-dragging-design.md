@@ -7,8 +7,8 @@ Roadmap item 4. Merging exists (Ctrl+click two collections, right-click, Merge) 
 - In the collections list (left panel), a collection row can be dragged. "All beatmaps" can't be dragged and isn't a target.
 - Dragging starts only after the pointer moves 4 px with the button held, so clicks and Ctrl+clicks stay exactly as today.
 - Collections aren't reordered (osu! sorts them itself), so the only drop is **onto** another collection. Only the middle half of a row counts as onto (the top and bottom quarters are dead), so a row brushed on the way doesn't light up.
-- Dropping A onto B: A's beatmaps are added to B (no duplicates, B's order first, then A's new ones, the same as the existing `Combine::Merge`), and A is removed. One undoable edit. Notice: "Merged "A" into "B"." with the existing Undo.
-- When several collections are chosen and one of them is dragged, all chosen ones are merged into the target (target excluded if it's among them). Notice: "Merged 3 collections into "B"."
+- Dropping A onto B: A's beatmaps are added to B (no duplicates, B's order first, then A's new ones, the same as the existing `Combine::Merge`), and A is removed. One undoable edit. Notice: "Merged "A" into "B"" with the existing Undo.
+- When several collections are chosen and one of them is dragged, all chosen ones are merged into the target (target excluded if it's among them). Notice: "Merged 3 collections into "B"".
 - Beatmaps dragged from the middle list onto a collection keep working as today (add to it). The two drags must not be confused: they're different drag payload types.
 - After a drop, B becomes the chosen collection so the result is on screen.
 - Esc while dragging cancels.

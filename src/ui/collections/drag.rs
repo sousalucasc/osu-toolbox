@@ -305,7 +305,7 @@ impl CollectionsView {
                 [ix] => format!("\"{}\"", collections[ix].name),
                 _ => count(sources.len(), "collection", "collections"),
             };
-            let done = format!("Merged {what} into \"{}\".", collections[target].name);
+            let done = format!("Merged {what} into \"{}\"", collections[target].name);
             store.edit_collections(done, |c| merged_at = merge_into(c, &sources, target), cx)
         });
         if saved {
@@ -576,7 +576,7 @@ mod tests {
             collection("C", &["dd"]),
         ];
         assert_eq!(saved_collections(&osu), expected);
-        assert_eq!(notice(&store, cx), "Merged \"A\" into \"B\".");
+        assert_eq!(notice(&store, cx), "Merged \"A\" into \"B\"");
         assert_eq!(chosen(&view, cx), [0]);
 
         store.update(cx, |store, cx| store.undo(cx));
@@ -595,7 +595,7 @@ mod tests {
 
         let expected = [collection("C", &["dd", "aa", "bb", "cc"])];
         assert_eq!(saved_collections(&osu), expected);
-        assert_eq!(notice(&store, cx), "Merged 2 collections into \"C\".");
+        assert_eq!(notice(&store, cx), "Merged 2 collections into \"C\"");
         assert_eq!(chosen(&view, cx), [0]);
     }
 

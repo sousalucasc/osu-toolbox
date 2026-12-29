@@ -4,12 +4,13 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use super::super::{DepthColors, DepthMap, Draw, Placement, Sprite, Texture};
+use super::super::body::Area;
+use super::super::{Body, DepthColors, DepthMap, Draw, Placement, Sprite, Texture};
 
 /// Every instance takes as much room as a sprite's, to share one buffer.
 pub const INSTANCE_FLOATS: usize = 16;
-/// Slider bodies on screen at once, one a round.
-pub const MAX_SHAPES: u32 = 8;
+/// Shapes and slider bodies in one picture, each with its row of colors.
+pub const MAX_SHAPES: u32 = 32;
 
 pub enum Call<'a> {
     /// Sprites of one image, drawn together.
@@ -23,6 +24,16 @@ pub enum Call<'a> {
         /// Which row of the color table is this shape's.
         row: u32,
         instance: u32,
+    },
+    /// Drawn like a shape, from a texture its capsules are drawn into first.
+    Body {
+        body: &'a Body,
+        /// The texture's place in the picture.
+        area: Area,
+        row: u32,
+        instance: u32,
+        /// One instance per segment of the part shown.
+        capsules: Range<u32>,
     },
 }
 
@@ -43,6 +54,7 @@ impl<'a> Batch<'a> {
             match draw {
                 Draw::Sprite(sprite) => batch.add_sprite(sprite),
                 Draw::Shape(map, colors) => batch.add_shape(map, colors),
+                Draw::Body(body) => batch.add_body(body),
             }
         }
         batch
@@ -73,16 +85,13 @@ impl<'a> Batch<'a> {
         if self.shapes == MAX_SHAPES {
             return;
         }
-        let instance = self.next_instance();
-        let mut values = [0.0; INSTANCE_FLOATS];
-        values[..5].copy_from_slice(&[
-            map.left as f32,
-            map.top as f32,
-            map.width as f32,
-            map.height() as f32,
-            self.shapes as f32,
-        ]);
-        self.floats.extend(values);
+        let area = Area {
+            left: map.left,
+            top: map.top,
+            width: map.width,
+            height: map.height(),
+        };
+        let instance = self.add_shape_instance(area);
         self.calls.push(Call::Shape {
             map,
             colors,
@@ -90,6 +99,55 @@ impl<'a> Batch<'a> {
             instance,
         });
         self.shapes += 1;
+    }
+
+    fn add_body(&mut self, body: &'a Body) {
+        if self.shapes == MAX_SHAPES {
+            return;
+        }
+        // The whole body's box, so its texture keeps its size as it snakes.
+        let Some(area) = body.whole_area() else {
+            return;
+        };
+        let instance = self.add_shape_instance(area);
+        let first = self.next_instance();
+        let corner = (area.left as f32, area.top as f32);
+        for pair in body.shown_pixels().windows(2) {
+            let mut values = [0.0; INSTANCE_FLOATS];
+            values[..7].copy_from_slice(&[
+                pair[0].0 - corner.0,
+                pair[0].1 - corner.1,
+                pair[1].0 - corner.0,
+                pair[1].1 - corner.1,
+                body.radius,
+                area.width as f32,
+                area.height as f32,
+            ]);
+            self.floats.extend(values);
+        }
+        self.calls.push(Call::Body {
+            body,
+            area,
+            row: self.shapes,
+            instance,
+            capsules: first..self.next_instance(),
+        });
+        self.shapes += 1;
+    }
+
+    /// In the order `shape_vertex` reads them.
+    fn add_shape_instance(&mut self, area: Area) -> u32 {
+        let instance = self.next_instance();
+        let mut values = [0.0; INSTANCE_FLOATS];
+        values[..5].copy_from_slice(&[
+            area.left as f32,
+            area.top as f32,
+            area.width as f32,
+            area.height as f32,
+            self.shapes as f32,
+        ]);
+        self.floats.extend(values);
+        instance
     }
 }
 
@@ -157,11 +215,67 @@ mod tests {
             .iter()
             .map(|call| match call {
                 Call::Sprites { instances, .. } => instances.clone(),
-                Call::Shape { .. } => unreachable!(),
+                _ => unreachable!(),
             })
             .collect();
         // The one that doesn't show is left out.
         assert_eq!(ranges, [0..2, 2..3, 3..4]);
         assert_eq!(batch.floats.len(), 4 * INSTANCE_FLOATS);
+    }
+
+    #[test]
+    fn batch_gives_each_body_its_own_colour_row() {
+        use crate::preview::raster::{BodyPath, DEPTH_STEPS};
+        let path = Arc::new(BodyPath::new(vec![
+            (0.0, 0.0),
+            (100.0, 0.0),
+            (100.0, 100.0),
+        ]));
+        let body = |to: f32| {
+            Draw::Body(Body {
+                path: path.clone(),
+                from: 0.0,
+                to,
+                radius: 10.0,
+                zoom: 2.0,
+                offset: (50.0, 50.0),
+                colors: Box::new([[1.0; 4]; DEPTH_STEPS]),
+            })
+        };
+        let map = Arc::new(DepthMap {
+            left: 0,
+            top: 0,
+            width: 2,
+            depth: vec![0; 4],
+        });
+        let colors = Box::new([[1.0; 4]; DEPTH_STEPS]);
+        let draws = [body(1.0), Draw::Shape(map, colors), body(0.25)];
+        let batch = Batch::new(&draws);
+        let rows: Vec<_> = batch
+            .calls
+            .iter()
+            .map(|call| match call {
+                Call::Body { row, .. } | Call::Shape { row, .. } => *row,
+                Call::Sprites { .. } => unreachable!(),
+            })
+            .collect();
+        assert_eq!(rows, [0, 1, 2]);
+        let Call::Body { area, capsules, .. } = &batch.calls[0] else {
+            panic!("a body first");
+        };
+        // Both segments, in a box of the whole body at twice the size.
+        assert_eq!(capsules.len(), 2);
+        assert_eq!((area.left, area.top), (39, 39));
+        let Call::Body {
+            area: half,
+            capsules,
+            ..
+        } = &batch.calls[2]
+        else {
+            panic!("a body last");
+        };
+        // Only the first segment shows, in a box as big as the whole one.
+        assert_eq!(capsules.len(), 1);
+        assert_eq!(half, area);
     }
 }

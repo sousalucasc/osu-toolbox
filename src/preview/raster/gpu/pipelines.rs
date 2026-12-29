@@ -1,4 +1,5 @@
-//! The two ways the GPU draws: a sprite and a slider body.
+//! The ways the GPU draws: a sprite, a shape colored by its depths, and the
+//! capsules a slider body's depths are made of.
 
 use gpui_renderer_wgpu::wgpu;
 
@@ -7,6 +8,7 @@ use super::batch::INSTANCE_FLOATS;
 pub struct Pipelines {
     pub sprites: wgpu::RenderPipeline,
     pub shapes: wgpu::RenderPipeline,
+    pub capsules: wgpu::RenderPipeline,
     /// The size of the picture.
     pub target_layout: wgpu::BindGroupLayout,
     pub image_layout: wgpu::BindGroupLayout,
@@ -31,18 +33,18 @@ impl Pipelines {
         );
         let float = wgpu::TextureSampleType::Float { filterable: false };
         let image_layout = texture_layout(device, float);
-        let depth_layout = texture_layout(device, wgpu::TextureSampleType::Uint);
+        let depth_layout = texture_layout(device, float);
         let colors_layout = texture_layout(device, float);
 
         let builder = Builder {
             device,
             shader: &shader,
-            format,
         };
         let sprites = builder.pipeline(
             ("sprite_vertex", "sprite_fragment"),
             4,
             &[Some(&target_layout), Some(&image_layout)],
+            blended(format),
         );
         let shapes = builder.pipeline(
             ("shape_vertex", "shape_fragment"),
@@ -52,10 +54,13 @@ impl Pipelines {
                 Some(&depth_layout),
                 Some(&colors_layout),
             ],
+            blended(format),
         );
+        let capsules = builder.pipeline(("capsule_vertex", "capsule_fragment"), 2, &[], deepest());
         Self {
             sprites,
             shapes,
+            capsules,
             target_layout,
             image_layout,
             depth_layout,
@@ -67,7 +72,34 @@ impl Pipelines {
 struct Builder<'a> {
     device: &'a wgpu::Device,
     shader: &'a wgpu::ShaderModule,
-    format: wgpu::TextureFormat,
+}
+
+/// Colors are premultiplied, so one with no alpha adds to what is below:
+/// this one blend does both normal and additive sprites.
+fn blended(format: wgpu::TextureFormat) -> wgpu::ColorTargetState {
+    wgpu::ColorTargetState {
+        format,
+        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+        write_mask: wgpu::ColorWrites::ALL,
+    }
+}
+
+/// A slider body's depths, where the deepest of overlapping capsules wins,
+/// as in lazer's `Path.DrawNode.cs`.
+fn deepest() -> wgpu::ColorTargetState {
+    let max = wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::One,
+        dst_factor: wgpu::BlendFactor::One,
+        operation: wgpu::BlendOperation::Max,
+    };
+    wgpu::ColorTargetState {
+        format: wgpu::TextureFormat::R8Unorm,
+        blend: Some(wgpu::BlendState {
+            color: max,
+            alpha: max,
+        }),
+        write_mask: wgpu::ColorWrites::ALL,
+    }
 }
 
 impl Builder<'_> {
@@ -77,6 +109,7 @@ impl Builder<'_> {
         (vertex, fragment): (&str, &str),
         vectors: u32,
         layouts: &[Option<&wgpu::BindGroupLayout>],
+        target: wgpu::ColorTargetState,
     ) -> wgpu::RenderPipeline {
         let layout = self
             .device
@@ -92,13 +125,6 @@ impl Builder<'_> {
                 shader_location: n,
             })
             .collect();
-        // Colors are premultiplied, so one with no alpha adds to what is
-        // below: this one blend does both normal and additive sprites.
-        let target = wgpu::ColorTargetState {
-            format: self.format,
-            blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-            write_mask: wgpu::ColorWrites::ALL,
-        };
         self.device
             .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: None,

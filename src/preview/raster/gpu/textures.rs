@@ -84,7 +84,8 @@ pub fn upload_image(device: &wgpu::Device, queue: &wgpu::Queue, image: &Texture)
 
 pub fn upload_map(device: &wgpu::Device, queue: &wgpu::Queue, map: &DepthMap) -> wgpu::Texture {
     let size = (map.width as u32, map.height() as u32);
-    let texture = new_texture(device, size, 1, wgpu::TextureFormat::R8Uint);
+    // Read as steps of 1/255, like the textures slider bodies are drawn into.
+    let texture = new_texture(device, size, 1, wgpu::TextureFormat::R8Unorm);
     write(queue, &texture, (0, 0), size, &map.depth);
     texture
 }

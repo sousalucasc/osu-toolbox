@@ -795,7 +795,8 @@ pub mod tests {
         }
         let skins = skin::list(&osu.0).unwrap();
         let swaps = [(Target::Group(Group::Cursor), &skins[1])];
-        let backup = save_changes(&skins[0], &swaps, &osu.0.join("data")).unwrap();
+        let backup =
+            save_changes(&skins[0], &swaps, &Default::default(), &osu.0.join("data")).unwrap();
         (skins[0].dir.join("cursor.png"), backup)
     }
 

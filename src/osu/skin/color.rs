@@ -119,7 +119,7 @@ pub struct ColorChoices {
     /// `None` keeps them. An empty list leaves them to osu!.
     pub combo: Option<Vec<Rgb>>,
     /// The inner `None` leaves the color to osu!.
-    singles: [Option<Option<Rgb>>; Color::ALL.len()],
+    pub(super) singles: [Option<Option<Rgb>>; Color::ALL.len()],
 }
 
 impl ColorChoices {

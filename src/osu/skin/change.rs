@@ -4,6 +4,9 @@ use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use super::color::ColorChoices;
+#[cfg(test)]
+use super::color::Colors;
 use super::{Choices, Skin, Target, STAGING_PREFIX};
 
 /// How many backups of each skin stay on disk.
@@ -39,16 +42,17 @@ enum Content {
     Text(String),
 }
 
-/// Writes the swapped groups and elements into `skin`. The files it replaces or removes are
+/// Writes the swapped groups and elements, and the chosen colors, into `skin`. The files it replaces or removes are
 /// copied to `backups_dir` first, and put back if anything fails.
 pub fn save_changes(
     skin: &Skin,
     swaps: &[(Target, &Skin)],
+    colors: &ColorChoices,
     backups_dir: &Path,
 ) -> io::Result<Backup> {
     // Read again: the files may have changed since the list was loaded.
     let current = Skin::load(skin.dir.clone())?;
-    let plan = plan(&current, swaps);
+    let plan = plan(&current, swaps, colors);
     let backup = back_up(&current, &plan, &backups_dir.join(&current.name))?;
 
     let staging = current
@@ -98,7 +102,7 @@ fn restore_after(error: io::Error, backup: &Backup) -> io::Error {
     }
 }
 
-fn plan(skin: &Skin, swaps: &[(Target, &Skin)]) -> Plan {
+fn plan(skin: &Skin, swaps: &[(Target, &Skin)], colors: &ColorChoices) -> Plan {
     let choices = Choices::new(skin, swaps);
     let mut taken = HashSet::new();
     let mut writes = Vec::new();
@@ -123,7 +127,7 @@ fn plan(skin: &Skin, swaps: &[(Target, &Skin)]) -> Plan {
         // What osu! assumes for a skin with no skin.ini.
         "[General]\r\nVersion: latest\r\n".to_owned()
     };
-    let new_ini = choices.settings(ini.clone());
+    let new_ini = colors.apply(choices.settings(ini.clone()));
     if new_ini != ini {
         writes.push((ini_name(skin), Content::Text(new_ini)));
     }
@@ -290,6 +294,7 @@ fn remove_file_if_there(path: &Path) -> io::Result<()> {
 mod tests {
     use std::collections::BTreeMap;
 
+    use super::super::color::Color;
     use super::super::element::{ElementId, Group};
     use super::*;
 
@@ -370,7 +375,13 @@ mod tests {
             (Target::Group(Group::Cursor), other),
             (Target::Group(Group::HitCircles), other),
         ];
-        save_changes(mine, &swaps, &root.join("backups")).unwrap()
+        save_changes(
+            mine,
+            &swaps,
+            &ColorChoices::default(),
+            &root.join("backups"),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -419,7 +430,13 @@ mod tests {
         let before = snapshot(&mine.dir);
         let swaps = [(element("cursor"), &other)];
 
-        let backup = save_changes(&mine, &swaps, &root.path().join("backups")).unwrap();
+        let backup = save_changes(
+            &mine,
+            &swaps,
+            &ColorChoices::default(),
+            &root.path().join("backups"),
+        )
+        .unwrap();
 
         let after = snapshot(&mine.dir);
         assert_eq!(after["cursor@2x.png"], "other cursor@2x.png");
@@ -437,7 +454,13 @@ mod tests {
         let before = snapshot(&mine.dir);
         let swaps = [(cursors(), &other), (element("cursor"), &mine)];
 
-        let backup = save_changes(&mine, &swaps, &root.path().join("backups")).unwrap();
+        let backup = save_changes(
+            &mine,
+            &swaps,
+            &ColorChoices::default(),
+            &root.path().join("backups"),
+        )
+        .unwrap();
 
         let after = snapshot(&mine.dir);
         assert_eq!(after["cursor.png"], "mine cursor.png");
@@ -453,6 +476,53 @@ mod tests {
 
     fn element(name: &str) -> Target {
         Target::Element(ElementId::named(name).unwrap())
+    }
+
+    #[test]
+    fn chosen_colors_are_saved_and_undone() {
+        let root = tempfile::tempdir().unwrap();
+        let ini = "[Colours]\nCombo1: 1,1,1\nCombo2: 2,2,2\nCombo3: 3,3,3\n";
+        let mine = make(root.path(), "mine", Some(ini), &["cursor.png"]);
+        let before = snapshot(&mine.dir);
+        let mut colors = ColorChoices {
+            combo: Some(vec![[9, 9, 9]]),
+            ..Default::default()
+        };
+        colors.set(Color::MenuGlow, Some([4, 5, 6]));
+
+        let backups = root.path().join("backups");
+        let backup = save_changes(&mine, &[], &colors, &backups).unwrap();
+
+        let after = snapshot(&mine.dir);
+        let written = Colors::read(&after["skin.ini"]);
+        assert_eq!(written.combo, [[9, 9, 9]]);
+        assert_eq!(written.get(Color::MenuGlow), Some([4, 5, 6]));
+        assert_eq!(after["cursor.png"], "mine cursor.png");
+        assert_eq!(snapshot(&backup.folder)["skin.ini"], ini);
+        restore(&backup).unwrap();
+        assert_eq!(snapshot(&mine.dir), before);
+    }
+
+    #[test]
+    fn chosen_colors_win_over_those_of_swapped_parts() {
+        let root = tempfile::tempdir().unwrap();
+        let mine = make(root.path(), "mine", None, &["sliderb.png"]);
+        let other_ini = "[Colours]\nSliderBorder: 1,1,1\n";
+        let other = make(root.path(), "other", Some(other_ini), &["sliderb.png"]);
+        let swaps = [(Target::Group(Group::Sliders), &other)];
+        let border = |colors: &Colors| colors.get(Color::SliderBorder);
+        assert_eq!(
+            border(&super::super::mixed_colors(&mine, &swaps)),
+            Some([1, 1, 1])
+        );
+        assert_eq!(border(&mine.colors), None);
+
+        let mut colors = ColorChoices::default();
+        colors.set(Color::SliderBorder, Some([2, 2, 2]));
+        let new = super::super::mix(root.path(), "new", &mine, &swaps, &colors).unwrap();
+
+        let ini = &snapshot(&new)["skin.ini"];
+        assert_eq!(border(&Colors::read(ini)), Some([2, 2, 2]));
     }
 
     #[test]
@@ -512,7 +582,13 @@ mod tests {
         );
         let before = snapshot(&mine.dir);
         let swaps = [(Target::Group(Group::Cursor), &other)];
-        let backup = save_changes(&mine, &swaps, &root.path().join("backups")).unwrap();
+        let backup = save_changes(
+            &mine,
+            &swaps,
+            &ColorChoices::default(),
+            &root.path().join("backups"),
+        )
+        .unwrap();
 
         let ini = &snapshot(&mine.dir)["skin.ini"];
         assert_eq!(super::super::ini_get(ini, "Version"), Some("latest"));
@@ -534,7 +610,12 @@ mod tests {
             (Target::Group(Group::Cursor), &other),
             (Target::Group(Group::Sounds), &other),
         ];
-        let result = save_changes(&mine, &swaps, &root.path().join("backups"));
+        let result = save_changes(
+            &mine,
+            &swaps,
+            &ColorChoices::default(),
+            &root.path().join("backups"),
+        );
 
         assert!(result.is_err());
         assert_eq!(snapshot(&mine.dir), before);
@@ -552,7 +633,12 @@ mod tests {
         std::fs::remove_file(other.dir.join("cursortrail.png")).unwrap();
 
         let swaps = [(Target::Group(Group::Cursor), &other)];
-        let result = save_changes(&mine, &swaps, &root.path().join("backups"));
+        let result = save_changes(
+            &mine,
+            &swaps,
+            &ColorChoices::default(),
+            &root.path().join("backups"),
+        );
 
         assert!(result.is_err());
         assert_eq!(snapshot(&mine.dir), before);
@@ -577,14 +663,20 @@ mod tests {
         }
         let skins = super::super::list(root.path()).unwrap();
         let swaps = [(Target::Group(Group::Sounds), &skins[1])];
-        let plan = plan(&skins[0], &swaps);
+        let plan = plan(&skins[0], &swaps, &ColorChoices::default());
 
         let started = std::time::Instant::now();
         back_up(&skins[0], &plan, &root.path().join("backups")).unwrap();
         println!("backup: {:?}", started.elapsed());
 
         let started = std::time::Instant::now();
-        save_changes(&skins[0], &swaps, &root.path().join("backups")).unwrap();
+        save_changes(
+            &skins[0],
+            &swaps,
+            &ColorChoices::default(),
+            &root.path().join("backups"),
+        )
+        .unwrap();
         println!("whole save: {:?}", started.elapsed());
     }
 

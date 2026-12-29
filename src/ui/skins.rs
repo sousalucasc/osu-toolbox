@@ -406,7 +406,7 @@ impl SkinsView {
             let result = cx
                 .background_spawn(async move {
                     let swaps: Vec<_> = swaps.iter().map(|(part, skin)| (*part, &**skin)).collect();
-                    let backup = save_changes(&skin, &swaps, &backups)?;
+                    let backup = save_changes(&skin, &swaps, &Default::default(), &backups)?;
                     Ok::<_, std::io::Error>((backup, install::is_running(&dir)))
                 })
                 .await;
@@ -454,7 +454,7 @@ impl SkinsView {
             let result = cx
                 .background_spawn(async move {
                     let swaps: Vec<_> = swaps.iter().map(|(part, skin)| (*part, &**skin)).collect();
-                    skin::mix(&dir, &name, &base, &swaps)
+                    skin::mix(&dir, &name, &base, &swaps, &Default::default())
                 })
                 .await;
             this.update(cx, |this, cx| {

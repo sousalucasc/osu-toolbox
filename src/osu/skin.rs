@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use super::beatmap_file::safe_file_name;
 use super::reader::invalid;
-use color::Color;
+use color::{Color, ColorChoices, Colors};
 use element::{ElementId, Font, Fonts, Group};
 
 pub mod change;
@@ -39,6 +39,8 @@ pub struct Skin {
     circle_prefix: String,
     score_prefix: String,
     combo_prefix: String,
+    /// What its skin.ini sets, read once: the screen asks for them every frame.
+    pub colors: Colors,
 }
 
 impl Skin {
@@ -74,6 +76,7 @@ impl Skin {
             circle_prefix: prefix("HitCirclePrefix", "default"),
             score_prefix: prefix("ScorePrefix", "score"),
             combo_prefix: prefix("ComboPrefix", "score"),
+            colors: Colors::read(&ini),
             ini,
             files,
         };
@@ -322,6 +325,12 @@ impl<'a> Choices<'a> {
     }
 }
 
+/// The colors of the base with the swaps, before any color is chosen. Some
+/// parts bring colors of their own.
+pub fn mixed_colors(base: &Skin, swaps: &[(Target, &Skin)]) -> Colors {
+    Colors::read(&Choices::new(base, swaps).settings(base.ini.clone()))
+}
+
 /// The prefix given to a font that can't keep its own.
 fn own_prefix(font: Font) -> &'static str {
     match font {
@@ -377,13 +386,14 @@ fn is_skin_file(name: &str) -> bool {
     })
 }
 
-/// Creates the folder `name` with the `base` skin and the swaps. The
+/// Creates the folder `name` with the `base` skin, the swaps and the colors. The
 /// source skins are not changed, and an existing skin is never overwritten.
 pub fn mix(
     osu_dir: &Path,
     name: &str,
     base: &Skin,
     swaps: &[(Target, &Skin)],
+    colors: &ColorChoices,
 ) -> io::Result<PathBuf> {
     let folder = safe_file_name(name);
     if folder.is_empty() {
@@ -392,7 +402,7 @@ pub fn mix(
     let target = osu_dir.join("Skins").join(&folder);
     std::fs::create_dir(&target)?;
 
-    let result = copy_parts(&target, &folder, base, swaps);
+    let result = copy_parts(&target, &folder, base, swaps, colors);
     if result.is_err() {
         // Only the folder created just above, so no half-made skin is left.
         let _ = std::fs::remove_dir_all(&target);
@@ -400,7 +410,13 @@ pub fn mix(
     result.map(|()| target)
 }
 
-fn copy_parts(target: &Path, name: &str, base: &Skin, swaps: &[(Target, &Skin)]) -> io::Result<()> {
+fn copy_parts(
+    target: &Path,
+    name: &str,
+    base: &Skin,
+    swaps: &[(Target, &Skin)],
+    colors: &ColorChoices,
+) -> io::Result<()> {
     let choices = Choices::new(base, swaps);
     // What is swapped in goes first: if two names clash, it wins.
     for copy in choices.copies() {
@@ -418,7 +434,7 @@ fn copy_parts(target: &Path, name: &str, base: &Skin, swaps: &[(Target, &Skin)])
         base.ini.clone()
     };
     ini = ini_set(&ini, "Name", Some(name));
-    std::fs::write(target.join("skin.ini"), choices.settings(ini))
+    std::fs::write(target.join("skin.ini"), colors.apply(choices.settings(ini)))
 }
 
 fn copy_new(skin: &Skin, file: &str, to: &Path) -> io::Result<()> {
@@ -539,7 +555,7 @@ mod tests {
             (Target::Group(Group::HitCircles), &other),
             (Target::Group(Group::Cursor), &other),
         ];
-        let out = mix(&root, "new: skin", &base, &swaps).unwrap();
+        let out = mix(&root, "new: skin", &base, &swaps, &ColorChoices::default()).unwrap();
         let from = |file: &str| std::fs::read_to_string(out.join(file)).ok();
         assert_eq!(out.file_name().unwrap(), "new skin");
         assert_eq!(from("hitcircle.png").as_deref(), Some("other"));
@@ -563,7 +579,7 @@ mod tests {
         assert!(ini.contains("Keys: 4"));
 
         // Same name again: an error, and the existing skin is still there.
-        let again = mix(&root, "new skin", &base, &[]).unwrap_err();
+        let again = mix(&root, "new skin", &base, &[], &ColorChoices::default()).unwrap_err();
         assert_eq!(again.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(from("hitcircle.png").as_deref(), Some("other"));
         std::fs::remove_dir_all(&root).unwrap();
@@ -600,7 +616,7 @@ mod tests {
         let trail = (element("cursortrail"), &b);
 
         for (name, swaps) in [("one", [group, trail]), ("two", [trail, group])] {
-            let out = mix(root.path(), name, &base, &swaps).unwrap();
+            let out = mix(root.path(), name, &base, &swaps, &ColorChoices::default()).unwrap();
             let from = origin(&out);
             assert_eq!(from("cursor.png").as_deref(), Some("a"));
             assert_eq!(from("cursortrail.png").as_deref(), Some("b"));
@@ -629,7 +645,7 @@ mod tests {
             (element("cursor"), &base),
         ];
 
-        let out = mix(root.path(), "new", &base, &swaps).unwrap();
+        let out = mix(root.path(), "new", &base, &swaps, &ColorChoices::default()).unwrap();
 
         let from = origin(&out);
         assert_eq!(from("cursor.png").as_deref(), Some("base"));
@@ -655,7 +671,14 @@ mod tests {
             &["sliderb.png", "sliderfollowcircle.png"],
         );
 
-        let out = mix(root.path(), "new", &base, &[(element("sliderb"), &other)]).unwrap();
+        let out = mix(
+            root.path(),
+            "new",
+            &base,
+            &[(element("sliderb"), &other)],
+            &ColorChoices::default(),
+        )
+        .unwrap();
 
         let from = origin(&out);
         assert_eq!(from("sliderb.png").as_deref(), Some("other"));
@@ -676,7 +699,7 @@ mod tests {
         let other = make(root.path(), "other", "", &["score-0@2x.png"]);
 
         let swaps = [(element_of_font(Font::Score), &other)];
-        let out = mix(root.path(), "new", &base, &swaps).unwrap();
+        let out = mix(root.path(), "new", &base, &swaps, &ColorChoices::default()).unwrap();
 
         let from = origin(&out);
         assert_eq!(from("toolbox-score-0@2x.png").as_deref(), Some("other"));
@@ -694,7 +717,7 @@ mod tests {
         let other = make(root.path(), "other", "", &["score-0.png"]);
 
         let swaps = [(Target::Group(Group::Score), &other)];
-        let out = mix(root.path(), "new", &base, &swaps).unwrap();
+        let out = mix(root.path(), "new", &base, &swaps, &ColorChoices::default()).unwrap();
 
         let from = origin(&out);
         assert_eq!(from("score-0.png").as_deref(), Some("other"));

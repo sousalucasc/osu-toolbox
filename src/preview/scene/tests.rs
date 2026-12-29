@@ -302,4 +302,17 @@ fn times_a_busy_picture() {
         busiest.1,
         busiest.0,
     );
+
+    // The rest of a frame's CPU work: playing on by a frame at 60 fps.
+    let mut play = Play::with_plan(Arc::clone(map), Arc::clone(&loaded.plan));
+    let mut trail = Trail::new(play.cursor);
+    let mut frames = 0;
+    let started = std::time::Instant::now();
+    while play.now < map.end {
+        play.advance(1000.0 / 60.0, |play| trail.follow(play, &assets));
+        std::hint::black_box(play.take_events());
+        frames += 1;
+    }
+    let each = started.elapsed().as_secs_f64() * 1000.0 / f64::from(frames);
+    println!("playing on: {each:.4} ms a frame over {frames} frames");
 }

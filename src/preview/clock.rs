@@ -9,8 +9,9 @@ pub type Wall = Box<dyn Fn() -> Instant + Send>;
 /// Off by more than this, the clock jumps to the song: it was seeked, or
 /// the song stalled.
 const SNAP_MS: f64 = 40.0;
-/// The share of the gap to the song closed on each frame.
+/// The share of the gap to the song closed in a frame of 60 fps.
 const PULL: f64 = 0.1;
+const FRAME_MS: f64 = 1000.0 / 60.0;
 
 pub struct Clock {
     wall: Wall,
@@ -85,8 +86,12 @@ impl Clock {
             self.time = song;
             return;
         }
+        // By how long since the last call, so that calling it often (as
+        // every mouse move does) pulls no harder than once a frame.
+        let frames = (time - before) / FRAME_MS;
+        let pull = 1.0 - (1.0 - PULL).powf(frames.max(0.0));
         // Ahead of the song, this slows the clock down at most to a stop.
-        self.time = (time + gap * PULL).max(before);
+        self.time = (time + gap * pull).max(before);
     }
 }
 
@@ -163,6 +168,30 @@ mod tests {
             clock.follow(Some(song));
         }
         assert!((clock.now() - song).abs() < 1.0);
+    }
+
+    /// Each mouse move and key press of a person playing brings the game up
+    /// to date, many times a frame: the song must not pull harder for it,
+    /// or the clock stops and starts with the song's steps.
+    #[test]
+    fn following_the_song_often_pulls_no_harder() {
+        let (once_wall, often_wall) = (FakeWall::new(), FakeWall::new());
+        let (mut once, mut often) = (once_wall.clock(), often_wall.clock());
+        once.follow(Some(1000.0));
+        often.follow(Some(1000.0));
+        // The song is 20 ms behind for the whole frame.
+        once_wall.advance(16);
+        once.follow(Some(996.0));
+        for ms in 1..=16 {
+            often_wall.advance(1);
+            often.follow(Some(980.0 + f64::from(ms)));
+        }
+        assert!(
+            (once.now() - often.now()).abs() < 1.0,
+            "{} vs {}",
+            once.now(),
+            often.now()
+        );
     }
 
     #[test]

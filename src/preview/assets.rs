@@ -9,6 +9,7 @@ use rayon::prelude::*;
 
 use super::raster::{Color, Texture, WHITE};
 use crate::osu::install;
+use crate::osu::skin::color::{Color as SkinColor, Colors, Rgb};
 use crate::osu::skin::element::{self, ElementId, Font, Group};
 use crate::osu::skin::{Skin, Target};
 
@@ -115,6 +116,7 @@ pub enum Judgement {
     Geki,
 }
 
+#[derive(Clone)]
 pub struct Assets {
     pub options: Options,
     /// From skin.ini. 1.0 and older draw a few things differently.
@@ -183,7 +185,7 @@ impl Assets {
             None => hit_circle.clone(),
         };
         let ball = from("sliderb");
-        let own_ball_color = ball.setting("SliderBall").and_then(color);
+        let own_ball_color = ball.colors.get(SkinColor::SliderBall).map(shade);
         let ball_tint = if flag(ball, "AllowSliderBallTint", false) && options.tint_slider_ball {
             None
         } else {
@@ -202,7 +204,7 @@ impl Assets {
         Self {
             options,
             version: version(base),
-            combo_colors: combo_colors(base),
+            combo_colors: combo_colors(&base.colors),
             frame_rate: base
                 .setting("AnimationFramerate")
                 .and_then(|v| v.trim().parse().ok())
@@ -239,18 +241,23 @@ impl Assets {
             ),
             reverse_arrow: own("reversearrow").unwrap_or_else(arrow),
             slider_tick: own("sliderscorepoint"),
-            slider_border: sources
-                .slider_group
-                .setting("SliderBorder")
-                .and_then(color)
-                .unwrap_or(WHITE),
-            slider_track: sources
-                .slider_group
-                .setting("SliderTrackOverride")
-                .and_then(color),
+            slider_border: border(&sources.slider_group.colors),
+            slider_track: track(&sources.slider_group.colors),
 
             judgements: hits,
             particle_300: own("particle300"),
+        }
+    }
+
+    /// Takes the colors of the mix, without reading any image again.
+    pub fn paint(&mut self, colors: &Colors) {
+        self.combo_colors = combo_colors(colors);
+        self.slider_border = border(colors);
+        self.slider_track = track(colors);
+        // `None` is a ball tinted with the combo color, whatever the skin says.
+        if self.ball_tint.is_some() {
+            let own = colors.get(SkinColor::SliderBall).map(shade);
+            self.ball_tint = Some(own.unwrap_or(WHITE));
         }
     }
 
@@ -309,24 +316,20 @@ fn version(skin: &Skin) -> f32 {
     }
 }
 
-/// `255,192,0`, with or without spaces.
-fn color(text: &str) -> Option<Color> {
-    let mut parts = text.split(',').map(|c| c.trim().parse::<u8>());
-    let mut next = || Some(f32::from(parts.next()?.ok()?) / 255.0);
-    Some([next()?, next()?, next()?])
+fn shade(rgb: Rgb) -> Color {
+    rgb.map(|channel| f32::from(channel) / 255.0)
 }
 
-fn combo_colors(skin: &Skin) -> Vec<Color> {
-    let own: Vec<_> = (1..=8)
-        .filter_map(|n| color(skin.setting(&format!("Combo{n}"))?))
-        .collect();
-    if own.is_empty() {
-        [[255, 192, 0], [0, 202, 0], [18, 124, 255], [242, 24, 57]]
-            .map(|c: [u8; 3]| c.map(|v| f32::from(v) / 255.0))
-            .to_vec()
-    } else {
-        own
-    }
+fn combo_colors(colors: &Colors) -> Vec<Color> {
+    colors.combo_shown().iter().copied().map(shade).collect()
+}
+
+fn border(colors: &Colors) -> Color {
+    colors.get(SkinColor::SliderBorder).map_or(WHITE, shade)
+}
+
+fn track(colors: &Colors) -> Option<Color> {
+    colors.get(SkinColor::SliderTrack).map(shade)
 }
 
 /// A plain disc or ring, for elements the skin leaves to osu!'s own skin,
@@ -400,9 +403,31 @@ mod tests {
     }
 
     #[test]
-    fn reads_colors() {
-        assert_eq!(color("255, 0,255"), Some([1.0, 0.0, 1.0]));
-        assert_eq!(color("255,0"), None);
-        assert_eq!(color("red"), None);
+    fn the_preview_is_painted_with_the_colors_of_the_mix() {
+        let root = tempfile::tempdir().unwrap();
+        let base = skin(root.path(), "base", 0);
+        let options = Options {
+            cursor_size: 1.0,
+            snaking_sliders: true,
+            tint_slider_ball: true,
+        };
+        let mut assets = Assets::load(&Sources::new(&base, |_| None), options);
+
+        assets.paint(&Colors::read(
+            "[Colours]\nCombo1: 51,0,0\nCombo2: 102,0,0\nSliderBorder: 0,51,0\n\
+             SliderTrackOverride: 0,0,51\nSliderBall: 255,0,255\n",
+        ));
+
+        assert_eq!(assets.combo_colors, [[0.2, 0.0, 0.0], [0.4, 0.0, 0.0]]);
+        assert_eq!(assets.slider_border, [0.0, 0.2, 0.0]);
+        assert_eq!(assets.slider_track, Some([0.0, 0.0, 0.2]));
+        assert_eq!(assets.ball_tint, Some([1.0, 0.0, 1.0]));
+
+        assets.paint(&Colors::default());
+
+        assert_eq!(assets.combo_colors.len(), 4);
+        assert_eq!(assets.slider_border, WHITE);
+        assert_eq!(assets.slider_track, None);
+        assert_eq!(assets.ball_tint, Some(WHITE));
     }
 }

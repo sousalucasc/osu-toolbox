@@ -14,6 +14,7 @@ use gpui_kit::*;
 use image::Frame;
 
 use super::{clipped, icon};
+use crate::osu::skin::color::Colors;
 use crate::platform::HiddenPointer;
 use crate::preview::assets::{Assets, Options, Sources};
 use crate::preview::game::{Game, Sound, Who};
@@ -26,6 +27,8 @@ const BACKGROUND: raster::Color = [0.05, 0.05, 0.06];
 pub struct SkinPreview {
     sources: Option<Sources>,
     assets: Option<Arc<Assets>>,
+    /// The colors of the mix, which change without the images.
+    colors: Colors,
     sounds: Option<Arc<SoundBank>>,
     /// Replacing the task forgets the skin that was being loaded.
     loading: Option<Task<()>>,
@@ -63,6 +66,7 @@ impl SkinPreview {
         Self {
             sources: None,
             assets: None,
+            colors: Colors::default(),
             sounds: None,
             loading: None,
             try_sound: false,
@@ -110,6 +114,7 @@ impl SkinPreview {
                 .await;
             this.update(cx, |this, cx| {
                 this.assets = Some(Arc::new(assets));
+                this.paint();
                 this.sounds = Some(Arc::new(sounds));
                 if std::mem::take(&mut this.try_sound) {
                     this.play(Sample::HIT);
@@ -118,6 +123,26 @@ impl SkinPreview {
             })
             .ok();
         }));
+    }
+
+    /// Changes the colors of what is playing.
+    pub fn set_colors(&mut self, colors: &Colors, cx: &mut Context<Self>) {
+        if self.colors != *colors {
+            self.colors = colors.clone();
+            self.paint();
+            cx.notify();
+        }
+    }
+
+    fn paint(&mut self) {
+        if let Some(assets) = &mut self.assets {
+            Arc::make_mut(assets).paint(&self.colors);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn assets(&self) -> Option<&Assets> {
+        self.assets.as_deref()
     }
 
     /// Plays the main hitsound of the next skin when it is ready.

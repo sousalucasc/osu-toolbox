@@ -1,5 +1,5 @@
 //! The HSL tab: the square and its hue bar to pick from, then H, S and L, and
-//! the color as hex and RGB.
+//! the color as RGB and hex.
 
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
@@ -16,10 +16,10 @@ impl ColorPicker {
             .child(self.render_square(cx))
             .child(self.render_hue_strip(cx))
             .children(Channel::HSL.map(|channel| self.render_bar_row(channel, cx)))
-            .child(self.render_hex_and_rgb(cx))
+            .child(self.render_rgb_and_hex(cx))
     }
 
-    fn render_hex_and_rgb(&self, cx: &mut Context<Self>) -> Div {
+    fn render_rgb_and_hex(&self, cx: &mut Context<Self>) -> Div {
         let rgb = Channel::RGB.map(|channel| {
             h_flex()
                 .flex_1()
@@ -30,7 +30,7 @@ impl ColorPicker {
         });
         v_flex()
             .gap_1()
-            .child(self.render_text_field(Field::Hex))
             .child(h_flex().gap_2().children(rgb))
+            .child(self.render_text_field(Field::Hex))
     }
 }

@@ -1510,9 +1510,37 @@ mod tests {
             result_colors(&view, cx).get(Color::MenuGlow),
             Some([1, 2, 3])
         );
-        click("back-MenuGlow", cx);
+        assert!(
+            cx.debug_bounds("back-MenuGlow").is_none(),
+            "reset is in the picker"
+        );
+        open(&view, glow, cx);
+        click("picker-reset", cx);
         assert_eq!(result_colors(&view, cx), Colors::read(RED));
-        assert!(cx.debug_bounds("back-MenuGlow").is_none());
+        assert!(cx.debug_bounds("picker-reset").is_none());
+    }
+
+    #[gpui_kit::test]
+    fn one_combo_color_goes_back_to_base_from_its_picker(cx: &mut TestAppContext) {
+        let osu = FakeOsu::new("skin-one-combo");
+        let (view, cx) = two_colored(&osu, cx);
+        let first = Swatch::Combo(0);
+        open(&view, first, cx);
+        assert!(
+            cx.debug_bounds("picker-reset").is_none(),
+            "nothing to reset yet"
+        );
+
+        choose(&view, first, 0x010203, cx);
+        open(&view, first, cx);
+        click("picker-reset", cx);
+
+        assert_eq!(result_colors(&view, cx), Colors::read(RED));
+    }
+
+    fn open(view: &Entity<SkinsView>, swatch: Swatch, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| view.update(cx, |view, cx| view.open_picker(swatch, window, cx)));
+        cx.run_until_parked();
     }
 
     #[gpui_kit::test]

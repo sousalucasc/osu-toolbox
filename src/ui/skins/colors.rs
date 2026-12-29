@@ -167,8 +167,23 @@ impl RenderOnce for SwatchSquare {
     }
 }
 
-/// The picker under the name of its swatch and a button to close it.
-fn picker_with_header(swatch: Swatch, view: Entity<SkinsView>, picker: Entity<ColorPicker>) -> Div {
+/// The picker under the name of its swatch, with buttons to put the color
+/// back to the base's (when it was changed) and to close it.
+fn picker_with_header(
+    swatch: Swatch,
+    is_changed: bool,
+    view: Entity<SkinsView>,
+    picker: Entity<ColorPicker>,
+) -> Div {
+    let reset_view = view.clone();
+    let reset = is_changed.then(|| {
+        back_button("picker-reset")
+            .debug_selector(|| "picker-reset".into())
+            .xsmall()
+            .on_click(move |_, _, cx| {
+                reset_view.update(cx, |this, cx| this.reset_swatch(swatch, cx))
+            })
+    });
     let close = Button::new("picker-close")
         .debug_selector(|| "picker-close".into())
         .ghost()
@@ -183,7 +198,7 @@ fn picker_with_header(swatch: Swatch, view: Entity<SkinsView>, picker: Entity<Co
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(swatch.label()),
         )
-        .child(close);
+        .child(h_flex().gap_1().children(reset).child(close));
     v_flex()
         .debug_selector(|| "picker-popover".into())
         .gap_2()
@@ -332,6 +347,41 @@ impl SkinsView {
         }
     }
 
+    /// Whether this swatch shows another color than the base would give it.
+    fn is_swatch_changed(&self, swatch: Swatch) -> bool {
+        let mix = self.mix.colors_before_choices();
+        match swatch {
+            Swatch::Single(color) => self.mix.color_choices().is_changed(color, mix),
+            Swatch::Combo(place) => {
+                let base = mix.combo_shown().get(place);
+                let shown = self.mix.colors().combo_shown().get(place);
+                base != shown
+            }
+        }
+    }
+
+    /// Puts one swatch back to the base's color. A combo color the base
+    /// doesn't have stays as it is: removing it is the right-click's job.
+    fn reset_swatch(&mut self, swatch: Swatch, cx: &mut Context<Self>) {
+        match swatch {
+            Swatch::Single(color) => {
+                self.mix.edit_colors(|chosen| chosen.use_from_mix(color));
+                self.colors_edited(cx);
+            }
+            Swatch::Combo(place) => {
+                let base = self
+                    .mix
+                    .colors_before_choices()
+                    .combo_shown()
+                    .get(place)
+                    .copied();
+                if let Some(base) = base {
+                    self.set_color(swatch, base, cx);
+                }
+            }
+        }
+    }
+
     pub(super) fn render_all_colors_back(&self, cx: &mut Context<Self>) -> Option<Button> {
         let button = || {
             back_button("undo").on_click(cx.listener(|this, _, _, cx| {
@@ -426,6 +476,7 @@ impl SkinsView {
         let view = cx.entity();
         let close_view = view.clone();
         let picker = self.swatches.picker.clone();
+        let is_changed = self.is_swatch_changed(swatch);
         let square = SwatchSquare {
             index: swatch.index(),
             color: swatch.value_in(self.mix.colors()),
@@ -446,7 +497,9 @@ impl SkinsView {
             })
             .trigger(square)
             .p_4()
-            .content(move |_, _, _| picker_with_header(swatch, close_view.clone(), picker.clone()));
+            .content(move |_, _, _| {
+                picker_with_header(swatch, is_changed, close_view.clone(), picker.clone())
+            });
         div()
             .debug_selector(move || swatch.selector())
             .flex_shrink_0()
@@ -467,20 +520,11 @@ impl SkinsView {
     ) -> AnyElement {
         let changed = self.mix.color_choices().is_changed(color, mix);
         let is_default = result.get(color).is_none();
-        let back = changed.then(|| {
-            back_button(("back-color", color as usize))
-                .debug_selector(move || format!("back-{}", color.key()))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.mix.edit_colors(|chosen| chosen.use_from_mix(color));
-                    this.colors_edited(cx);
-                }))
-        });
+        // Its way back to base is in its picker, next to the close button.
         row_header(single_label(color), changed, is_default, cx)
             .flex_shrink_0()
             .pl(px(40.))
             .pr_3()
-            // Before the swatch, so the swatches stay in one column.
-            .children(back)
             .child(self.render_swatch(Swatch::Single(color), is_default, cx))
             .into_any_element()
     }

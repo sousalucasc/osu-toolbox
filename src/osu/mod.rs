@@ -11,6 +11,7 @@ pub mod live;
 pub mod made_difficulty;
 pub mod made_songs;
 pub mod osu_db;
+pub mod process;
 mod reader;
 pub mod remix;
 pub mod scores_db;

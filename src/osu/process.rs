@@ -53,6 +53,11 @@ fn osu_pids_by_memory(processes: Vec<Candidate>) -> Vec<u32> {
 
 #[cfg(test)]
 mod tests {
+    use std::io;
+    use std::path::Path;
+    use std::process::{Child, Command};
+    use std::time::Duration;
+
     use super::*;
 
     fn candidate(pid: u32, name: &str, memory: u64) -> Candidate {
@@ -78,6 +83,49 @@ mod tests {
     fn only_osu_itself_counts() {
         assert!(osu_pids_by_memory(vec![candidate(1, "osu", 10)]).is_empty());
         assert!(osu_pids_by_memory(Vec::new()).is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    const SLEEP_EXE: &str = "/bin/sleep";
+    #[cfg(target_os = "linux")]
+    const SLEEP_ARGS: [&str; 1] = ["30"];
+    #[cfg(windows)]
+    const SLEEP_EXE: &str = r"C:\Windows\System32\PING.EXE";
+    #[cfg(windows)]
+    const SLEEP_ARGS: [&str; 3] = ["-n", "30", "127.0.0.1"];
+
+    /// How often to start a program again when it is "busy": the file was
+    /// just written, and another thread forking at that moment can hold a
+    /// copy of the open file for a short while.
+    const SPAWN_ATTEMPTS: u32 = 20;
+
+    fn spawn_retrying_when_busy(command: &mut Command) -> Child {
+        for _ in 1..SPAWN_ATTEMPTS {
+            match command.spawn() {
+                Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                other => return other.unwrap(),
+            }
+        }
+        command.spawn().unwrap()
+    }
+
+    /// A copy of a long-running program under the name `osu!.exe`.
+    fn spawn_fake_osu(directory: &Path) -> Child {
+        let fake_osu = directory.join(OSU_EXE);
+        std::fs::copy(SLEEP_EXE, &fake_osu).unwrap();
+        spawn_retrying_when_busy(Command::new(&fake_osu).args(SLEEP_ARGS))
+    }
+
+    #[test]
+    fn a_program_named_osu_is_found_while_it_runs() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut fake_osu = spawn_fake_osu(directory.path());
+        let found = osu_processes().contains(&fake_osu.id());
+        fake_osu.kill().unwrap();
+        fake_osu.wait().unwrap();
+        assert!(found);
     }
 
     #[cfg(target_os = "linux")]

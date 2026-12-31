@@ -73,7 +73,8 @@ const MAX_LOOKS_WITHOUT_BEATMAP: u32 = 20;
 pub struct OsuMemory<M: ProcessMemory = LiveMemory> {
     open: Box<dyn Fn(u32) -> io::Result<M> + Send>,
     osu: Option<Osu<M>>,
-    /// Looks at song select in a row that found no usable beatmap.
+    /// How many looks at song select in a row gave no usable beatmap. Failed
+    /// reads are left out, because the crate counts those itself.
     looks_without_beatmap: u32,
 }
 
@@ -101,7 +102,7 @@ impl<M: ProcessMemory> OsuMemory<M> {
     /// Song select with what the crate read. None when there was no usable
     /// beatmap for too long.
     fn song_select_with(&mut self, beatmap: Option<Beatmap>) -> Option<Screen> {
-        let picked = beatmap.and_then(picked_inside_songs);
+        let picked = beatmap.and_then(picked_if_usable);
         if picked.is_some() {
             self.looks_without_beatmap = 0;
             return Some(Screen::SongSelect(picked));
@@ -154,9 +155,10 @@ fn is_missing_a_needed_signature<M: ProcessMemory>(osu: &Osu<M>) -> bool {
         .any(|missing| NEEDED_SIGNATURES.contains(missing))
 }
 
-/// The beatmap, if it can only lead to a file inside the Songs folder. The app
-/// opens these paths, and the crate gives back whatever osu!'s memory says.
-fn picked_inside_songs(beatmap: Beatmap) -> Option<Picked> {
+/// The beatmap, if its hash is a real one and its paths can only lead to a
+/// `.osu` file inside the Songs folder. The app opens these paths, and the
+/// crate gives back whatever osu!'s memory says.
+fn picked_if_usable(beatmap: Beatmap) -> Option<Picked> {
     let picked = Picked {
         md5: beatmap.md5,
         folder: beatmap.folder.trim().to_owned(),
@@ -571,9 +573,22 @@ mod tests {
         let mut reader = osu.reader();
         assert_eq!(reader.attach(1), Attach::Unavailable);
         osu.put_screen_code();
-        assert_eq!(reader.attach(1), Attach::Unavailable);
         osu.put_beatmap_code();
         assert_eq!(reader.attach(1), Attach::Ready);
+    }
+
+    #[test]
+    fn an_osu_without_its_beatmap_code_is_unavailable() {
+        let osu = FakeOsu::empty();
+        osu.put_screen_code();
+        assert_eq!(osu.reader().attach(1), Attach::Unavailable);
+    }
+
+    #[test]
+    fn an_osu_without_its_screen_code_is_unavailable() {
+        let osu = FakeOsu::empty();
+        osu.put_beatmap_code();
+        assert_eq!(osu.reader().attach(1), Attach::Unavailable);
     }
 
     #[test]
@@ -596,6 +611,18 @@ mod tests {
     }
 
     #[test]
+    fn a_beatmap_that_cannot_be_read_is_waited_for() {
+        let osu = FakeOsu::in_song_select();
+        let mut reader = osu.attached_reader();
+        osu.put_u32(BEATMAP_POINTER, 0);
+        for _ in 0..=MAX_LOOKS_WITHOUT_BEATMAP {
+            assert_eq!(reader.screen(), Some(Screen::SongSelect(None)));
+        }
+        osu.put_u32(BEATMAP_POINTER, MAP as u32);
+        assert!(matches!(reader.screen(), Some(Screen::SongSelect(Some(_)))));
+    }
+
+    #[test]
     fn leaving_song_select_forgets_the_looks_without_a_beatmap() {
         let osu = FakeOsu::in_song_select();
         osu.put_u32(MAP_MD5, 0);
@@ -610,7 +637,7 @@ mod tests {
     }
 
     #[test]
-    fn a_beatmap_that_could_lead_outside_songs_is_refused() {
+    fn a_beatmap_with_strange_paths_or_hash_is_refused() {
         let strange = [
             ("a folder that climbs out", HASH, "..", FILE),
             ("a drive path", HASH, r"C:\Windows", FILE),
@@ -630,7 +657,7 @@ mod tests {
                 folder: folder.into(),
                 file: file.into(),
             };
-            assert_eq!(picked_inside_songs(beatmap), None, "accepted {what}");
+            assert_eq!(picked_if_usable(beatmap), None, "accepted {what}");
         }
     }
 

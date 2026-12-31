@@ -130,7 +130,7 @@ Yeah, down to 640x480. The side panels go behind a switch instead of getting squ
 
 ## Building
 
-You need [Rust](https://rustup.rs). On Windows, also the C++ build tools from Visual Studio. On Linux, the development packages for ALSA, xkbcommon, Wayland, XCB and fontconfig (on Debian and Ubuntu: `libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev pkg-config`).
+You need [Rust](https://rustup.rs) 1.101 or newer (`rustup update` gets it). On Windows, also the C++ build tools from Visual Studio. On Linux, the development packages for ALSA, xkbcommon, Wayland, XCB and fontconfig (on Debian and Ubuntu: `libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev pkg-config`).
 
 ```sh
 git clone https://github.com/sousalucasc/osu-toolbox

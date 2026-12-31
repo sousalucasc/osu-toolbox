@@ -9,8 +9,8 @@ pub struct Pipelines {
     pub sprites: wgpu::RenderPipeline,
     pub shapes: wgpu::RenderPipeline,
     pub capsules: wgpu::RenderPipeline,
-    /// Cuts the corners off a finished picture.
-    pub corners: wgpu::RenderPipeline,
+    /// Cuts the corners off a finished picture, where GPUI doesn't.
+    pub corners: Option<wgpu::RenderPipeline>,
     /// The size of the picture.
     pub target_layout: wgpu::BindGroupLayout,
     pub image_layout: wgpu::BindGroupLayout,
@@ -19,7 +19,7 @@ pub struct Pipelines {
 }
 
 impl Pipelines {
-    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, cuts_corners: bool) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("skin preview"),
             source: wgpu::ShaderSource::Wgsl(include_str!("preview.wgsl").into()),
@@ -59,12 +59,14 @@ impl Pipelines {
             blended(format),
         );
         let capsules = builder.pipeline(("capsule_vertex", "capsule_fragment"), 2, &[], deepest());
-        let corners = builder.pipeline(
-            ("corner_vertex", "corner_fragment"),
-            0,
-            &[Some(&target_layout)],
-            kept(format),
-        );
+        let corners = cuts_corners.then(|| {
+            builder.pipeline(
+                ("corner_vertex", "corner_fragment"),
+                0,
+                &[Some(&target_layout)],
+                kept_by_alpha(format),
+            )
+        });
         Self {
             sprites,
             shapes,
@@ -93,8 +95,8 @@ fn blended(format: wgpu::TextureFormat) -> wgpu::ColorTargetState {
     }
 }
 
-/// Keeps what is there as far as the alpha drawn over it says.
-fn kept(format: wgpu::TextureFormat) -> wgpu::ColorTargetState {
+/// Multiplies the picture by the alpha drawn over it.
+fn kept_by_alpha(format: wgpu::TextureFormat) -> wgpu::ColorTargetState {
     let by_alpha = wgpu::BlendComponent {
         src_factor: wgpu::BlendFactor::Zero,
         dst_factor: wgpu::BlendFactor::SrcAlpha,

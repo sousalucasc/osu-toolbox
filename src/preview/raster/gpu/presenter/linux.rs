@@ -7,26 +7,30 @@ use gpui_kit::{size, Bounds, CompositionSurfaceId, DevicePixels, Pixels, Window}
 use gpui_renderer_wgpu::{wgpu, wgpu_context, WgpuContext, WgpuDynamicTexture};
 
 use super::pipelines::Pipelines;
-use super::SetUp;
+use super::GpuSetup;
 
 /// GPUI cuts what it paints to the rounded box around it.
-pub const CUTS_CORNERS: bool = false;
+const CUTS_CORNERS: bool = false;
 
-pub struct Screen {
+pub struct Presenter {
     context: WgpuContext,
     target: Option<((usize, usize), WgpuDynamicTexture)>,
 }
 
-impl Screen {
+impl Presenter {
     /// Fails where GPUI does not draw with wgpu, such as in tests, and while
     /// its GPU is gone.
-    pub fn open(_: &Window) -> SetUp<(Self, Pipelines)> {
+    pub fn open(_: &Window) -> GpuSetup<(Self, Pipelines)> {
         let Some(context) = wgpu_context().filter(|context| !context.device_lost()) else {
-            return SetUp::Failed;
+            return GpuSetup::Unavailable;
         };
-        let pipelines = Pipelines::new(&context.device, context.color_texture_format());
+        let pipelines = Pipelines::new(
+            &context.device,
+            context.color_texture_format(),
+            CUTS_CORNERS,
+        );
         let target = None;
-        SetUp::Done((Self { context, target }, pipelines))
+        GpuSetup::Ready((Self { context, target }, pipelines))
     }
 
     pub fn device(&self) -> &wgpu::Device {
@@ -48,7 +52,7 @@ impl Screen {
 
     /// Shows what `draw` draws. Outside of GPUI's own drawing, this presents
     /// the new picture without redrawing the window.
-    pub fn show(
+    pub fn draw(
         &mut self,
         window: &mut Window,
         wanted: (usize, usize),
@@ -81,12 +85,12 @@ impl Screen {
     }
 
     /// Whatever is painted after the picture is over it.
-    pub fn above(&self) -> Option<CompositionSurfaceId> {
+    pub fn overlay_layer(&self) -> Option<CompositionSurfaceId> {
         None
     }
 
     /// The picture is one of GPUI's own images, gone when it isn't painted.
     pub fn hide(&self) {}
 
-    pub fn close(&mut self, _: &Window) {}
+    pub fn remove_from_window(&mut self, _: &Window) {}
 }

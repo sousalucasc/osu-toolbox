@@ -115,8 +115,12 @@ fn corner_vertex(@builtin(vertex_index) vertex: u32) -> CornerOut {
 @fragment
 fn corner_fragment(in: CornerOut) -> @location(0) vec4f {
     let middle = in.size / 2.0;
-    let into_corner = max(abs(in.position.xy - middle) - middle + in.radius, vec2f(0.0));
-    let outside = length(into_corner) - in.radius;
+    let into_corner = abs(in.position.xy - middle) - middle + in.radius;
+    // The second line is for the pixels in no corner, or a radius of 0 would
+    // make the whole picture see-through.
+    let outside = length(max(into_corner, vec2f(0.0)))
+        + min(max(into_corner.x, into_corner.y), 0.0)
+        - in.radius;
     return vec4f(0.0, 0.0, 0.0, clamp(0.5 - outside, 0.0, 1.0));
 }
 

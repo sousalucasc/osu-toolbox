@@ -171,7 +171,7 @@ pub(super) fn area_around(points: &[Point], radius: f32) -> Option<Area> {
 }
 
 impl Body {
-    /// The shown part's points, in pixels. Only the GPU painter asks.
+    /// The shown part's points, in pixels.
     pub(super) fn shown_pixels(&self) -> Vec<Point> {
         self.pixels_between(self.from, self.to)
     }
@@ -181,7 +181,7 @@ impl Body {
         part.into_iter().map(|p| self.pixel(p)).collect()
     }
 
-    /// The box of the whole body, however much of it is shown. Only the GPU painter asks.
+    /// The box of the whole body, however much of it is shown.
     pub(super) fn whole_area(&self) -> Option<Area> {
         let points: Vec<Point> = self.path.points.iter().map(|p| self.pixel(*p)).collect();
         area_around(&points, self.radius)

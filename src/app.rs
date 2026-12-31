@@ -810,8 +810,7 @@ impl Render for Toolbox {
                             .child(content),
                     ),
             )
-            // Deferred, to be over the skin preview, which can have a layer of
-            // the window of its own.
+            // Deferred, or the skin preview's own layer would cover it on Windows.
             .children(notice.map(deferred))
             .child(unseen(
                 LiveRegion::new("announce-error", error_said).assertive(),

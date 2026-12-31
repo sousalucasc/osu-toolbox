@@ -119,7 +119,7 @@ pub struct SkinPreview {
     map_picker_subscription: Option<Subscription>,
 
     /// Draws instead of the CPU painter where it can.
-    gpu: gpu::Gpu,
+    gpu: gpu::GpuPreview,
     drawing: bool,
     shown: Option<Arc<RenderImage>>,
     /// The picture before, which may still be on screen.
@@ -815,7 +815,7 @@ impl SkinPreview {
         }
     }
 
-    fn render_picture(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_picture(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         // As tall as the window has room for, at most.
         let tallest = window.viewport_size().height - px(HEIGHT_AROUND_PICTURE);
         let view = cx.entity();
@@ -879,7 +879,7 @@ impl SkinPreview {
                 .size_full(),
             )
             .child(on_layer(
-                self.gpu.above(),
+                self.gpu.layer_for_controls(),
                 self.render_stage_overlay(window, cx),
             ))
     }

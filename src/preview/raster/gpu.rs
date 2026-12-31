@@ -1,14 +1,16 @@
 //! The same picture as [`super::render`], drawn on the GPU into a texture
-//! that [`screen`] shows in the window, in the way of each system.
+//! that [`presenter`] shows in the window, in the way of each system.
 //!
 //! Colors are blended as stored (not in linear light), like the CPU painter.
 
 mod batch;
 mod bodies;
 mod pipelines;
-#[cfg_attr(target_os = "linux", path = "gpu/screen/linux.rs")]
-#[cfg_attr(windows, path = "gpu/screen/windows.rs")]
-mod screen;
+#[cfg_attr(target_os = "linux", path = "gpu/presenter/linux.rs")]
+#[cfg_attr(windows, path = "gpu/presenter/windows.rs")]
+mod presenter;
+#[cfg(test)]
+mod test_gpu;
 mod textures;
 
 use std::error::Error;
@@ -25,25 +27,24 @@ use gpui_renderer_wgpu::wgpu;
 use self::batch::{Batch, Call, MAX_SHAPES};
 use self::bodies::BodyTextures;
 use self::pipelines::Pipelines;
-use self::screen::Screen;
+use self::presenter::Presenter;
 use self::textures::Uploads;
 use super::{BodyPath, Color, DepthColors, Draw, Texture, DEPTH_STEPS};
 
 /// Room for the sprites of a usual picture; a fuller one gets a larger buffer.
 const FIRST_INSTANCE_BYTES: u64 = 1 << 14;
 
-/// What came of setting up the GPU.
-pub enum SetUp<T> {
-    Done(T),
+pub enum GpuSetup<T> {
+    Ready(T),
     /// It is being opened. To be asked again at the next picture.
     // Linux borrows the GPU that GPUI already opened, so it never waits.
     #[cfg_attr(target_os = "linux", allow(dead_code))]
-    NotYet,
-    Failed,
+    Opening,
+    Unavailable,
 }
 
 pub struct Painter {
-    screen: Screen,
+    presenter: Presenter,
     pipelines: Pipelines,
     target_size: wgpu::Buffer,
     target_bind: wgpu::BindGroup,
@@ -62,13 +63,13 @@ pub struct Painter {
 impl Painter {
     /// Fails where the picture can't be shown in the window, such as in tests,
     /// and while the GPU is gone.
-    pub fn new(window: &Window) -> SetUp<Self> {
-        let (screen, pipelines) = match Screen::open(window) {
-            SetUp::Done(opened) => opened,
-            SetUp::NotYet => return SetUp::NotYet,
-            SetUp::Failed => return SetUp::Failed,
+    pub fn new(window: &Window) -> GpuSetup<Self> {
+        let (presenter, pipelines) = match Presenter::open(window) {
+            GpuSetup::Ready(opened) => opened,
+            GpuSetup::Opening => return GpuSetup::Opening,
+            GpuSetup::Unavailable => return GpuSetup::Unavailable,
         };
-        let device = screen.device();
+        let device = presenter.device();
         let target_size = new_buffer(device, 16, wgpu::BufferUsages::UNIFORM);
         let target_bind = textures::bind(
             device,
@@ -83,7 +84,7 @@ impl Painter {
         );
         let colors_bind = textures::bind_texture(device, &pipelines.colors_layout, &colors);
         let instances = new_buffer(device, FIRST_INSTANCE_BYTES, wgpu::BufferUsages::VERTEX);
-        SetUp::Done(Self {
+        GpuSetup::Ready(Self {
             pipelines,
             target_size,
             target_bind,
@@ -94,37 +95,38 @@ impl Painter {
             scratch: Vec::new(),
             images: Uploads::new(),
             bodies: BodyTextures::new(),
-            screen,
+            presenter,
         })
     }
 
     /// Whether the GPU went away, and with it everything here.
     pub fn is_lost(&self) -> bool {
-        self.screen.is_lost()
+        self.presenter.is_lost()
     }
 
     /// The size of the picture drawn last.
     pub fn size(&self) -> Option<(usize, usize)> {
-        self.screen.size()
+        self.presenter.size()
     }
 
     /// The layer of the window that is over the picture. `None` where the
     /// picture is painted like anything else.
-    pub fn above(&self) -> Option<CompositionSurfaceId> {
-        self.screen.above()
+    pub fn overlay_layer(&self) -> Option<CompositionSurfaceId> {
+        self.presenter.overlay_layer()
     }
 
     /// Takes the picture off the window at once, until the next one.
     pub fn hide(&self) {
-        self.screen.hide();
+        self.presenter.hide();
     }
 
     /// Lets go of what the window keeps for the picture, until the next one.
-    pub fn leave(&mut self, window: &Window) {
-        self.screen.close(window);
+    /// Dropping the painter can't do this: it takes the window.
+    pub fn remove_from_window(&mut self, window: &Window) {
+        self.presenter.remove_from_window(window);
     }
 
-    /// Draws the picture that [`Self::paint`] puts in its place. Outside of
+    /// Draws the picture that [`Self::place`] puts in its place. Outside of
     /// GPUI's own drawing, this shows it without redrawing the window.
     /// `corner` is the radius of its corners, where GPUI can't round them.
     pub fn render(
@@ -137,7 +139,10 @@ impl Painter {
     ) -> Result<(), Box<dyn Error>> {
         let batch = Batch::new(draws);
         let redraws = self.upload(size, corner, &batch);
-        let (device, queue) = (self.screen.device().clone(), self.screen.queue().clone());
+        let (device, queue) = (
+            self.presenter.device().clone(),
+            self.presenter.queue().clone(),
+        );
         let picture = Picture {
             pipelines: &self.pipelines,
             target_bind: &self.target_bind,
@@ -146,7 +151,7 @@ impl Painter {
             images: &self.images,
             bodies: &self.bodies,
         };
-        self.screen.show(window, size, |view| {
+        self.presenter.draw(window, size, |view| {
             let mut encoder = device.create_command_encoder(&Default::default());
             picture.encode(&mut encoder, view, background, &batch.calls, &redraws);
             queue.submit([encoder.finish()]);
@@ -154,12 +159,12 @@ impl Painter {
     }
 
     /// Puts the picture on screen. To be called while GPUI paints.
-    pub fn paint(
+    pub fn place(
         &mut self,
         window: &mut Window,
         bounds: Bounds<Pixels>,
     ) -> Result<(), Box<dyn Error>> {
-        self.screen.place(window, bounds)
+        self.presenter.place(window, bounds)
     }
 
     /// Sends the GPU what the calls of this picture read. Returns the bodies
@@ -171,7 +176,10 @@ impl Painter {
         batch: &Batch<'a>,
     ) -> Vec<(&'a Arc<BodyPath>, Range<u32>)> {
         // Handles, so that the painter's own methods can be called below.
-        let (device, queue) = (self.screen.device().clone(), self.screen.queue().clone());
+        let (device, queue) = (
+            self.presenter.device().clone(),
+            self.presenter.queue().clone(),
+        );
         let (device, queue) = (&device, &queue);
         let target_size = [width as f32, height as f32, corner, 0.0];
         let target_size = bytes(&mut self.scratch, &target_size);
@@ -221,7 +229,7 @@ impl Painter {
         }
         let data = bytes(&mut self.scratch, colors.as_flattened());
         let size = (DEPTH_STEPS as u32, 1);
-        textures::write(self.screen.queue(), &self.colors, (0, row), size, data);
+        textures::write(self.presenter.queue(), &self.colors, (0, row), size, data);
         *written = Some(*colors);
     }
 }
@@ -261,11 +269,7 @@ impl Picture<'_> {
         for call in calls {
             self.draw_call(&mut pass, call);
         }
-        if screen::CUTS_CORNERS {
-            pass.set_pipeline(&self.pipelines.corners);
-            pass.set_bind_group(0, self.target_bind, &[]);
-            pass.draw(0..6, 0..1);
-        }
+        cut_corners(&mut pass, self.pipelines, self.target_bind);
     }
 
     fn draw_call(&self, pass: &mut wgpu::RenderPass, call: &Call) {
@@ -290,6 +294,15 @@ impl Picture<'_> {
                 pass.draw(0..6, *instance..*instance + 1);
             }
         }
+    }
+}
+
+/// Where GPUI cuts them itself, there is no pipeline for it.
+fn cut_corners(pass: &mut wgpu::RenderPass, pipelines: &Pipelines, target_bind: &wgpu::BindGroup) {
+    if let Some(corners) = &pipelines.corners {
+        pass.set_pipeline(corners);
+        pass.set_bind_group(0, target_bind, &[]);
+        pass.draw(0..6, 0..1);
     }
 }
 
@@ -323,4 +336,53 @@ fn bytes<'a>(scratch: &'a mut Vec<u8>, floats: &[f32]) -> &'a [u8] {
         *out = float.to_ne_bytes();
     }
     scratch
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SIDE: usize = 32;
+
+    /// How opaque each pixel of a full square is once its corners are cut.
+    fn cut_square(corner: f32) -> Vec<u8> {
+        let (device, queue) = test_gpu::open();
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let pipelines = Pipelines::new(&device, format, true);
+        let target_size = new_buffer(&device, 16, wgpu::BufferUsages::UNIFORM);
+        let side = SIDE as f32;
+        let mut scratch = Vec::new();
+        let floats = bytes(&mut scratch, &[side, side, corner, 0.0]);
+        queue.write_buffer(&target_size, 0, floats);
+        let resource = target_size.as_entire_binding();
+        let bind = textures::bind(&device, &pipelines.target_layout, resource);
+        let size = (SIDE, SIDE);
+        let pixels = test_gpu::pixels_of((&device, &queue), format, size, |encoder, view| {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(clear_to(view, [1.0; 3]))],
+                ..Default::default()
+            });
+            cut_corners(&mut pass, &pipelines, &bind);
+        });
+        pixels.chunks(4).map(|pixel| pixel[3]).collect()
+    }
+
+    /// `cargo test corners -- --ignored`
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn only_the_corners_are_cut() {
+        let alpha = cut_square(8.0);
+        let last = SIDE - 1;
+        for corner in [0, last, last * SIDE, last * SIDE + last] {
+            assert_eq!(alpha[corner], 0);
+        }
+        let (middle, top_edge) = (SIDE / 2 * SIDE + SIDE / 2, SIDE / 2);
+        assert_eq!((alpha[middle], alpha[top_edge]), (255, 255));
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn corners_of_no_radius_cut_nothing() {
+        assert!(cut_square(0.0).iter().all(|alpha| *alpha == 255));
+    }
 }

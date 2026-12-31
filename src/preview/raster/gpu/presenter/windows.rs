@@ -19,17 +19,17 @@ use windows::Win32::Graphics::DirectComposition::IDCompositionVisual;
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
 
 use super::pipelines::Pipelines;
-use super::SetUp;
+use super::GpuSetup;
 
 /// The layer is a rectangle of its own that GPUI doesn't cut.
-pub const CUTS_CORNERS: bool = true;
+const CUTS_CORNERS: bool = true;
 
 /// What Windows always takes from a layer.
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 
 /// The GPU, shared by every preview of the process.
 #[derive(Clone)]
-struct Gpu {
+struct SharedGpu {
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
     device: wgpu::Device,
@@ -40,35 +40,42 @@ struct Gpu {
 }
 
 /// Opening the GPU takes long enough to be felt, so it is done on a thread.
-enum Opening {
+enum SharedGpuState {
     NotAsked,
-    Going,
-    Done(Option<Gpu>),
+    Opening,
+    Opened(SharedGpu),
+    Unavailable,
 }
 
-static GPU: Mutex<Opening> = Mutex::new(Opening::NotAsked);
+static SHARED_GPU: Mutex<SharedGpuState> = Mutex::new(SharedGpuState::NotAsked);
 
 /// The GPU, once it is open. A lost one is opened again.
-fn gpu() -> SetUp<Gpu> {
-    let mut opening = GPU.lock().unwrap_or_else(PoisonError::into_inner);
-    match &*opening {
-        Opening::Done(Some(gpu)) if !gpu.is_lost() => return SetUp::Done(gpu.clone()),
-        Opening::Done(None) => return SetUp::Failed,
-        Opening::Going => return SetUp::NotYet,
-        Opening::NotAsked | Opening::Done(Some(_)) => {}
+fn shared_gpu_or_start_opening() -> GpuSetup<SharedGpu> {
+    let mut state = SHARED_GPU.lock().unwrap_or_else(PoisonError::into_inner);
+    match &*state {
+        SharedGpuState::Opened(gpu) if !gpu.is_lost() => return GpuSetup::Ready(gpu.clone()),
+        SharedGpuState::Unavailable => return GpuSetup::Unavailable,
+        SharedGpuState::Opening => return GpuSetup::Opening,
+        SharedGpuState::NotAsked | SharedGpuState::Opened(_) => {}
     }
-    *opening = Opening::Going;
+    *state = SharedGpuState::Opening;
     std::thread::spawn(|| {
-        let gpu = std::panic::catch_unwind(Gpu::open).unwrap_or_else(|_| Err("it panicked".into()));
-        if let Err(error) = &gpu {
-            eprintln!("The skin preview stays on the CPU: {error}");
-        }
-        *GPU.lock().unwrap_or_else(PoisonError::into_inner) = Opening::Done(gpu.ok());
+        // A panic would leave it "opening" forever.
+        let gpu =
+            std::panic::catch_unwind(SharedGpu::open).unwrap_or_else(|_| Err("it panicked".into()));
+        let opened = match gpu {
+            Ok(gpu) => SharedGpuState::Opened(gpu),
+            Err(error) => {
+                eprintln!("The skin preview stays on the CPU: {error}");
+                SharedGpuState::Unavailable
+            }
+        };
+        *SHARED_GPU.lock().unwrap_or_else(PoisonError::into_inner) = opened;
     });
-    SetUp::NotYet
+    GpuSetup::Opening
 }
 
-impl Gpu {
+impl SharedGpu {
     fn open() -> Result<Self, Box<dyn Error>> {
         let mut options = wgpu::InstanceDescriptor::new_without_display_handle();
         options.backends = wgpu::Backends::DX12;
@@ -97,7 +104,12 @@ impl Gpu {
             eprintln!("The skin preview's GPU failed: {error}");
             on_error.store(true, Ordering::Relaxed);
         }));
-        let pipelines = Pipelines::new(&device, FORMAT);
+        let pipelines = Pipelines::new(&device, FORMAT, CUTS_CORNERS);
+        // wgpu tells the handlers above about a refused shader, not us. Handing
+        // out that GPU would have it opened again and again.
+        if lost.load(Ordering::Relaxed) {
+            return Err("it refused what the preview draws with".into());
+        }
         Ok(Self {
             instance,
             adapter,
@@ -124,7 +136,14 @@ fn choose_adapter(instance: &wgpu::Instance) -> Option<wgpu::Adapter> {
         let info = adapter.get_info();
         first == Some((info.vendor, info.device))
     });
-    (!adapters.is_empty()).then(|| adapters.swap_remove(same.unwrap_or(0)))
+    if adapters.is_empty() {
+        return None;
+    }
+    let same = same.unwrap_or_else(|| {
+        eprintln!("Could not tell which GPU draws the window, the skin preview uses the first one");
+        0
+    });
+    Some(adapters.swap_remove(same))
 }
 
 /// The maker and model of the first GPU Windows lists.
@@ -149,8 +168,8 @@ fn block_on<F: Future>(future: F) -> F::Output {
     }
 }
 
-pub struct Screen {
-    gpu: Gpu,
+pub struct Presenter {
+    gpu: SharedGpu,
     /// Only while the preview is in the window: with a layer, GPUI has to
     /// draw what goes over it apart.
     layer: Option<Layer>,
@@ -158,30 +177,30 @@ pub struct Screen {
 
 /// The picture's own layer of the window.
 struct Layer {
-    /// Before `place`, which it draws into.
+    /// Before `window_surface`, which it draws into.
     surface: wgpu::Surface<'static>,
-    place: WindowCompositionSurface,
+    window_surface: WindowCompositionSurface,
     /// GPUI's layer above this one.
-    above: CompositionSurfaceId,
+    overlay_layer: CompositionSurfaceId,
     size: Option<(usize, usize)>,
     /// GPUI replaced the layer after losing its own GPU.
     replaced: Arc<AtomicBool>,
 }
 
-impl Screen {
+impl Presenter {
     /// Fails where the window has no layers, such as in tests or without
     /// DirectComposition, and where there is no GPU.
-    pub fn open(window: &Window) -> SetUp<(Self, Pipelines)> {
+    pub fn open(window: &Window) -> GpuSetup<(Self, Pipelines)> {
         if window.enable_window_composition().is_err() {
-            return SetUp::Failed;
+            return GpuSetup::Unavailable;
         }
-        match gpu() {
-            SetUp::Done(gpu) => {
+        match shared_gpu_or_start_opening() {
+            GpuSetup::Ready(gpu) => {
                 let pipelines = gpu.pipelines.clone();
-                SetUp::Done((Self { gpu, layer: None }, pipelines))
+                GpuSetup::Ready((Self { gpu, layer: None }, pipelines))
             }
-            SetUp::NotYet => SetUp::NotYet,
-            SetUp::Failed => SetUp::Failed,
+            GpuSetup::Opening => GpuSetup::Opening,
+            GpuSetup::Unavailable => GpuSetup::Unavailable,
         }
     }
 
@@ -203,19 +222,19 @@ impl Screen {
     }
 
     /// GPUI's layer over the picture, for what has to be seen on top of it.
-    pub fn above(&self) -> Option<CompositionSurfaceId> {
-        self.layer.as_ref().map(|layer| layer.above)
+    pub fn overlay_layer(&self) -> Option<CompositionSurfaceId> {
+        self.layer.as_ref().map(|layer| layer.overlay_layer)
     }
 
     /// Shows what `draw` draws, without GPUI redrawing the window.
-    pub fn show(
+    pub fn draw(
         &mut self,
         window: &mut Window,
         wanted: (usize, usize),
         draw: impl FnOnce(&wgpu::TextureView),
     ) -> Result<(), Box<dyn Error>> {
         if self.layer.as_ref().is_some_and(Layer::is_replaced) {
-            self.close(window);
+            self.remove_from_window(window);
         }
         if self.layer.is_none() {
             self.layer = Some(Layer::new(&self.gpu, window)?);
@@ -240,7 +259,7 @@ impl Screen {
         draw(&texture.texture.create_view(&Default::default()));
         self.gpu.queue.present(texture);
         // Also what makes Windows take in a new layer.
-        layer.place.platform_surface()?.set_visible(true)?;
+        layer.window_surface.platform_surface()?.set_visible(true)?;
         Ok(())
     }
 
@@ -250,19 +269,14 @@ impl Screen {
         window: &mut Window,
         bounds: Bounds<Pixels>,
     ) -> Result<(), Box<dyn Error>> {
-        let Some((layer, (width, height))) = self.layer.as_ref().zip(self.size()) else {
+        let Some((layer, picture_size)) = self.layer.as_ref().zip(self.size()) else {
             return Ok(());
         };
-        let scale = window.scale_factor();
-        let pixels = |length: Pixels| DevicePixels((f32::from(length) * scale).round() as i32);
-        layer.place.platform_surface()?.set_bounds(Bounds {
-            origin: point(pixels(bounds.origin.x), pixels(bounds.origin.y)),
-            // A picture for the size before doesn't reach over its box.
-            size: size(
-                pixels(bounds.size.width).min(DevicePixels(width as i32)),
-                pixels(bounds.size.height).min(DevicePixels(height as i32)),
-            ),
-        })?;
+        let bounds = layer_bounds(bounds, window.scale_factor(), picture_size);
+        layer
+            .window_surface
+            .platform_surface()?
+            .set_bounds(bounds)?;
         Ok(())
     }
 
@@ -274,12 +288,12 @@ impl Screen {
     }
 
     /// Gives the layer back to the window, which draws as one again.
-    pub fn close(&mut self, window: &Window) {
+    pub fn remove_from_window(&mut self, window: &Window) {
         let Some(layer) = self.layer.take() else {
             return;
         };
         layer.hide();
-        let id = layer.place.id();
+        let id = layer.window_surface.id();
         drop(layer);
         let removed = window
             .enable_window_composition()
@@ -290,31 +304,50 @@ impl Screen {
     }
 }
 
-impl Drop for Screen {
+impl Drop for Presenter {
+    /// Only a safety net: giving the layer back takes the window, see
+    /// [`Self::remove_from_window`].
     fn drop(&mut self) {
         self.hide();
     }
 }
 
+/// Where the layer goes for a picture shown in `bounds`, in the window's pixels.
+fn layer_bounds(
+    bounds: Bounds<Pixels>,
+    scale: f32,
+    (width, height): (usize, usize),
+) -> Bounds<DevicePixels> {
+    let pixels = |length: Pixels| DevicePixels((f32::from(length) * scale).round() as i32);
+    Bounds {
+        origin: point(pixels(bounds.origin.x), pixels(bounds.origin.y)),
+        // A picture for the size before doesn't reach over its box.
+        size: size(
+            pixels(bounds.size.width).min(DevicePixels(width as i32)),
+            pixels(bounds.size.height).min(DevicePixels(height as i32)),
+        ),
+    }
+}
+
 impl Layer {
-    fn new(gpu: &Gpu, window: &Window) -> Result<Self, Box<dyn Error>> {
+    fn new(gpu: &SharedGpu, window: &Window) -> Result<Self, Box<dyn Error>> {
         let layers = window.enable_window_composition()?;
-        let place = layers.create_native_surface()?;
-        match Self::on(gpu, &place, layers.overlay_surface()) {
+        let window_surface = layers.create_native_surface()?;
+        match Self::attach(gpu, &window_surface, layers.overlay_surface()) {
             Ok(layer) => Ok(layer),
             Err(error) => {
-                layers.remove_surface(place.id())?;
+                layers.remove_surface(window_surface.id())?;
                 Err(error)
             }
         }
     }
 
-    fn on(
-        gpu: &Gpu,
-        place: &WindowCompositionSurface,
-        above: CompositionSurfaceId,
+    fn attach(
+        gpu: &SharedGpu,
+        window_surface: &WindowCompositionSurface,
+        overlay_layer: CompositionSurfaceId,
     ) -> Result<Self, Box<dyn Error>> {
-        let platform = place.platform_surface()?;
+        let platform = window_surface.platform_surface()?;
         // Until there is a picture in it.
         platform.set_visible(false)?;
         let replaced = Arc::new(AtomicBool::new(false));
@@ -334,8 +367,8 @@ impl Layer {
         let surface = unsafe { gpu.instance.create_surface_unsafe(target)? };
         Ok(Self {
             surface,
-            place: place.clone(),
-            above,
+            window_surface: window_surface.clone(),
+            overlay_layer,
             size: None,
             replaced,
         })
@@ -345,7 +378,11 @@ impl Layer {
         self.replaced.load(Ordering::Relaxed)
     }
 
-    fn resize(&mut self, gpu: &Gpu, (width, height): (usize, usize)) -> Result<(), Box<dyn Error>> {
+    fn resize(
+        &mut self,
+        gpu: &SharedGpu,
+        (width, height): (usize, usize),
+    ) -> Result<(), Box<dyn Error>> {
         let mut config = self
             .surface
             .get_default_config(&gpu.adapter, width as u32, height as u32)
@@ -363,11 +400,48 @@ impl Layer {
 
     fn hide(&self) {
         let hidden = self
-            .place
+            .window_surface
             .platform_surface()
             .and_then(|platform| platform.set_visible(false));
         if let Err(error) = hidden {
             eprintln!("Could not hide the skin preview's layer: {error}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::px;
+
+    use super::*;
+
+    fn box_at_10_20() -> Bounds<Pixels> {
+        Bounds {
+            origin: point(px(10.0), px(20.0)),
+            size: size(px(200.0), px(100.0)),
+        }
+    }
+
+    fn device_size(width: i32, height: i32) -> gpui_kit::Size<DevicePixels> {
+        size(DevicePixels(width), DevicePixels(height))
+    }
+
+    #[test]
+    fn the_layer_follows_the_scale_of_the_window() {
+        let bounds = layer_bounds(box_at_10_20(), 1.5, (300, 150));
+        assert_eq!(bounds.origin, point(DevicePixels(15), DevicePixels(30)));
+        assert_eq!(bounds.size, device_size(300, 150));
+    }
+
+    #[test]
+    fn a_picture_larger_than_its_box_stays_inside_it() {
+        let bounds = layer_bounds(box_at_10_20(), 1.0, (201, 101));
+        assert_eq!(bounds.size, device_size(200, 100));
+    }
+
+    #[test]
+    fn a_picture_smaller_than_its_box_is_not_stretched() {
+        let bounds = layer_bounds(box_at_10_20(), 1.0, (199, 99));
+        assert_eq!(bounds.size, device_size(199, 99));
     }
 }

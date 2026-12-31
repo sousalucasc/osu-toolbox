@@ -6,8 +6,8 @@ use std::error::Error;
 use gpui_kit::{size, Bounds, CompositionSurfaceId, DevicePixels, Pixels, Window};
 use gpui_renderer_wgpu::{wgpu, wgpu_context, WgpuContext, WgpuDynamicTexture};
 
-use super::pipelines::Pipelines;
-use super::GpuSetup;
+use super::super::pipelines::Pipelines;
+use super::super::GpuSetup;
 
 /// GPUI cuts what it paints to the rounded box around it.
 const CUTS_CORNERS: bool = false;

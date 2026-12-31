@@ -5,6 +5,7 @@ mod frame_stats;
 mod gpu;
 mod map_choice;
 mod map_picker;
+mod on_layer;
 mod playback;
 mod stage_controls;
 mod timeline;
@@ -23,7 +24,6 @@ use gpui_kit::*;
 use image::Frame;
 
 use super::icon;
-use super::on_layer::on_layer;
 use crate::osu::live;
 use crate::osu::skin::color::Colors;
 use crate::osu::skin::element::Group;
@@ -39,6 +39,7 @@ use crate::preview::sounds::{music_volume, Clip, Sample, SoundBank, Speakers, KI
 use crate::store::Store;
 use map_choice::{choose_map, LiveOsu, OsuReader};
 use map_picker::MapPicker;
+use on_layer::on_layer;
 use playback::{next_spinner, shows_countdown_and_pass, Playback};
 use stage_controls::ScenePick;
 

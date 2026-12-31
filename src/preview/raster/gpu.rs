@@ -6,8 +6,6 @@
 mod batch;
 mod bodies;
 mod pipelines;
-#[cfg_attr(target_os = "linux", path = "gpu/presenter/linux.rs")]
-#[cfg_attr(windows, path = "gpu/presenter/windows.rs")]
 mod presenter;
 #[cfg(test)]
 mod test_gpu;

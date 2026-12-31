@@ -810,12 +810,13 @@ impl Render for Toolbox {
                             .child(content),
                     ),
             )
-            .children(notice)
+            // Deferred, or the skin preview's own layer would cover it on Windows.
+            .children(notice.map(deferred))
             .child(unseen(
                 LiveRegion::new("announce-error", error_said).assertive(),
             ))
             .child(unseen(LiveRegion::new("announce", rest_said)))
-            .child(self.confirm.clone())
+            .child(deferred(self.confirm.clone()))
     }
 }
 

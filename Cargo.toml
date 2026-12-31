@@ -6,7 +6,8 @@ license = "MIT"
 
 [dependencies]
 nyosu-memory = { git = "https://github.com/zNyash/nyosu-memory", rev = "af50ff8e33d5dedc4d7517cef2b31b6532e1427e" }
-gpui-kit = { version = "1", default-features = false, features = ["component", "assets", "x11", "web-threads"] }
+# GPUI Fast is what lets the skin preview draw on the GPU.
+gpui-kit = { version = "1", default-features = false, features = ["component", "assets", "gpui-fast", "x11", "web-threads"] }
 dirs = "7.0.0"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 jiff = "0.2"
@@ -25,17 +26,15 @@ zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
 sha2 = "0.10"
 trash = "5.4.2"
 
-# On Linux GPUI Fast lets the skin preview draw on the GPU. Elsewhere it stays
-# on plain GPUI: GPUI Fast draws Windows with another renderer, not tried yet.
+# What draws the skin preview. On Linux it is the wgpu that GPUI draws with; on
+# Windows, where GPUI draws with Direct3D 11, it is one of our own.
 [target.'cfg(target_os = "linux")'.dependencies]
-gpui-kit = { version = "1", default-features = false, features = ["gpui-fast"] }
 gpui-fast-wgpu = "0.1.24"
-
-[target.'cfg(not(target_os = "linux"))'.dependencies]
-gpui-kit = { version = "1", default-features = false, features = ["gpui-pre"] }
 
 [target.'cfg(windows)'.dependencies]
 self-replace = "1.5.1"
+wgpu = { version = "31.0.1", default-features = false, features = ["std", "dx12", "wgsl"] }
+windows = { version = "0.62", features = ["Win32_Graphics_DirectComposition", "Win32_Graphics_Dxgi"] }
 winreg = "0.56.0"
 
 [target.'cfg(windows)'.build-dependencies]

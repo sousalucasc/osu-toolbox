@@ -3,9 +3,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use gpui_renderer_wgpu::wgpu;
-
 use super::super::Texture;
+use super::wgpu;
 
 /// Textures uploaded from something shared, by its address. Each keeps what it
 /// came from, so nothing else can take that address while it is here.

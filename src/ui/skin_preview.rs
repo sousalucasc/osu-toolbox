@@ -1,13 +1,11 @@
 //! Shows the skin being mixed in action. A bot plays a map, until the player
 //! takes over with the mouse and the keyboard.
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod frame_stats;
-#[cfg_attr(target_os = "linux", path = "skin_preview/on_gpu.rs")]
-#[cfg_attr(not(target_os = "linux"), path = "skin_preview/no_gpu.rs")]
 mod gpu;
 mod map_choice;
 mod map_picker;
+mod on_layer;
 mod playback;
 mod stage_controls;
 mod timeline;
@@ -41,10 +39,13 @@ use crate::preview::sounds::{music_volume, Clip, Sample, SoundBank, Speakers, KI
 use crate::store::Store;
 use map_choice::{choose_map, LiveOsu, OsuReader};
 use map_picker::MapPicker;
+use on_layer::on_layer;
 use playback::{next_spinner, shows_countdown_and_pass, Playback};
 use stage_controls::ScenePick;
 
 const BACKGROUND: raster::Color = [0.05, 0.05, 0.06];
+/// Around the picture, shown while the player plays.
+const PICTURE_BORDER: f32 = 2.0;
 /// Plays this `.osu` file instead of osu!'s map, to measure with.
 const MAP_VARIABLE: &str = "OSU_TOOLBOX_PREVIEW_MAP";
 /// One scene fades into the next in this long.
@@ -119,8 +120,7 @@ pub struct SkinPreview {
     map_picker_subscription: Option<Subscription>,
 
     /// Draws instead of the CPU painter where it can.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    gpu: gpu::Gpu,
+    gpu: gpu::GpuPreview,
     drawing: bool,
     shown: Option<Arc<RenderImage>>,
     /// The picture before, which may still be on screen.
@@ -502,6 +502,7 @@ impl SkinPreview {
     pub fn leave(&mut self, cx: &mut Context<Self>) {
         self.stop_playing(cx);
         self.hold_still();
+        self.gpu.hide();
     }
 
     fn is_playing(&self) -> bool {
@@ -795,7 +796,6 @@ impl SkinPreview {
 
     /// Draws the controls again if the time or the playhead moved, at most
     /// every [`TIMELINE_REFRESH`]: the picture itself is drawn without them.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fn refresh_timeline(&mut self, window: &Window, cx: &mut Context<Self>) {
         if !self.is_timeline_live(window) {
             return;
@@ -816,7 +816,7 @@ impl SkinPreview {
         }
     }
 
-    fn render_picture(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_picture(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         // As tall as the window has room for, at most.
         let tallest = window.viewport_size().height - px(HEIGHT_AROUND_PICTURE);
         let view = cx.entity();
@@ -835,31 +835,12 @@ impl SkinPreview {
             .rounded(theme.radius)
             .overflow_hidden()
             .bg(rgb(0x0d0d0f))
-            .border_2()
+            .border(px(PICTURE_BORDER))
             .border_color(if playing {
                 theme.primary
             } else {
                 theme.primary.opacity(0.0)
             })
-            .on_mouse_down(
-                MouseButton::Left,
-                // A click no longer starts "Play it yourself": it's hidden
-                // until it's less buggy.
-                cx.listener(|this, _, window, cx| {
-                    if this.is_playing() {
-                        this.game_focus.focus(window, cx);
-                        this.press("left button".into());
-                    }
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|this, _, _, _| this.press("right button".into())),
-            )
-            .on_hover(cx.listener(|this, hovering: &bool, _, cx| {
-                this.hovering_stage = *hovering;
-                cx.notify();
-            }))
             .children(self.shown.clone().map(|image| {
                 img(image)
                     .absolute()
@@ -898,7 +879,10 @@ impl SkinPreview {
                 .inset_0()
                 .size_full(),
             )
-            .child(self.render_stage_overlay(window, cx))
+            .child(on_layer(
+                self.gpu.layer_for_controls(),
+                self.render_stage_overlay(window, cx),
+            ))
     }
 
     /// The timeline's bar was let go: the song starts again from there.

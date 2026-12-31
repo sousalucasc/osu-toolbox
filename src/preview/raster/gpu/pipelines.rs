@@ -1,14 +1,16 @@
 //! The ways the GPU draws: a sprite, a shape colored by its depths, and the
 //! capsules a slider body's depths are made of.
 
-use gpui_renderer_wgpu::wgpu;
-
 use super::batch::INSTANCE_FLOATS;
+use super::wgpu;
 
+#[derive(Clone)]
 pub struct Pipelines {
     pub sprites: wgpu::RenderPipeline,
     pub shapes: wgpu::RenderPipeline,
     pub capsules: wgpu::RenderPipeline,
+    /// Cuts the corners off a finished picture, where GPUI doesn't.
+    pub corners: Option<wgpu::RenderPipeline>,
     /// The size of the picture.
     pub target_layout: wgpu::BindGroupLayout,
     pub image_layout: wgpu::BindGroupLayout,
@@ -17,7 +19,7 @@ pub struct Pipelines {
 }
 
 impl Pipelines {
-    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat, cuts_corners: bool) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("skin preview"),
             source: wgpu::ShaderSource::Wgsl(include_str!("preview.wgsl").into()),
@@ -57,10 +59,19 @@ impl Pipelines {
             blended(format),
         );
         let capsules = builder.pipeline(("capsule_vertex", "capsule_fragment"), 2, &[], deepest());
+        let corners = cuts_corners.then(|| {
+            builder.pipeline(
+                ("corner_vertex", "corner_fragment"),
+                0,
+                &[Some(&target_layout)],
+                kept_by_alpha(format),
+            )
+        });
         Self {
             sprites,
             shapes,
             capsules,
+            corners,
             target_layout,
             image_layout,
             depth_layout,
@@ -80,6 +91,23 @@ fn blended(format: wgpu::TextureFormat) -> wgpu::ColorTargetState {
     wgpu::ColorTargetState {
         format,
         blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+        write_mask: wgpu::ColorWrites::ALL,
+    }
+}
+
+/// Multiplies the picture by the alpha drawn over it.
+fn kept_by_alpha(format: wgpu::TextureFormat) -> wgpu::ColorTargetState {
+    let by_alpha = wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::Zero,
+        dst_factor: wgpu::BlendFactor::SrcAlpha,
+        operation: wgpu::BlendOperation::Add,
+    };
+    wgpu::ColorTargetState {
+        format,
+        blend: Some(wgpu::BlendState {
+            color: by_alpha,
+            alpha: by_alpha,
+        }),
         write_mask: wgpu::ColorWrites::ALL,
     }
 }

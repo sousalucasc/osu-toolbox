@@ -6,11 +6,9 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use gpui_renderer_wgpu::wgpu;
-
 use super::super::body::Area;
 use super::super::{Body, BodyPath};
-use super::textures;
+use super::{textures, wgpu};
 
 pub struct BodyTextures {
     entries: HashMap<*const BodyPath, Entry>,
@@ -165,37 +163,16 @@ pub fn draw_capsules(
 
 #[cfg(test)]
 mod tests {
-    use std::future::Future;
-    use std::pin::pin;
-    use std::task::{Context, Poll, Waker};
-
     use super::super::batch::{Batch, Call};
     use super::super::pipelines::Pipelines;
+    use super::super::test_gpu;
     use super::*;
     use crate::preview::map::tests::demo_slider_points;
     use crate::preview::raster::{BodyCache, Draw, DEPTH_STEPS};
 
-    /// wgpu's requests on a desktop resolve without waiting on anything else.
-    fn block_on<F: Future>(future: F) -> F::Output {
-        let mut future = pin!(future);
-        let mut context = Context::from_waker(Waker::noop());
-        loop {
-            if let Poll::Ready(value) = future.as_mut().poll(&mut context) {
-                return value;
-            }
-            std::thread::yield_now();
-        }
-    }
-
-    fn gpu() -> (wgpu::Device, wgpu::Queue) {
-        let instance = wgpu::Instance::default();
-        let adapter = block_on(instance.request_adapter(&Default::default())).expect("a GPU");
-        block_on(adapter.request_device(&Default::default())).expect("a device")
-    }
-
     /// The depths the GPU draws for the body, as bytes, in its whole area.
     fn draw_on_gpu(device: &wgpu::Device, queue: &wgpu::Queue, body: Body) -> (Area, Vec<u8>) {
-        let pipelines = Pipelines::new(device, wgpu::TextureFormat::Rgba8Unorm);
+        let pipelines = Pipelines::new(device, wgpu::TextureFormat::Rgba8Unorm, false);
         let draws = [Draw::Body(body)];
         let batch = Batch::new(&draws);
         let Some(Call::Body { area, capsules, .. }) = batch.calls.first() else {
@@ -211,60 +188,11 @@ mod tests {
         let floats: Vec<u8> = batch.floats.iter().flat_map(|f| f.to_ne_bytes()).collect();
         queue.write_buffer(&instances, 0, &floats);
 
-        let size = wgpu::Extent3d {
-            width: area.width as u32,
-            height: area.height as u32,
-            depth_or_array_layers: 1,
-        };
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            texture_binding_view_dimension: None,
-            label: None,
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
+        let format = wgpu::TextureFormat::R8Unorm;
+        let size = (area.width, area.height);
+        let depths = test_gpu::pixels_of((device, queue), format, size, |encoder, view| {
+            draw_capsules(encoder, &pipelines.capsules, &instances, view, capsules);
         });
-        let row_bytes = (area.width as u32).next_multiple_of(256);
-        let readback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: u64::from(row_bytes) * area.height as u64,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut encoder = device.create_command_encoder(&Default::default());
-        let view = texture.create_view(&Default::default());
-        draw_capsules(
-            &mut encoder,
-            &pipelines.capsules,
-            &instances,
-            &view,
-            capsules,
-        );
-        encoder.copy_texture_to_buffer(
-            texture.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &readback,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(row_bytes),
-                    rows_per_image: None,
-                },
-            },
-            size,
-        );
-        queue.submit([encoder.finish()]);
-        readback.map_async(wgpu::MapMode::Read, .., |result| result.expect("mapped"));
-        device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .expect("done");
-        let mapped = readback.get_mapped_range(..).expect("mapped");
-        let mut depths = Vec::with_capacity(area.width * area.height);
-        for row in mapped.chunks(row_bytes as usize) {
-            depths.extend_from_slice(&row[..area.width]);
-        }
         (area, depths)
     }
 
@@ -272,7 +200,7 @@ mod tests {
     #[test]
     #[ignore = "needs a GPU"]
     fn gpu_and_cpu_bodies_match() {
-        let (device, queue) = gpu();
+        let (device, queue) = test_gpu::open();
         let path = Arc::new(BodyPath::new(demo_slider_points()));
         for to in [1.0, 0.5] {
             let body = || Body {

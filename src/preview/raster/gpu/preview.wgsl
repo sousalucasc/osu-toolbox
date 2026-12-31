@@ -1,6 +1,6 @@
 // Shaders of the skin preview. Pixels count from the picture's top left.
 
-struct Target { size: vec2f }
+struct Target { size: vec2f, corner: f32 }
 @group(0) @binding(0) var<uniform> target_: Target;
 @group(1) @binding(0) var image: texture_2d<f32>;
 
@@ -90,6 +90,38 @@ fn shape_vertex(
     out.corner = vec2i(rect.xy);
     out.row = i32(row.x);
     return out;
+}
+
+// Over the whole finished picture, to round its corners.
+
+struct CornerOut {
+    @builtin(position) position: vec4f,
+    @location(0) @interpolate(flat) size: vec2f,
+    @location(1) @interpolate(flat) radius: f32,
+}
+
+@vertex
+fn corner_vertex(@builtin(vertex_index) vertex: u32) -> CornerOut {
+    var corners = array<vec2f, 6>(
+        vec2f(0.0, 0.0), vec2f(1.0, 0.0), vec2f(0.0, 1.0),
+        vec2f(0.0, 1.0), vec2f(1.0, 0.0), vec2f(1.0, 1.0));
+    var out: CornerOut;
+    out.position = clip(corners[vertex] * target_.size);
+    out.size = target_.size;
+    out.radius = target_.corner;
+    return out;
+}
+
+@fragment
+fn corner_fragment(in: CornerOut) -> @location(0) vec4f {
+    let middle = in.size / 2.0;
+    let into_corner = abs(in.position.xy - middle) - middle + in.radius;
+    // The second line is for the pixels in no corner, or a radius of 0 would
+    // make the whole picture see-through.
+    let outside = length(max(into_corner, vec2f(0.0)))
+        + min(max(into_corner.x, into_corner.y), 0.0)
+        - in.radius;
+    return vec4f(0.0, 0.0, 0.0, clamp(0.5 - outside, 0.0, 1.0));
 }
 
 // Depth steps of 1/255: 0 is outside.

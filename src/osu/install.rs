@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::live;
+use super::process::osu_processes;
 use crate::platform;
 use crate::settings::Settings;
 
@@ -12,7 +12,7 @@ use crate::settings::Settings;
 pub fn find() -> Option<PathBuf> {
     let from_env = std::env::var_os("OSU_PATH").map(PathBuf::from);
     let saved = Settings::load().osu_dir;
-    let running_osu = live::osu_processes().into_iter().next();
+    let running_osu = osu_processes().into_iter().next();
     first_osu_dir(
         from_env
             .into_iter()
@@ -38,7 +38,7 @@ pub fn is_running(osu_dir: &Path) -> bool {
 
 /// The id of this osu!'s process, if it is open.
 pub fn process(osu_dir: &Path) -> Option<u32> {
-    first_of_this_install(live::osu_processes(), |pid| {
+    first_of_this_install(osu_processes(), |pid| {
         platform::is_this_install(pid, osu_dir)
     })
 }

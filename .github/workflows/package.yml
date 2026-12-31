@@ -9,7 +9,6 @@ on:
       - .github/workflows/**
       - Cargo.toml
       - Cargo.lock
-      - crates/**/Cargo.toml
   workflow_dispatch:
 
 concurrency:

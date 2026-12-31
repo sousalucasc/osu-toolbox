@@ -356,12 +356,15 @@ mod tests {
         queue.write_buffer(&target_size, 0, floats);
         let resource = target_size.as_entire_binding();
         let bind = textures::bind(&device, &pipelines.target_layout, resource);
+        // Every pipeline here wants one, even if this one reads nothing from it.
+        let instances = new_buffer(&device, FIRST_INSTANCE_BYTES, wgpu::BufferUsages::VERTEX);
         let size = (SIDE, SIDE);
         let pixels = test_gpu::pixels_of((&device, &queue), format, size, |encoder, view| {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 color_attachments: &[Some(clear_to(view, [1.0; 3]))],
                 ..Default::default()
             });
+            pass.set_vertex_buffer(0, instances.slice(..));
             cut_corners(&mut pass, &pipelines, &bind);
         });
         pixels.chunks(4).map(|pixel| pixel[3]).collect()

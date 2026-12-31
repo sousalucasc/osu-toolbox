@@ -36,6 +36,8 @@ const FIRST_INSTANCE_BYTES: u64 = 1 << 14;
 pub enum SetUp<T> {
     Done(T),
     /// It is being opened. To be asked again at the next picture.
+    // Linux borrows the GPU that GPUI already opened, so it never waits.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     NotYet,
     Failed,
 }

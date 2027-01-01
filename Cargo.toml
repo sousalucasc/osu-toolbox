@@ -5,7 +5,7 @@ edition = "2021"
 license = "MIT"
 
 [dependencies]
-nyosu-memory = { git = "https://github.com/zNyash/nyosu-memory", rev = "af50ff8e33d5dedc4d7517cef2b31b6532e1427e" }
+nyosu-memory = { git = "https://github.com/zNyash/nyosu-memory", rev = "4173e8986658807e3ec1938f32d57eb31f8fe665" }
 # GPUI Fast is what lets the skin preview draw on the GPU.
 gpui-kit = { version = "1", default-features = false, features = ["component", "assets", "gpui-fast", "x11", "web-threads"] }
 dirs = "7.0.0"
@@ -42,7 +42,7 @@ winresource = "0.1.34"
 
 [dev-dependencies]
 gpui-kit = { version = "1", default-features = false, features = ["test-support"] }
-nyosu-memory = { git = "https://github.com/zNyash/nyosu-memory", rev = "af50ff8e33d5dedc4d7517cef2b31b6532e1427e", features = ["fake"] }
+nyosu-memory = { git = "https://github.com/zNyash/nyosu-memory", rev = "4173e8986658807e3ec1938f32d57eb31f8fe665", features = ["fake"] }
 tempfile = "3.27.0"
 
 # Images and the skin preview are painfully slow without this, even while
